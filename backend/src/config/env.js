@@ -1,0 +1,60 @@
+const { z } = require("zod");
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(5000),
+  DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
+  JWT_SECRET: z
+    .string()
+    .min(16, "JWT_SECRET must be at least 16 characters long"),
+  JWT_EXPIRES_IN: z.string().min(1).default("7d"),
+  BCRYPT_SALT_ROUNDS: z.coerce.number().int().min(4).max(14).default(10),
+  CORS_ORIGIN: z.string().default("http://localhost:5173"),
+  MAX_UPLOAD_SIZE_MB: z.coerce.number().positive().max(25).default(5),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(15 * 60 * 1000),
+  RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
+  AUTH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
+  TRUST_PROXY: z.coerce.number().int().min(0).default(0),
+});
+
+let cachedEnv = null;
+
+function getEnv() {
+  if (cachedEnv) return cachedEnv;
+
+  const parsed = envSchema.safeParse(process.env);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+      .join("; ");
+    throw new Error(`Invalid environment configuration: ${details}`);
+  }
+
+  if (parsed.data.NODE_ENV === "production" && parsed.data.JWT_SECRET.length < 32) {
+    throw new Error(
+      "Invalid environment configuration: JWT_SECRET must be at least 32 characters in production"
+    );
+  }
+
+  const corsOrigins = parsed.data.CORS_ORIGIN.split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
+  cachedEnv = {
+    ...parsed.data,
+    corsOrigins,
+    maxUploadBytes: Math.round(parsed.data.MAX_UPLOAD_SIZE_MB * 1024 * 1024),
+  };
+
+  return cachedEnv;
+}
+
+function resetEnvCache() {
+  cachedEnv = null;
+}
+
+module.exports = {
+  getEnv,
+  resetEnvCache,
+  envSchema,
+};

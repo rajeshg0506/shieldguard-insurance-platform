@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+coverage/
+.env
+.env.*
+!.env.example
+backend/src/uploads/
+backend/uploads/
+backups/
+*.log
+*.dump
+*.bak
+*.sql.gz
+.DS_Store
+Thumbs.db

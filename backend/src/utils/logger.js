@@ -1,0 +1,52 @@
+const SENSITIVE_KEYS = new Set([
+  "password",
+  "currentpassword",
+  "newpassword",
+  "token",
+  "authorization",
+  "secret",
+  "jwt_secret",
+]);
+
+function redact(value) {
+  if (!value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(redact);
+
+  const output = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (SENSITIVE_KEYS.has(key.toLowerCase())) {
+      output[key] = "[REDACTED]";
+    } else if (val && typeof val === "object") {
+      output[key] = redact(val);
+    } else {
+      output[key] = val;
+    }
+  }
+  return output;
+}
+
+function log(level, message, meta) {
+  const entry = {
+    timestamp: new Date().toISOString(),
+    level,
+    message,
+  };
+  if (meta !== undefined) {
+    entry.meta = redact(meta);
+  }
+  const line = JSON.stringify(entry);
+  if (level === "error") {
+    console.error(line);
+  } else if (level === "warn") {
+    console.warn(line);
+  } else if (process.env.NODE_ENV !== "test") {
+    console.log(line);
+  }
+}
+
+module.exports = {
+  info: (msg, meta) => log("info", msg, meta),
+  warn: (msg, meta) => log("warn", msg, meta),
+  error: (msg, meta) => log("error", msg, meta),
+  redact,
+};

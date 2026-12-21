@@ -1,0 +1,277 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  ADMIN
+  AGENT
+  CUSTOMER
+}
+
+enum PolicyStatus {
+  ACTIVE
+  EXPIRED
+  CANCELLED
+}
+
+enum BillingCycle {
+  MONTHLY
+  QUARTERLY
+  ANNUAL
+}
+
+enum ClaimStatus {
+  PENDING
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+}
+
+enum PaymentStatus {
+  PAID
+  PENDING
+  OVERDUE
+}
+
+enum PaymentMethod {
+  CARD
+  BANK_TRANSFER
+  UPI
+  CASH
+  CHECK
+}
+
+enum DocumentCategory {
+  KYC
+  POLICY
+  CLAIM
+  PAYMENT
+  OTHER
+}
+
+enum NotificationType {
+  POLICY_CREATED
+  POLICY_RENEWED
+  POLICY_EXPIRING
+  POLICY_CANCELLED
+  CLAIM_SUBMITTED
+  CLAIM_UPDATED
+  PAYMENT_RECEIVED
+  PAYMENT_OVERDUE
+  SYSTEM
+}
+
+model User {
+  id          Int       @id @default(autoincrement())
+  name        String
+  email       String    @unique
+  password    String
+  role        UserRole  @default(CUSTOMER)
+  isActive    Boolean   @default(true)
+  lastLoginAt DateTime?
+
+  customer          Customer?
+  assignedCustomers Customer[]     @relation("AgentCustomers")
+  reviewedClaims    Claim[]        @relation("ClaimReviewer")
+  uploadedDocuments Document[]     @relation("DocumentUploader")
+  notifications     Notification[]
+  auditLogs         AuditLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([role])
+}
+
+model Customer {
+  id               Int      @id @default(autoincrement())
+  userId           Int      @unique
+  agentId          Int?
+  phone            String
+  dob              DateTime
+  address          String
+  emergencyContact String?
+  nationalId       String?
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agent     User?      @relation("AgentCustomers", fields: [agentId], references: [id], onDelete: SetNull)
+  policies  Policy[]
+  documents Document[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([agentId])
+}
+
+model PolicyPlan {
+  id                Int      @id @default(autoincrement())
+  code              String   @unique
+  name              String
+  policyType        String
+  description       String
+  baseAnnualRate    Decimal  @db.Decimal(12, 2)
+  minCoverage       Decimal  @db.Decimal(12, 2)
+  maxCoverage       Decimal  @db.Decimal(12, 2)
+  defaultDeductible Decimal  @default(0) @db.Decimal(12, 2)
+  durationMonths    Int      @default(12)
+  features          String[] @default([])
+  isActive          Boolean  @default(true)
+
+  policies Policy[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([policyType, isActive])
+}
+
+model Policy {
+  id            Int  @id @default(autoincrement())
+  customerId    Int
+  planId        Int?
+  renewedFromId Int?
+
+  policyNumber       String       @unique
+  policyType         String
+  premiumAmount      Decimal      @db.Decimal(12, 2)
+  coverageAmount     Decimal      @default(0) @db.Decimal(12, 2)
+  deductible         Decimal      @default(0) @db.Decimal(12, 2)
+  billingCycle       BillingCycle @default(ANNUAL)
+  startDate          DateTime
+  endDate            DateTime
+  status             PolicyStatus @default(ACTIVE)
+  notes              String?
+  cancellationReason String?
+  cancelledAt        DateTime?
+
+  customer        Customer         @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  plan            PolicyPlan?      @relation(fields: [planId], references: [id], onDelete: SetNull)
+  renewedFrom     Policy?          @relation("PolicyRenewals", fields: [renewedFromId], references: [id], onDelete: SetNull)
+  renewals        Policy[]         @relation("PolicyRenewals")
+  claims          Claim[]
+  premiumPayments PremiumPayment[]
+  documents       Document[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([customerId])
+  @@index([status])
+  @@index([endDate])
+  @@index([policyType])
+}
+
+model Claim {
+  id       Int @id @default(autoincrement())
+  policyId Int
+
+  claimNumber    String      @unique
+  claimAmount    Decimal     @db.Decimal(12, 2)
+  approvedAmount Decimal?    @db.Decimal(12, 2)
+  reason         String
+  status         ClaimStatus @default(PENDING)
+  incidentDate   DateTime?
+  submissionDate DateTime    @default(now())
+  reviewNotes    String?
+  reviewedById   Int?
+  reviewedAt     DateTime?
+
+  policy     Policy     @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  reviewedBy User?      @relation("ClaimReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  documents  Document[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([policyId])
+  @@index([status])
+  @@index([submissionDate])
+}
+
+model PremiumPayment {
+  id       Int @id @default(autoincrement())
+  policyId Int
+
+  receiptNumber  String        @unique
+  amount         Decimal       @db.Decimal(12, 2)
+  dueDate        DateTime?
+  paymentDate    DateTime
+  paymentStatus  PaymentStatus @default(PENDING)
+  paymentMethod  PaymentMethod @default(BANK_TRANSFER)
+  transactionRef String?
+  notes          String?
+
+  policy Policy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([policyId])
+  @@index([paymentStatus])
+  @@index([dueDate])
+  @@index([paymentDate])
+}
+
+model Document {
+  id           Int  @id @default(autoincrement())
+  customerId   Int
+  policyId     Int?
+  claimId      Int?
+  uploadedById Int?
+
+  fileName   String
+  storedName String           @unique
+  filePath   String
+  mimeType   String           @default("application/octet-stream")
+  fileSize   Int              @default(0)
+  category   DocumentCategory @default(OTHER)
+  uploadedAt DateTime         @default(now())
+
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  policy     Policy?  @relation(fields: [policyId], references: [id], onDelete: SetNull)
+  claim      Claim?   @relation(fields: [claimId], references: [id], onDelete: SetNull)
+  uploadedBy User?    @relation("DocumentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([customerId])
+  @@index([policyId])
+  @@index([claimId])
+}
+
+model Notification {
+  id         Int              @id @default(autoincrement())
+  userId     Int
+  type       NotificationType @default(SYSTEM)
+  title      String
+  message    String
+  entityType String?
+  entityId   Int?
+  isRead     Boolean          @default(false)
+  createdAt  DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@index([createdAt])
+}
+
+model AuditLog {
+  id         Int      @id @default(autoincrement())
+  actorId    Int?
+  action     String
+  entityType String
+  entityId   Int?
+  metadata   Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([actorId])
+  @@index([createdAt])
+}

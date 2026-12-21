@@ -1,0 +1,107 @@
+const policyService = require("../services/policy.service");
+const { generatePolicyCertificatePdf, sendPdf } = require("../utils/pdf");
+const { sendCsv } = require("../utils/csv");
+
+const list = async (req, res) => {
+  const data = await policyService.listPolicies(req.user, req.validated.query);
+  res.json({ success: true, data });
+};
+
+const expiring = async (req, res) => {
+  const data = await policyService.getExpiringPolicies(req.user, req.validated.query.days);
+  res.json({ success: true, data });
+};
+
+const getById = async (req, res) => {
+  const data = await policyService.getPolicyById(req.user, req.validated.params.id);
+  res.json({ success: true, data });
+};
+
+const create = async (req, res) => {
+  const data = await policyService.createPolicy(req.user, req.body, {
+    ipAddress: req.ip,
+  });
+  res.status(201).json({
+    success: true,
+    message: "Policy created successfully",
+    data,
+  });
+};
+
+const update = async (req, res) => {
+  const data = await policyService.updatePolicy(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Policy updated successfully",
+    data,
+  });
+};
+
+const renew = async (req, res) => {
+  const data = await policyService.renewPolicy(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.status(201).json({
+    success: true,
+    message: "Policy renewed successfully",
+    data,
+  });
+};
+
+const cancel = async (req, res) => {
+  const data = await policyService.cancelPolicy(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Policy cancelled successfully",
+    data,
+  });
+};
+
+const downloadCertificate = async (req, res) => {
+  const policy = await policyService.getPolicyById(req.user, req.validated.params.id);
+  const buffer = await generatePolicyCertificatePdf(policy);
+  sendPdf(res, `policy-${policy.policyNumber}.pdf`, buffer);
+};
+
+const exportCsv = async (req, res) => {
+  const rows = await policyService.exportPolicies(req.user, req.validated.query);
+  sendCsv(res, "policies-export.csv", rows, [
+    { label: "Policy Number", key: "policyNumber" },
+    { label: "Customer", value: (r) => r.customer?.user?.name || "" },
+    { label: "Email", value: (r) => r.customer?.user?.email || "" },
+    { label: "Type", key: "policyType" },
+    { label: "Plan", value: (r) => r.plan?.name || "Custom" },
+    { label: "Coverage Amount", key: "coverageAmount" },
+    { label: "Premium Amount", key: "premiumAmount" },
+    { label: "Deductible", key: "deductible" },
+    { label: "Billing Cycle", key: "billingCycle" },
+    { label: "Start Date", key: "startDate" },
+    { label: "End Date", key: "endDate" },
+    { label: "Status", key: "status" },
+  ]);
+};
+
+module.exports = {
+  list,
+  expiring,
+  getById,
+  create,
+  update,
+  renew,
+  cancel,
+  downloadCertificate,
+  exportCsv,
+};
