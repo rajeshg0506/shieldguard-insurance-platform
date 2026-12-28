@@ -1,0 +1,31 @@
+#!/bin/sh
+set -e
+
+# Creates two least-privilege PostgreSQL roles on first database initialization:
+# 1. MIGRATION_DB_USER: owns schema & runs Prisma migrations in one-shot migrator container.
+# 2. APP_DB_USER: limited runtime role (NOT superuser, NOT owner, NOT CREATEDB/CREATEROLE).
+#    Note: AuditLog is created later by the migrator; revoke UPDATE/DELETE post-migration:
+#    REVOKE UPDATE, DELETE ON "AuditLog" FROM "${APP_DB_USER}";
+
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL
+  DO \$\$
+  BEGIN
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${MIGRATION_DB_USER}') THEN
+      CREATE ROLE "${MIGRATION_DB_USER}" LOGIN PASSWORD '${MIGRATION_DB_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${APP_DB_USER}') THEN
+      CREATE ROLE "${APP_DB_USER}" LOGIN PASSWORD '${APP_DB_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+    END IF;
+  END
+  \$\$;
+
+  ALTER DATABASE "${POSTGRES_DB}" OWNER TO "${MIGRATION_DB_USER}";
+  GRANT ALL PRIVILEGES ON SCHEMA public TO "${MIGRATION_DB_USER}";
+  ALTER SCHEMA public OWNER TO "${MIGRATION_DB_USER}";
+
+  GRANT USAGE ON SCHEMA public TO "${APP_DB_USER}";
+  ALTER DEFAULT PRIVILEGES FOR ROLE "${MIGRATION_DB_USER}" IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "${APP_DB_USER}";
+  ALTER DEFAULT PRIVILEGES FOR ROLE "${MIGRATION_DB_USER}" IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO "${APP_DB_USER}";
+EOSQL

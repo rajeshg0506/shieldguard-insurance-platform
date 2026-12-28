@@ -116,6 +116,20 @@ function getEnv() {
         "Invalid environment configuration: KYC_HMAC_KEY is too weak or uses a known placeholder value"
       );
     }
+    if (parsed.data.NODE_ENV === "production") {
+      const hasSingle = parsed.data.DATA_ENCRYPTION_KEY && parsed.data.DATA_ENCRYPTION_KEY.length >= 32;
+      const hasMulti = parsed.data.DATA_ENCRYPTION_KEYS && parsed.data.DATA_ENCRYPTION_KEYS.includes(":");
+      if (!hasSingle && !hasMulti) {
+        throw new Error(
+          "Invalid environment configuration: DATA_ENCRYPTION_KEY or DATA_ENCRYPTION_KEYS is required in production"
+        );
+      }
+      if (hasSingle && isWeakJwtSecret(parsed.data.DATA_ENCRYPTION_KEY)) {
+        throw new Error(
+          "Invalid environment configuration: DATA_ENCRYPTION_KEY is too weak or uses a known placeholder value"
+        );
+      }
+    }
   }
 
   const corsOrigins = parsed.data.CORS_ORIGIN.split(",")

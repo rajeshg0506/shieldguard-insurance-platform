@@ -41,8 +41,14 @@ function bootstrap() {
     logger.info("Insurance Management Platform API started", {
       url: `http://localhost:${env.PORT}`,
       environment: env.NODE_ENV,
+      trustProxy: env.TRUST_PROXY,
     });
   });
+
+  // Explicit HTTP timeouts to prevent slowloris / hung-socket exhaustion.
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 35_000;
+  server.keepAliveTimeout = 65_000;
 
   server.on("error", (err) => {
     logger.error("HTTP server error", { error: err.message, code: err.code });

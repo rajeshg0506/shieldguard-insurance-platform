@@ -19,6 +19,17 @@ const SENSITIVE_KEYS = new Set([
   "razorpay_webhook_secret",
   "key_secret",
   "webhook_secret",
+  "data_encryption_key",
+  "data_encryption_keys",
+  "backup_encryption_key",
+  "mail_api_key",
+  "refreshtoken",
+  "csrftoken",
+  "cookie",
+  "set-cookie",
+  "totpsecretenc",
+  "nationalidenc",
+  "bankaccountenc",
 ]);
 
 function redact(value) {

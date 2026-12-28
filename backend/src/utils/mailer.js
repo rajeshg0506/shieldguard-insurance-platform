@@ -1,35 +1,145 @@
 const logger = require("./logger");
 
-// Pluggable mail adapter. In development/test it records delivery metadata without logging
-// secrets or raw tokens. Replace sendMail() with SMTP/SES/Resend in production deployments.
-async function sendMail({ to, subject, template, metadata = {} }) {
-  const maskedTo = maskEmail(to);
-  logger.info("Mail queued via adapter", {
-    to: maskedTo,
-    subject,
-    template,
-    provider: process.env.MAIL_PROVIDER || "console-safe",
-    metadata,
-  });
-  return { queued: true, provider: process.env.MAIL_PROVIDER || "console-safe" };
-}
-
 function maskEmail(email) {
   const str = String(email || "");
   const [local, domain] = str.split("@");
   if (!domain) return "[redacted]";
-  const prefix = local.slice(0, 2);
-  return `${prefix}***@${domain}`;
+  return `${local.slice(0, 2)}***@${domain}`;
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderTemplate(template, metadata = {}) {
+  const footerText = "\n\n--\nShieldGuard Insurance (DEMO — not a real insurer, test payments only)";
+  const footerHtml =
+    '<hr/><p style="font-size:12px;color:#64748b">ShieldGuard Insurance — DEMO (not a real insurer, test payments only)</p>';
+
+  switch (template) {
+    case "staff-invitation": {
+      const text = `Hello ${metadata.name || "Team"},\n\nYou have been invited as ${metadata.role}. Invitation expires: ${metadata.expiresAt}.${metadata.token ? `\n\nOne-time token: ${metadata.token}` : ""}${footerText}`;
+      const html = `<p>Hello ${escapeHtml(metadata.name || "Team")},</p><p>You have been invited as <strong>${escapeHtml(metadata.role)}</strong>.</p><p>Expires: ${escapeHtml(metadata.expiresAt)}</p>${metadata.token ? `<p>One-time token: <code>${escapeHtml(metadata.token)}</code></p>` : ""}${footerHtml}`;
+      return { text, html };
+    }
+    case "email-verification": {
+      const text = `Please verify your email address before ${metadata.expiresAt}.${metadata.token ? `\n\nVerification token: ${metadata.token}` : ""}${footerText}`;
+      const html = `<p>Please verify your email address before ${escapeHtml(metadata.expiresAt)}.</p>${metadata.token ? `<p>Verification token: <code>${escapeHtml(metadata.token)}</code></p>` : ""}${footerHtml}`;
+      return { text, html };
+    }
+    case "password-reset": {
+      const text = `A password reset was requested (expires ${metadata.expiresAt}).${metadata.token ? `\n\nReset token: ${metadata.token}` : ""}\nIf you did not request this, ignore this email.${footerText}`;
+      const html = `<p>A password reset was requested (expires ${escapeHtml(metadata.expiresAt)}).</p>${metadata.token ? `<p>Reset token: <code>${escapeHtml(metadata.token)}</code></p>` : ""}<p>If you did not request this, ignore this email.</p>${footerHtml}`;
+      return { text, html };
+    }
+    case "account-locked": {
+      const text = `Your account was temporarily locked after repeated failed sign-in attempts until ${metadata.unlockAt}.${footerText}`;
+      const html = `<p>Your account was temporarily locked after repeated failed sign-in attempts until <strong>${escapeHtml(metadata.unlockAt)}</strong>.</p>${footerHtml}`;
+      return { text, html };
+    }
+    case "premium-reminder": {
+      const text = `Premium installment ${metadata.billingPeriod} for policy ${metadata.policyNumber} (INR ${metadata.amountInr}) is due ${metadata.dueDate} (grace until ${metadata.graceUntil}).${footerText}`;
+      const html = `<p>Installment <strong>${escapeHtml(metadata.billingPeriod)}</strong> for policy <code>${escapeHtml(metadata.policyNumber)}</code> (INR ${escapeHtml(metadata.amountInr)}) is due <strong>${escapeHtml(metadata.dueDate)}</strong> (grace until ${escapeHtml(metadata.graceUntil)}).</p>${footerHtml}`;
+      return { text, html };
+    }
+    case "policy-status": {
+      const text = `Policy ${metadata.policyNumber} status changed to ${metadata.status}.${metadata.reason ? ` Reason: ${metadata.reason}` : ""}${footerText}`;
+      const html = `<p>Policy <code>${escapeHtml(metadata.policyNumber)}</code> status changed to <strong>${escapeHtml(metadata.status)}</strong>.</p>${metadata.reason ? `<p>Reason: ${escapeHtml(metadata.reason)}</p>` : ""}${footerHtml}`;
+      return { text, html };
+    }
+    default: {
+      const text = `ShieldGuard notification.${footerText}`;
+      return { text, html: `<p>ShieldGuard notification.</p>${footerHtml}` };
+    }
+  }
+}
+
+async function sendViaHttpApi({ to, subject, text, html }) {
+  const apiUrl = String(process.env.MAIL_API_URL || "").trim();
+  const apiKey = String(process.env.MAIL_API_KEY || "").trim();
+  const from = String(process.env.MAIL_FROM || "").trim();
+
+  if (!apiUrl || !apiKey || !from) {
+    throw new Error("MAIL_PROVIDER=http requires MAIL_API_URL, MAIL_API_KEY, and MAIL_FROM");
+  }
+
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(apiUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({ from, to: [to], subject, text, html }),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`Mail provider returned HTTP ${res.status}`);
+      }
+      return { delivered: true, provider: "http", status: res.status };
+    } catch (err) {
+      lastErr = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr || new Error("Mail provider request failed");
+}
+
+// Pluggable mail adapter:
+// - MAIL_PROVIDER=disabled or console-safe (default): safe no-op, NEVER logs tokens or raw email.
+// - MAIL_PROVIDER=http: sends rendered HTML+text email via REST provider API (e.g. Resend/Postmark) with timeout & retry.
+async function sendMail({ to, subject, template, metadata = {}, sensitiveMetadata = {} }) {
+  const provider = String(process.env.MAIL_PROVIDER || "disabled").trim().toLowerCase();
+  const maskedTo = maskEmail(to);
+
+  if (provider === "disabled" || provider === "console-safe" || process.env.NODE_ENV === "test") {
+    logger.info("Mail queued via safe disabled adapter", {
+      to: maskedTo,
+      subject,
+      template,
+      provider: provider === "http" ? "test-suppressed" : provider,
+      metadata,
+    });
+    return { queued: true, delivered: false, provider };
+  }
+
+  if (provider === "http") {
+    const rendered = renderTemplate(template, { ...metadata, ...sensitiveMetadata });
+    try {
+      const out = await sendViaHttpApi({ to, subject, ...rendered });
+      logger.info("Mail delivered via HTTP provider", {
+        to: maskedTo,
+        template,
+        provider: "http",
+        status: out.status,
+      });
+      return out;
+    } catch (err) {
+      logger.error("Mail provider delivery failed", {
+        to: maskedTo,
+        template,
+        provider: "http",
+        error: err.message,
+      });
+      return { queued: false, delivered: false, provider: "http", error: "DELIVERY_FAILED" };
+    }
+  }
+
+  logger.warn("Unknown MAIL_PROVIDER configured; falling back to disabled safe mode", { provider });
+  return { queued: false, delivered: false, provider: "disabled" };
 }
 
 async function sendStaffInvitation({ to, name, role, expiresAt, inviteToken }) {
-  const hasToken = Boolean(inviteToken);
-  const provider = process.env.MAIL_PROVIDER || "console-safe";
-
-  // When a real mail provider (SMTP/SES/Resend) is wired in, pass inviteToken strictly
-  // to the transport layer here. NEVER include inviteToken in logger metadata or logs.
-  void inviteToken;
-
   return sendMail({
     to,
     subject: `ShieldGuard staff invitation (${role})`,
@@ -38,8 +148,8 @@ async function sendStaffInvitation({ to, name, role, expiresAt, inviteToken }) {
       name,
       role,
       expiresAt: expiresAt instanceof Date ? expiresAt.toISOString() : String(expiresAt),
-      tokenAttachedForProvider: hasToken && provider !== "console-safe",
     },
+    sensitiveMetadata: { token: inviteToken },
   });
 }
 
@@ -69,30 +179,26 @@ async function sendPolicyStatusNotice({ to, policyNumber, status, reason }) {
 }
 
 async function sendEmailVerification({ to, expiresAt, verifyToken }) {
-  const provider = process.env.MAIL_PROVIDER || "console-safe";
-  void verifyToken;
   return sendMail({
     to,
     subject: "Verify your ShieldGuard email address",
     template: "email-verification",
     metadata: {
       expiresAt: expiresAt instanceof Date ? expiresAt.toISOString() : String(expiresAt),
-      tokenAttachedForProvider: Boolean(verifyToken) && provider !== "console-safe",
     },
+    sensitiveMetadata: { token: verifyToken },
   });
 }
 
 async function sendPasswordReset({ to, expiresAt, resetToken }) {
-  const provider = process.env.MAIL_PROVIDER || "console-safe";
-  void resetToken;
   return sendMail({
     to,
     subject: "Reset your ShieldGuard password",
     template: "password-reset",
     metadata: {
       expiresAt: expiresAt instanceof Date ? expiresAt.toISOString() : String(expiresAt),
-      tokenAttachedForProvider: Boolean(resetToken) && provider !== "console-safe",
     },
+    sensitiveMetadata: { token: resetToken },
   });
 }
 
@@ -109,6 +215,7 @@ async function sendAccountLockedNotice({ to, unlockAt }) {
 
 module.exports = {
   sendMail,
+  renderTemplate,
   sendStaffInvitation,
   sendPremiumReminder,
   sendPolicyStatusNotice,

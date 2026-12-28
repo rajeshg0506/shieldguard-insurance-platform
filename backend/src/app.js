@@ -3,7 +3,6 @@ const path = require("path");
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
-const morgan = require("morgan");
 
 const { getEnv } = require("./config/env");
 const routes = require("./routes");
@@ -66,7 +65,10 @@ function createApp() {
         directives: {
           defaultSrc: ["'self'"],
           scriptSrc: ["'self'"],
-          styleSrc: ["'self'", "'unsafe-inline'"],
+          // React renders inline style={{...}} attributes; keep scriptSrc strictly 'self'
+          // and restrict inline styles strictly to attributes (no inline <style> blocks).
+          styleSrc: ["'self'"],
+          styleSrcAttr: ["'unsafe-inline'"],
           imgSrc: ["'self'", "data:"],
           fontSrc: ["'self'", "data:"],
           connectSrc: ["'self'"],
@@ -95,7 +97,19 @@ function createApp() {
   );
 
   if (process.env.NODE_ENV !== "test") {
-    app.use(morgan(":method :url :status :res[content-length] - :response-time ms"));
+    app.use((req, res, next) => {
+      const start = Date.now();
+      res.on("finish", () => {
+        require("./utils/logger").info("HTTP request", {
+          requestId: req.id || null,
+          method: req.method,
+          path: req.originalUrl.split("?")[0],
+          status: res.statusCode,
+          durationMs: Date.now() - start,
+        });
+      });
+      next();
+    });
   }
 
   // Mount Razorpay webhook strictly BEFORE express.json() so HMAC verifies the untouched raw body.

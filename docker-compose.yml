@@ -1,0 +1,144 @@
+# ShieldGuard Insurance Management Platform (DEMO — test payments only)
+# Production-style local/staging topology with:
+# - PostgreSQL 18 + separate owner migration role & non-owner/non-superuser app role
+# - One-shot migrator container (only container containing Prisma CLI)
+# - Minimal non-root backend runtime, advisory-locked scheduler, unprivileged frontend
+# - HTTPS Nginx reverse proxy with gzip, proxy headers, TRUST_PROXY=1 & Secure cookies
+#
+# Supply real secrets via an untracked .env file next to docker-compose.yml (never commit secrets).
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-insurance_management}
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?Set POSTGRES_SUPERUSER_PASSWORD}
+      MIGRATION_DB_USER: ${MIGRATION_DB_USER:-sg_migrator}
+      MIGRATION_DB_PASSWORD: ${MIGRATION_DB_PASSWORD:?Set MIGRATION_DB_PASSWORD}
+      APP_DB_USER: ${APP_DB_USER:-sg_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_SUPERUSER:-postgres} -d ${POSTGRES_DB:-insurance_management}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  migrator:
+    build:
+      context: ./backend
+      target: migrator
+    environment:
+      DATABASE_URL: postgresql://${MIGRATION_DB_USER:-sg_migrator}:${MIGRATION_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-insurance_management}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - internal
+
+  backend:
+    build:
+      context: ./backend
+      target: runtime
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      TRUST_PROXY: 1
+      SESSION_COOKIE_SECURE: "true"
+      ALLOW_INDEXING: ${ALLOW_INDEXING:-false}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL}
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN}
+      DATABASE_URL: postgresql://${APP_DB_USER:-sg_app}:${APP_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-insurance_management}?schema=public
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-15m}
+      BCRYPT_SALT_ROUNDS: ${BCRYPT_SALT_ROUNDS:-12}
+      KYC_HMAC_KEY: ${KYC_HMAC_KEY:?Set KYC_HMAC_KEY}
+      DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:-}
+      DATA_ENCRYPTION_KEYS: ${DATA_ENCRYPTION_KEYS:-}
+      DATA_ENCRYPTION_ACTIVE_VERSION: ${DATA_ENCRYPTION_ACTIVE_VERSION:-v1}
+      PRIVATE_UPLOAD_DIR: /app/private_uploads
+      MALWARE_SCAN_ENABLED: ${MALWARE_SCAN_ENABLED:-false}
+      MAIL_PROVIDER: ${MAIL_PROVIDER:-disabled}
+      MAIL_API_URL: ${MAIL_API_URL:-}
+      MAIL_API_KEY: ${MAIL_API_KEY:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+    volumes:
+      - private_uploads:/app/private_uploads
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/api/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  scheduler:
+    build:
+      context: ./backend
+      target: runtime
+    restart: unless-stopped
+    command: ["node", "src/jobs/runner.js", "--loop"]
+    environment:
+      NODE_ENV: production
+      JOB_INTERVAL_MS: ${JOB_INTERVAL_MS:-3600000}
+      DATABASE_URL: postgresql://${APP_DB_USER:-sg_app}:${APP_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-insurance_management}?schema=public
+      JWT_SECRET: ${JWT_SECRET}
+      KYC_HMAC_KEY: ${KYC_HMAC_KEY}
+      DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:-}
+      DATA_ENCRYPTION_KEYS: ${DATA_ENCRYPTION_KEYS:-}
+      MAIL_PROVIDER: ${MAIL_PROVIDER:-disabled}
+      MAIL_API_URL: ${MAIL_API_URL:-}
+      MAIL_API_KEY: ${MAIL_API_KEY:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+    networks:
+      - internal
+
+  frontend:
+    build:
+      context: ./frontend
+      target: runtime
+    restart: unless-stopped
+    networks:
+      - internal
+
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERTS_DIR:-./infra/nginx/certs}:/etc/nginx/certs:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    networks:
+      - internal
+
+volumes:
+  pgdata:
+  private_uploads:
+
+networks:
+  internal:
+    driver: bridge

@@ -1,0 +1,12 @@
+node_modules
+npm-debug.log
+.env
+.env.*
+uploads
+private_uploads
+backups
+logs
+test
+.claude
+.agents
+.windsurf

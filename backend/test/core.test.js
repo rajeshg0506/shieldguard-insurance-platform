@@ -95,10 +95,14 @@ describe("Environment validation", () => {
     const prevEnv = process.env.NODE_ENV;
     const prevSecret = process.env.JWT_SECRET;
     const prevHmac = process.env.KYC_HMAC_KEY;
+    const prevDataKey = process.env.DATA_ENCRYPTION_KEY;
+    const prevDataKeys = process.env.DATA_ENCRYPTION_KEYS;
     try {
       for (const envName of ["development", "production"]) {
         process.env.NODE_ENV = envName;
         process.env.KYC_HMAC_KEY = "k7L#pQ9$rS2@tU4&vW6^xY8*zA1!bC3%dE5+fG7=hJ";
+        process.env.DATA_ENCRYPTION_KEY = "";
+        process.env.DATA_ENCRYPTION_KEYS = "";
 
         process.env.JWT_SECRET = "too-short-secret-31-characters!";
         resetEnvCache();
@@ -122,6 +126,11 @@ describe("Environment validation", () => {
         assert.throws(() => getEnv(), /KYC_HMAC_KEY.*weak|placeholder/i);
 
         process.env.KYC_HMAC_KEY = "k7L#pQ9$rS2@tU4&vW6^xY8*zA1!bC3%dE5+fG7=hJ";
+        if (envName === "production") {
+          resetEnvCache();
+          assert.throws(() => getEnv(), /DATA_ENCRYPTION_KEY/i);
+          process.env.DATA_ENCRYPTION_KEY = "m4N$qR8@tV1#wX5&yZ9^aB2*cD6%eF0+gH3=jK7!lP";
+        }
         resetEnvCache();
         assert.doesNotThrow(() => getEnv());
       }
@@ -130,6 +139,10 @@ describe("Environment validation", () => {
       process.env.JWT_SECRET = prevSecret;
       if (prevHmac !== undefined) process.env.KYC_HMAC_KEY = prevHmac;
       else delete process.env.KYC_HMAC_KEY;
+      if (prevDataKey !== undefined) process.env.DATA_ENCRYPTION_KEY = prevDataKey;
+      else delete process.env.DATA_ENCRYPTION_KEY;
+      if (prevDataKeys !== undefined) process.env.DATA_ENCRYPTION_KEYS = prevDataKeys;
+      else delete process.env.DATA_ENCRYPTION_KEYS;
       resetEnvCache();
     }
   });

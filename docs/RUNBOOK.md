@@ -16,7 +16,7 @@
    ALTER USER postgres WITH PASSWORD '<strong-random-password>';
    ```
    Update the password inside `DATABASE_URL` in `backend/.env` (URL-encode special characters).
-3. Restart the backend process (`npm run dev` or `npm start`).
+4. Restart the backend process (`npm run dev` or `npm start`).
 
 ## Database Migrations
 Always take and verify a backup before applying migrations:
@@ -93,6 +93,54 @@ GUI steps (alternative):
 4. **Actions** → **New...** → Program: `node.exe`, Arguments: `src/jobs/statusSync.js`, Start in: `F:\insurance-management-platform\backend`.
 5. **Settings** → check **Do not start a new instance** if already running.
 6. Verify once by clicking **Run** and checking **Last Run Result** = `0x0`.
+
+## Plaintext PII Removal Procedure (After Encryption Migration)
+1. Rotate `backend/.env` (`JWT_SECRET`, `KYC_HMAC_KEY`, `DATA_ENCRYPTION_KEY`, DB password).
+2. Run dry-run: `cd backend && node scripts/encrypt-customer-pii.js --dry-run`
+3. Execute with verified backup: `node scripts/encrypt-customer-pii.js --backup-file ../backups/pre_phase5b.dump`
+4. Verify zero plaintext rows remain: `SELECT count(*) FROM "Customer" WHERE "nationalId" IS NOT NULL;` → must return `0`.
+5. Only **after** verifying step 4, apply the separate drop migration using [drop-plaintext-national-id.sql](file:///f:/insurance-management-platform/backend/scripts/drop-plaintext-national-id.sql).
+6. **Old backup dumps to review & securely delete once verified** (taken prior to Phase 5B encryption):
+   - `backups/insurance_management_pre_phase1.dump`
+   - `backups/insurance_management_pre_step0.dump`
+   - `backups/insurance_management_pre_phase2.dump`
+   - `backups/insurance_management_pre_phase3.dump`
+   - `backups/insurance_management_pre_phase4a.dump`
+   - `backups/insurance_management_pre_phase4b.dump`
+   - `backups/insurance_management_pre_phase4c1.dump`
+   - `backups/pre_phase4c2.dump`
+   - `backups/pre_phase5a.dump`
+   - `backups/pre_phase5b.dump`
+
+## Encrypted Scheduled Backups, Restore Testing, RPO & RTO
+- **Backup command** (encrypts DB dump + `private_uploads/` with `BACKUP_ENCRYPTION_KEY`, writes SHA-256 manifest, prunes older than `BACKUP_RETENTION_DAYS=14`):
+  ```powershell
+  cd backend
+  $env:BACKUP_ENCRYPTION_KEY = "<separate-64-hex-key>"
+  node scripts/backup-encrypted.js --out-dir ../backups/encrypted
+  ```
+- **Restore verification command** (checks SHA-256, decrypts, restores DB into an empty temp DB, checks table/user/upload counts, cleans up):
+  ```powershell
+  node scripts/restore-test.js ../backups/encrypted/manifest-<timestamp>.json
+  ```
+- **Target RPO:** `1 hour` (when scheduled hourly; `24 hours` with daily cron).
+- **Target RTO:** `30 minutes` (deploy fresh container + run `restore-test.js` / restore dump + mount `private_uploads`).
+- **Keep `BACKUP_ENCRYPTION_KEY` separate from `DATA_ENCRYPTION_KEY` and PostgreSQL dumps.**
+
+## Docker Compose Deployment (Staging / Production-Like)
+1. Provision TLS certificate (`tls.crt`, `tls.key`) into `infra/nginx/certs/` (or set `TLS_CERTS_DIR`).
+2. Supply environment variables via an untracked `.env` next to `docker-compose.yml` (`POSTGRES_SUPERUSER_PASSWORD`, `MIGRATION_DB_PASSWORD`, `APP_DB_PASSWORD`, `PUBLIC_BASE_URL`, `CORS_ORIGIN`, `JWT_SECRET`, `KYC_HMAC_KEY`, `DATA_ENCRYPTION_KEY`).
+3. Start stack: `docker compose up --build -d`
+   - `postgres` initializes `sg_migrator` (owner) and `sg_app` (non-owner, non-superuser, no `CREATEDB`/`CREATEROLE`).
+   - `migrator` (one-shot, **only** image with Prisma CLI) runs `prisma migrate deploy` and exits `0`. Afterwards, revoke write mutation privileges on `AuditLog` from `sg_app` as defense-in-depth alongside the `trg_audit_log_immutable` trigger:
+     `psql -U postgres -d insurance_management -c 'REVOKE UPDATE, DELETE ON "AuditLog" FROM sg_app;'`
+   - `backend` (`USER node`, no dev deps, no Prisma CLI) starts with `TRUST_PROXY=1`, `SESSION_COOKIE_SECURE=true`, persistent `private_uploads` volume, HTTP timeouts (`requestTimeout=30s`), and graceful shutdown. Verify `pg_dump --version` in the built runtime image matches PostgreSQL 18 on your Docker host.
+   - `scheduler` runs `src/jobs/runner.js --loop` with PostgreSQL advisory locking (`pg_try_advisory_lock`) covering expired policies, overdue payments, schedules/reminders, grievance SLA escalation, and daily reconciliation.
+   - `proxy` terminates HTTPS (TLS 1.2/1.3) with gzip compression and forwards `X-Forwarded-Proto`/`X-Forwarded-For`.
+
+## Mail Adapter Configuration
+- `MAIL_PROVIDER=disabled` (default safe mode; never logs tokens or raw email).
+- `MAIL_PROVIDER=http` enables HTML+text transactional delivery via provider REST API (`MAIL_API_URL`, `MAIL_API_KEY`, `MAIL_FROM`) with 8s timeout and 2 attempts.
 
 ## Health Probes
 - Liveness: `GET /api/health/live`
