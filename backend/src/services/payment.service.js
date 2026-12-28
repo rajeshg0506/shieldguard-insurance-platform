@@ -241,6 +241,13 @@ async function getPaymentById(user, id) {
 
 async function createPayment(actor, data, context = {}) {
   const now = new Date();
+  if (!data.scheduleId) {
+    throw new BadRequestError(
+      "scheduleId is required; legacy free-text billingPeriod payments are disabled.",
+      null,
+      "SCHEDULE_REQUIRED"
+    );
+  }
 
   const createdId = await prisma.$transaction(async (tx) => {
     await lockPolicyRow(tx, data.policyId);
@@ -266,18 +273,39 @@ async function createPayment(actor, data, context = {}) {
     });
 
     assertCustomerAccess(actor, customer);
-    assertPolicyActiveByDate(policy, now);
+    if (policy.status === "LAPSED") {
+      throw new BadRequestError("Policy is LAPSED. Complete Underwriter revival first.", null, "POLICY_LAPSED");
+    }
+    if (policy.status !== "PENDING_PAYMENT") {
+      assertPolicyActiveByDate(policy, now);
+    }
 
-    const billingPeriod = data.billingPeriod || deriveBillingPeriod(policy.billingCycle, now);
-    if (!isValidPeriodForCycle(billingPeriod, policy.billingCycle)) {
+    const schedule = await tx.premiumSchedule.findUnique({
+      where: { id: data.scheduleId },
+      select: { id: true, policyId: true, billingPeriod: true, amount: true, dueDate: true, status: true },
+    });
+    if (!schedule || schedule.policyId !== policy.id) {
+      throw new NotFoundError("Premium schedule installment not found for this policy");
+    }
+    if (schedule.status === "PAID") {
+      throw new ConflictError(`Installment ${schedule.billingPeriod} has already been paid`, "PERIOD_ALREADY_PAID");
+    }
+    if (schedule.status !== "DUE" && schedule.status !== "GRACE") {
       throw new BadRequestError(
-        `Billing period '${billingPeriod}' does not match policy billing cycle '${policy.billingCycle}'`
+        `Only the current DUE or GRACE installment can be requested (status: ${schedule.status})`,
+        null,
+        "INSTALLMENT_NOT_DUE"
       );
     }
-    assertBillingPeriodInPolicyTerm(billingPeriod, policy);
 
+    const billingPeriod = schedule.billingPeriod;
     const existingForPeriod = await tx.premiumPayment.findFirst({
-      where: { policyId: policy.id, billingPeriod },
+      where: {
+        OR: [
+          { scheduleId: schedule.id },
+          { policyId: policy.id, billingPeriod },
+        ],
+      },
       select: { id: true, receiptNumber: true, paymentStatus: true },
     });
 
@@ -294,14 +322,15 @@ async function createPayment(actor, data, context = {}) {
       );
     }
 
-    const serverAmount = computeInstallmentAmountString(policy);
+    const serverAmount = formatMinorUnits(toMinorUnits(schedule.amount));
     const created = await tx.premiumPayment.create({
       data: {
         policyId: policy.id,
+        scheduleId: schedule.id,
         receiptNumber: generateReceiptNumber(),
         billingPeriod,
         amount: serverAmount,
-        dueDate: computeDefaultDueDate(now),
+        dueDate: schedule.dueDate,
         paymentDate: now,
         paymentStatus: "PENDING",
         paymentMethod: data.paymentMethod || "BANK_TRANSFER",
@@ -322,6 +351,7 @@ async function createPayment(actor, data, context = {}) {
         metadata: {
           receiptNumber: created.receiptNumber,
           policyNumber: policy.policyNumber,
+          scheduleId: schedule.id,
           billingPeriod,
           amount: serverAmount,
           status: "PENDING",
@@ -432,13 +462,38 @@ async function settleVerifiedSchedulePayment(tx, opts) {
 
   const now = new Date();
   let paymentRowId = existingPaymentId;
-  if (existingPaymentId) {
+  // B1: ALWAYS reuse an existing PENDING/OVERDUE row for the same scheduleId or (policyId, billingPeriod)
+  // so legacy pending rows NEVER break real settlement with P2002.
+  if (!paymentRowId) {
+    const colliding = await tx.premiumPayment.findFirst({
+      where: {
+        OR: [
+          { scheduleId: schedule.id },
+          { policyId: policy.id, billingPeriod: schedule.billingPeriod },
+        ],
+      },
+      select: { id: true, paymentStatus: true },
+    });
+    if (colliding) {
+      if (colliding.paymentStatus === "PAID") {
+        return { alreadySettled: true, paymentId: colliding.id, policyActivated: false };
+      }
+      paymentRowId = colliding.id;
+    }
+  }
+
+  if (paymentRowId) {
     await tx.premiumPayment.update({
-      where: { id: existingPaymentId },
+      where: { id: paymentRowId },
       data: {
         scheduleId: schedule.id,
+        amount: formatMinorUnits(expectedUnits),
+        paymentDate: now,
         paymentStatus: "PAID",
+        paymentMethod,
         transactionRef,
+        isOffline,
+        recordedById: recordedById || undefined,
         verifiedById: verifiedById || actorId,
         verifiedAt: now,
         notes: notes || undefined,
@@ -879,19 +934,26 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
 
   try {
     // WebhookEvent insert + settlement happen atomically in ONE transaction:
-    // if settlement throws mid-way, the WebhookEvent row rolls back so retries succeed.
+    // if a RETRYABLE error throws mid-way, the WebhookEvent row rolls back so Razorpay retries succeed.
     const txOut = await prisma.$transaction(async (tx) => {
-      await tx.webhookEvent.create({
-        data: {
-          provider: "RAZORPAY",
-          eventId,
-          eventType,
-          payloadHash,
-          status: "RECEIVED",
-          orderId,
-          paymentId: paymentRef,
-        },
-      });
+      try {
+        await tx.webhookEvent.create({
+          data: {
+            provider: "RAZORPAY",
+            eventId,
+            eventType,
+            payloadHash,
+            status: "RECEIVED",
+            orderId,
+            paymentId: paymentRef,
+          },
+        });
+      } catch (err) {
+        if (err?.code === "P2002") {
+          return { duplicate: true, eventId, status: "IGNORED_DUPLICATE" };
+        }
+        throw err;
+      }
 
       const finish = async (status, note, extra = {}) => {
         if (beforeWebhookCommitHook) {
@@ -902,6 +964,69 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
           data: { status, note: note || null, processedAt: new Date() },
         });
         return { duplicate: false, eventId, status, ...extra };
+      };
+
+      const recordCapturedNotSettled = async ({ attempt, reasonCode, expectedAmountUnits, actualAmountUnits, note }) => {
+        const run = await tx.reconciliationRun.create({
+          data: {
+            runDate: now,
+            checkedCount: 1,
+            mismatchCount: 1,
+            status: "MISMATCHES_FOUND",
+            summary: { source: "WEBHOOK", eventId, reasonCode },
+          },
+          select: { id: true },
+        });
+        const mm = await tx.reconciliationMismatch.create({
+          data: {
+            runId: run.id,
+            entityType: "PaymentAttempt",
+            entityId: attempt.id,
+            reason: "CAPTURED_NOT_SETTLED",
+            expectedAmount: expectedAmountUnits !== null ? formatMinorUnits(expectedAmountUnits) : null,
+            actualAmount: actualAmountUnits !== null ? formatMinorUnits(actualAmountUnits) : null,
+            status: "OPEN",
+            metadata: {
+              reasonCode,
+              eventId,
+              orderId,
+              paymentRef,
+              currency: String(entity.currency || "").toUpperCase(),
+              policyId: attempt.policyId,
+              scheduleId: attempt.scheduleId,
+            },
+          },
+          select: { id: true },
+        });
+        const financeUsers = await tx.user.findMany({
+          where: { role: "FINANCE", isActive: true },
+          select: { id: true },
+        });
+        for (const fin of financeUsers) {
+          await createNotification(
+            {
+              userId: fin.id,
+              type: "PAYMENT_RECEIVED",
+              title: "Captured Payment Not Settled — Action Required",
+              message: `Order ${orderId} captured (${paymentRef || "unknown ref"}) could not auto-settle (${reasonCode}). Resolve mismatch #${mm.id}.`,
+              entityType: "ReconciliationMismatch",
+              entityId: mm.id,
+            },
+            tx
+          );
+        }
+        await recordAudit(
+          {
+            actorId: null,
+            action: "WEBHOOK_CAPTURED_NOT_SETTLED",
+            entityType: "ReconciliationMismatch",
+            entityId: mm.id,
+            metadata: { eventId, orderId, reasonCode },
+            ipAddress: context.ipAddress,
+          },
+          tx
+        );
+        return finish("PROCESSED", `CAPTURED_NOT_SETTLED: ${note}`, { mismatchId: mm.id, reasonCode });
       };
 
       if (eventType === "payment.captured" || eventType === "order.paid") {
@@ -926,10 +1051,13 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
           },
         });
         if (!attempt) {
-          return {
-            error: new NotFoundError("Order not found for webhook"),
-            ...(await finish("FAILED", "Unknown order_id")),
-          };
+          // B2c: Unknown order_id may arrive before local order row commits — mark RETRYABLE by throwing
+          // so the WebhookEvent row rolls back and Razorpay retries succeed once the order exists.
+          throw new AppError(
+            "Order not found yet; retry webhook delivery",
+            503,
+            "RETRYABLE_ORDER_NOT_FOUND"
+          );
         }
 
         if (attempt.status === "PAID") {
@@ -939,34 +1067,52 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
             policyActivated: false,
           });
         }
-        if (attempt.status === "EXPIRED" || new Date(attempt.expiresAt) <= now) {
-          await tx.paymentAttempt.update({
-            where: { id: attempt.id },
-            data: { status: "EXPIRED", openScheduleId: null, failureReason: "Webhook arrived after order expiry" },
-          });
-          return {
-            error: new BadRequestError("Order expired", null, "ORDER_EXPIRED"),
-            ...(await finish("FAILED", "Order expired")),
-          };
-        }
 
         const webhookCurrency = String(entity.currency || "").toUpperCase();
-        if (webhookCurrency !== "INR" || webhookCurrency !== attempt.currency.toUpperCase()) {
-          return {
-            error: new BadRequestError("Currency mismatch", null, "CURRENCY_MISMATCH"),
-            ...(await finish("FAILED", `Currency mismatch: ${webhookCurrency}`)),
-          };
-        }
-
-        const webhookPaise = BigInt(Math.round(Number(entity.amount)));
+        const rawAmt = Number(entity.amount);
+        const webhookPaise = BigInt(Math.round(rawAmt));
         const expectedPaise = toMinorUnits(attempt.amount);
-        if (!Number.isFinite(Number(entity.amount)) || webhookPaise !== expectedPaise) {
-          return {
-            error: new BadRequestError("Amount mismatch", null, "AMOUNT_MISMATCH"),
-            ...(await finish("FAILED", `Amount mismatch: expected ${expectedPaise}, got ${webhookPaise}`)),
-          };
+
+        if (webhookCurrency !== "INR" || webhookCurrency !== attempt.currency.toUpperCase()) {
+          return recordCapturedNotSettled({
+            attempt,
+            reasonCode: "CURRENCY_MISMATCH",
+            expectedAmountUnits: expectedPaise,
+            actualAmountUnits: Number.isFinite(rawAmt) ? webhookPaise : null,
+            note: `Currency mismatch: ${webhookCurrency}`,
+          });
         }
 
+        if (!Number.isFinite(rawAmt) || webhookPaise !== expectedPaise) {
+          return recordCapturedNotSettled({
+            attempt,
+            reasonCode: "AMOUNT_MISMATCH",
+            expectedAmountUnits: expectedPaise,
+            actualAmountUnits: Number.isFinite(rawAmt) ? webhookPaise : null,
+            note: `Amount mismatch: expected ${expectedPaise}, got ${webhookPaise}`,
+          });
+        }
+
+        const [policy, schedule] = await Promise.all([
+          tx.policy.findUnique({ where: { id: attempt.policyId }, select: { id: true, status: true } }),
+          tx.premiumSchedule.findUnique({ where: { id: attempt.scheduleId }, select: { id: true, status: true } }),
+        ]);
+
+        // B2a: Even if the local order timer expired or an earlier attempt failed, settle valid captured money
+        // whenever amount/currency match, schedule is unpaid, and policy is ACTIVE or PENDING_PAYMENT.
+        const eligiblePolicy = policy && (policy.status === "ACTIVE" || policy.status === "PENDING_PAYMENT");
+        const eligibleSchedule = schedule && schedule.status !== "PAID";
+        if (!eligiblePolicy || !eligibleSchedule) {
+          return recordCapturedNotSettled({
+            attempt,
+            reasonCode: !eligiblePolicy ? `POLICY_${policy?.status || "MISSING"}` : "SCHEDULE_ALREADY_PAID",
+            expectedAmountUnits: expectedPaise,
+            actualAmountUnits: webhookPaise,
+            note: !eligiblePolicy ? `Policy ineligible (${policy?.status})` : "Schedule already PAID",
+          });
+        }
+
+        const lateCapture = attempt.status === "EXPIRED" || attempt.status === "FAILED" || new Date(attempt.expiresAt) <= now;
         const settled = await settleVerifiedSchedulePayment(tx, {
           policyId: attempt.policyId,
           scheduleId: attempt.scheduleId,
@@ -977,9 +1123,10 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
           paymentMethod: "CARD",
           isOffline: false,
           actorId: null,
+          notes: lateCapture ? "Settled via late payment.captured webhook" : undefined,
           ipAddress: context.ipAddress,
         });
-        return finish("PROCESSED", "Settled", settled);
+        return finish("PROCESSED", lateCapture ? "Settled (late capture)" : "Settled", { ...settled, lateCapture });
       }
 
       if (eventType === "payment.failed") {
@@ -1013,21 +1160,59 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
       if (eventType === "refund.processed" && refundEntity?.payment_id) {
         const payment = await tx.premiumPayment.findFirst({
           where: { transactionRef: refundEntity.payment_id },
-          select: { id: true, amount: true, refundedAmount: true },
+          select: { id: true, policyId: true, amount: true, refundedAmount: true },
         });
         if (payment) {
+          await lockPolicyRow(tx, payment.policyId);
+          const gatewayRefundId = refundEntity.id ? String(refundEntity.id).trim() : null;
+          if (gatewayRefundId) {
+            const dupRefund = await tx.paymentRefund.findUnique({
+              where: { gatewayRefundId },
+              select: { id: true },
+            });
+            if (dupRefund) {
+              return finish("PROCESSED", "Duplicate refundId ignored", { refunded: false, duplicateRefund: true });
+            }
+          }
+
           const refUnits = BigInt(Math.round(Number(refundEntity.amount || 0)));
-          const maxUnits = toMinorUnits(payment.amount);
-          const nextUnits = refUnits > maxUnits ? maxUnits : refUnits;
-          await tx.premiumPayment.update({
-            where: { id: payment.id },
-            data: {
-              refundedAmount: formatMinorUnits(nextUnits),
-              refundRef: refundEntity.id || payment.id.toString(),
-              refundedAt: new Date(),
-            },
+          const paidUnits = toMinorUnits(payment.amount);
+          const prevUnits = toMinorUnits(payment.refundedAmount || 0);
+          const remainingUnits = paidUnits > prevUnits ? paidUnits - prevUnits : 0n;
+          const applyUnits = refUnits > remainingUnits ? remainingUnits : refUnits > 0n ? refUnits : 0n;
+          const nextTotalUnits = prevUnits + applyUnits;
+
+          if (applyUnits > 0n) {
+            await tx.paymentRefund.create({
+              data: {
+                paymentId: payment.id,
+                gatewayRefundId,
+                amount: formatMinorUnits(applyUnits),
+                source: "WEBHOOK",
+                reference: gatewayRefundId || payment.id.toString(),
+              },
+            });
+            await tx.premiumPayment.update({
+              where: { id: payment.id },
+              data: {
+                refundedAmount: formatMinorUnits(nextTotalUnits),
+                refundRef: gatewayRefundId || payment.id.toString(),
+                refundedAt: new Date(),
+              },
+            });
+            await tx.commission.updateMany({
+              where: {
+                paymentId: payment.id,
+                status: { in: nextTotalUnits >= paidUnits ? ["EARNED", "HELD"] : ["EARNED"] },
+              },
+              data: { status: nextTotalUnits >= paidUnits ? "REVERSED" : "HELD" },
+            });
+          }
+          return finish("PROCESSED", "Refund accumulated", {
+            refunded: applyUnits > 0n,
+            appliedAmount: formatMinorUnits(applyUnits),
+            totalRefunded: formatMinorUnits(nextTotalUnits),
           });
-          return finish("PROCESSED", "Refund synchronized", { refunded: true });
         }
       }
 
@@ -1039,9 +1224,6 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
     }
     return txOut;
   } catch (err) {
-    if (err?.code === "P2002") {
-      return { duplicate: true, eventId, status: "IGNORED_DUPLICATE" };
-    }
     throw err;
   }
 }
@@ -1388,15 +1570,32 @@ async function refundPayment(actor, id, data, context = {}) {
       throw new BadRequestError("Refund amount exceeds remaining refundable balance");
     }
 
+    const nextTotalUnits = prevRefundUnits + reqRefundUnits;
+    await tx.paymentRefund.create({
+      data: {
+        paymentId: id,
+        amount: formatMinorUnits(reqRefundUnits),
+        source: "FINANCE",
+        reference: data.refundRef,
+        createdById: actor.id,
+      },
+    });
     await tx.premiumPayment.update({
       where: { id },
       data: {
-        refundedAmount: formatMinorUnits(prevRefundUnits + reqRefundUnits),
+        refundedAmount: formatMinorUnits(nextTotalUnits),
         refundRef: data.refundRef,
         refundedById: actor.id,
         refundedAt: new Date(),
       },
       select: { id: true },
+    });
+    await tx.commission.updateMany({
+      where: {
+        paymentId: id,
+        status: { in: nextTotalUnits >= paidUnits ? ["EARNED", "HELD"] : ["EARNED"] },
+      },
+      data: { status: nextTotalUnits >= paidUnits ? "REVERSED" : "HELD" },
     });
 
     await recordAudit(

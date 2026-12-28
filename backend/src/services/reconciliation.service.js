@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
-const { NotFoundError } = require("../utils/errors");
+const { BadRequestError, NotFoundError } = require("../utils/errors");
+const { assertNotSelfApproval } = require("../auth/permissions");
 const { formatMinorUnits, toMinorUnits, toNumber } = require("../utils/money");
 const { recordAudit } = require("./audit.service");
 
@@ -240,8 +241,99 @@ async function resolveMismatch(actor, id, note, context = {}) {
   return prisma.reconciliationMismatch.findUnique({ where: { id } });
 }
 
+async function proposeMismatchResolution(actor, id, { action, note }, context = {}) {
+  if (!["REFUND", "SETTLE"].includes(action)) {
+    throw new BadRequestError("Resolution action must be REFUND or SETTLE");
+  }
+  const existing = await prisma.reconciliationMismatch.findUnique({ where: { id } });
+  if (!existing) throw new NotFoundError("Reconciliation mismatch not found");
+  if (existing.status === "RESOLVED") {
+    throw new BadRequestError("Mismatch is already resolved");
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.reconciliationMismatch.update({
+      where: { id },
+      data: {
+        status: "PENDING_APPROVAL",
+        proposedAction: action,
+        proposedById: actor.id,
+        proposedAt: new Date(),
+        proposedNote: note || null,
+      },
+      select: { id: true },
+    });
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "RECONCILIATION_RESOLUTION_PROPOSED",
+        entityType: "ReconciliationMismatch",
+        entityId: id,
+        metadata: { action, note: note || null },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+  });
+
+  return prisma.reconciliationMismatch.findUnique({ where: { id } });
+}
+
+async function approveMismatchResolution(actor, id, { decision, note }, context = {}) {
+  if (!["APPROVE", "REJECT"].includes(decision)) {
+    throw new BadRequestError("Decision must be APPROVE or REJECT");
+  }
+  const existing = await prisma.reconciliationMismatch.findUnique({ where: { id } });
+  if (!existing) throw new NotFoundError("Reconciliation mismatch not found");
+  if (existing.status !== "PENDING_APPROVAL" || !existing.proposedById) {
+    throw new BadRequestError("Mismatch does not have a pending resolution proposal");
+  }
+  assertNotSelfApproval(actor.id, existing.proposedById, "a mismatch resolution you proposed");
+
+  const now = new Date();
+  await prisma.$transaction(async (tx) => {
+    await tx.reconciliationMismatch.update({
+      where: { id },
+      data:
+        decision === "APPROVE"
+          ? {
+              status: "RESOLVED",
+              approvedById: actor.id,
+              approvedAt: now,
+              resolvedById: actor.id,
+              resolvedAt: now,
+              resolutionNote: `${existing.proposedAction}: ${note || existing.proposedNote || "Approved"}`.slice(0, 500),
+            }
+          : {
+              status: "OPEN",
+              proposedAction: null,
+              proposedById: null,
+              proposedAt: null,
+              proposedNote: null,
+              resolutionNote: `Rejected proposal: ${note || ""}`.trim().slice(0, 500),
+            },
+      select: { id: true },
+    });
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: decision === "APPROVE" ? "RECONCILIATION_RESOLUTION_APPROVED" : "RECONCILIATION_RESOLUTION_REJECTED",
+        entityType: "ReconciliationMismatch",
+        entityId: id,
+        metadata: { action: existing.proposedAction, decision, note: note || null },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+  });
+
+  return prisma.reconciliationMismatch.findUnique({ where: { id } });
+}
+
 module.exports = {
   runDailyReconciliation,
   listReconciliationRuns,
   resolveMismatch,
+  proposeMismatchResolution,
+  approveMismatchResolution,
 };

@@ -202,6 +202,7 @@ model User {
   totpSecretEnc       String?
   totpEnabledAt       DateTime?
   totpLastStep        Int?
+  mustResetPassword   Boolean   @default(false)
   lastLoginAt         DateTime?
 
   customer             Customer?
@@ -236,6 +237,9 @@ model User {
   paymentAttempts      PaymentAttempt[]         @relation("AttemptCreator")
   reconciliationRuns   ReconciliationRun[]      @relation("ReconciliationTriggerer")
   resolvedMismatches   ReconciliationMismatch[] @relation("MismatchResolver")
+  proposedMismatches   ReconciliationMismatch[] @relation("MismatchProposer")
+  approvedMismatches   ReconciliationMismatch[] @relation("MismatchApprover")
+  refundEntries        PaymentRefund[]          @relation("PaymentRefundActor")
   updatedConfigs       SystemConfig[]           @relation("ConfigUpdater")
   endorsementsCreated  EndorsementRequest[]     @relation("EndorsementCreator")
   endorsementsReviewed EndorsementRequest[]     @relation("EndorsementReviewer")
@@ -736,6 +740,7 @@ model PremiumPayment {
   reconciledBy    User?             @relation("PaymentReconciler", fields: [reconciledById], references: [id], onDelete: SetNull)
   proofDoc        Document?         @relation("PaymentProofDoc", fields: [proofDocumentId], references: [id], onDelete: SetNull)
   commissions     Commission[]
+  refundEntries   PaymentRefund[]
   scheduleLinks   PremiumSchedule[] @relation("SchedulePayment")
   paymentAttempts PaymentAttempt[]
 
@@ -816,6 +821,22 @@ model ReconciliationRun {
   @@index([runDate])
 }
 
+model PaymentRefund {
+  id              Int      @id @default(autoincrement())
+  paymentId       Int
+  gatewayRefundId String?  @unique
+  amount          Decimal  @db.Decimal(12, 2)
+  source          String   @default("WEBHOOK")
+  reference       String?
+  createdById     Int?
+  processedAt     DateTime @default(now())
+
+  payment   PremiumPayment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  createdBy User?          @relation("PaymentRefundActor", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([paymentId])
+}
+
 model ReconciliationMismatch {
   id             Int       @id @default(autoincrement())
   runId          Int
@@ -825,12 +846,21 @@ model ReconciliationMismatch {
   expectedAmount Decimal?  @db.Decimal(12, 2)
   actualAmount   Decimal?  @db.Decimal(12, 2)
   status         String    @default("OPEN")
+  proposedAction String?
+  proposedById   Int?
+  proposedAt     DateTime?
+  proposedNote   String?
+  approvedById   Int?
+  approvedAt     DateTime?
   resolvedById   Int?
   resolvedAt     DateTime?
   resolutionNote String?
+  metadata       Json?
   createdAt      DateTime  @default(now())
 
   run        ReconciliationRun @relation(fields: [runId], references: [id], onDelete: Restrict)
+  proposedBy User?             @relation("MismatchProposer", fields: [proposedById], references: [id], onDelete: SetNull)
+  approvedBy User?             @relation("MismatchApprover", fields: [approvedById], references: [id], onDelete: SetNull)
   resolvedBy User?             @relation("MismatchResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
 
   @@index([status])

@@ -303,22 +303,24 @@ describe("Phase 4B real-PostgreSQL Razorpay TEST, webhooks, offline activation &
       409
     );
 
-    // Expire ord1 -> webhook & callback reject with ORDER_EXPIRED and retry works
+    // Expire ord1 -> client checkout callback rejects with ORDER_EXPIRED and retry works
+    // (Late signed payment.captured webhooks settle instead of dropping money; covered in stageb.postgres.test.js B2a.)
     await prisma.paymentAttempt.update({
       where: { id: ord1.attemptId },
       data: { expiresAt: new Date(Date.now() - 60_000) },
     });
-    const expRaw = JSON.stringify({
-      event: "payment.captured",
-      payload: { payment: { entity: { id: "pay_exp_1", order_id: ord1.razorpayOrderId, amount: 600000, currency: "INR" } } },
-    });
-    const expWh = await api("/api/webhooks/razorpay", {
+    const expSig = razorpayService.computeCheckoutSignature(ord1.razorpayOrderId, "pay_exp_1", KEY_SECRET);
+    const expCb = await api("/api/payments/razorpay/verify", {
       method: "POST",
-      headers: { "X-Razorpay-Event-Id": "evt_exp_1", "X-Razorpay-Signature": signWebhook(expRaw) },
-      body: expRaw,
+      headers: { Authorization: `Bearer ${tokens.custA}` },
+      body: JSON.stringify({
+        razorpayOrderId: ord1.razorpayOrderId,
+        razorpayPaymentId: "pay_exp_1",
+        razorpaySignature: expSig,
+      }),
     });
-    assert.equal(expWh.status, 400);
-    assert.equal((await expWh.json()).code, "ORDER_EXPIRED");
+    assert.equal(expCb.status, 400);
+    assert.equal((await expCb.json()).code, "ORDER_EXPIRED");
 
     // Retry after expiry succeeds with a brand new order!
     const ordRes2 = await api("/api/payments/razorpay/order", {
@@ -367,7 +369,7 @@ describe("Phase 4B real-PostgreSQL Razorpay TEST, webhooks, offline activation &
       401
     );
 
-    // Wrong currency -> 400 CURRENCY_MISMATCH
+    // Wrong currency -> 200 CAPTURED_NOT_SETTLED mismatch logged for FINANCE (never drops captured money!)
     const usdRaw = JSON.stringify({
       event: "payment.captured",
       payload: { payment: { entity: { id: "pay_usd_1", order_id: ord2.razorpayOrderId, amount: 600000, currency: "USD" } } },
@@ -377,10 +379,10 @@ describe("Phase 4B real-PostgreSQL Razorpay TEST, webhooks, offline activation &
       headers: { "X-Razorpay-Event-Id": "evt_usd_1", "X-Razorpay-Signature": signWebhook(usdRaw) },
       body: usdRaw,
     });
-    assert.equal(usdRes.status, 400);
-    assert.equal((await usdRes.json()).code, "CURRENCY_MISMATCH");
+    assert.equal(usdRes.status, 200);
+    assert.equal((await usdRes.json()).data.reasonCode, "CURRENCY_MISMATCH");
 
-    // Tampered amount (partial 599999 instead of 600000 paise) -> 400 AMOUNT_MISMATCH
+    // Tampered amount (partial 599999 instead of 600000 paise) -> 200 CAPTURED_NOT_SETTLED mismatch logged for FINANCE
     const shortRaw = JSON.stringify({
       event: "payment.captured",
       payload: { payment: { entity: { id: "pay_short_1", order_id: ord2.razorpayOrderId, amount: 599999, currency: "INR" } } },
@@ -390,8 +392,8 @@ describe("Phase 4B real-PostgreSQL Razorpay TEST, webhooks, offline activation &
       headers: { "X-Razorpay-Event-Id": "evt_short_1", "X-Razorpay-Signature": signWebhook(shortRaw) },
       body: shortRaw,
     });
-    assert.equal(shortRes.status, 400);
-    assert.equal((await shortRes.json()).code, "AMOUNT_MISMATCH");
+    assert.equal(shortRes.status, 200);
+    assert.equal((await shortRes.json()).data.reasonCode, "AMOUNT_MISMATCH");
 
     // Parallel double payment: simultaneous checkout verify + signed webhook -> ONE receipt, ONE commission, policy ACTIVE!
     const validSig = razorpayService.computeCheckoutSignature(ord2.razorpayOrderId, "pay_live_syn_1", KEY_SECRET);

@@ -244,15 +244,20 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
           };
         },
       },
+      premiumSchedule: {
+        findUnique: async ({ where }) => (state.schedules || []).find((s) => s.id === where.id) || null,
+      },
       premiumPayment: {
         updateMany: async () => ({ count: 0 }),
         findFirst: async ({ where }) => {
+          const matchCond = (pay, cond) =>
+            (cond.scheduleId !== undefined ? pay.scheduleId === cond.scheduleId : true) &&
+            (cond.policyId !== undefined ? pay.policyId === cond.policyId : true) &&
+            (cond.billingPeriod !== undefined ? pay.billingPeriod === cond.billingPeriod : true) &&
+            (!cond.paymentStatus?.in || cond.paymentStatus.in.includes(pay.paymentStatus));
           return (
-            state.payments.find(
-              (pay) =>
-                pay.policyId === where.policyId &&
-                pay.billingPeriod === where.billingPeriod &&
-                (!where.paymentStatus?.in || where.paymentStatus.in.includes(pay.paymentStatus))
+            state.payments.find((pay) =>
+              Array.isArray(where.OR) ? where.OR.some((c) => matchCond(pay, c)) : matchCond(pay, where)
             ) || null
           );
         },
@@ -565,63 +570,77 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
   });
 
   it("enforces payment hardening: no client amount/status, no PAID creation, ADMIN excluded, no duplicate pending, no /pay route", async () => {
+    state.schedules = [
+      { id: 501, policyId: 101, billingPeriod: "2026-Q4", amount: "300.00", dueDate: new Date("2026-10-15"), status: "DUE" },
+      { id: 502, policyId: 101, billingPeriod: "2026-Q1", amount: "300.00", dueDate: new Date("2026-01-15"), status: "DUE" },
+      { id: 503, policyId: 101, billingPeriod: "2026-Q2", amount: "300.00", dueDate: new Date("2026-04-15"), status: "UPCOMING" },
+    ];
+
     // ADMIN is out of day-to-day payment creation
     const adminCreate = await api("/api/payments", {
       method: "POST",
       headers: { Authorization: `Bearer ${adminToken}` },
-      body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q4", paymentMethod: "UPI" }),
+      body: JSON.stringify({ policyId: 101, scheduleId: 501, paymentMethod: "UPI" }),
     });
     assert.equal(adminCreate.status, 403);
 
-    // Reject spoofed amount / status for CUSTOMER and AGENT
+    // Reject spoofed amount / status / missing scheduleId for CUSTOMER and AGENT
     for (const tok of [customerToken, agentToken]) {
       const spoofAmount = await api("/api/payments", {
         method: "POST",
         headers: { Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ policyId: 101, amount: 1 }),
+        body: JSON.stringify({ policyId: 101, scheduleId: 501, amount: 1 }),
       });
       assert.equal(spoofAmount.status, 400);
 
       const spoofPaid = await api("/api/payments", {
         method: "POST",
         headers: { Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ policyId: 101, paymentStatus: "PAID" }),
+        body: JSON.stringify({ policyId: 101, scheduleId: 501, paymentStatus: "PAID" }),
       });
       assert.equal(spoofPaid.status, 400);
+
+      const legacyNoSched = await api("/api/payments", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q4", paymentMethod: "UPI" }),
+      });
+      assert.equal(legacyNoSched.status, 400);
     }
 
-    // Valid AGENT payment creation is STILL PENDING with server-calculated quarterly amount (1200/4 = 300)
+    // Valid AGENT payment creation is STILL PENDING with server-calculated schedule amount (300)
     const created = await api("/api/payments", {
       method: "POST",
       headers: { Authorization: `Bearer ${agentToken}` },
-      body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q4", paymentMethod: "UPI" }),
+      body: JSON.stringify({ policyId: 101, scheduleId: 501, paymentMethod: "UPI" }),
     });
     assert.equal(created.status, 201);
     const pay = (await created.json()).data;
     assert.equal(pay.paymentStatus, "PENDING");
     assert.equal(pay.amount, 300);
 
-    // Duplicate open payment for same period blocked
+    // Duplicate open payment for same schedule/period blocked
     const dup = await api("/api/payments", {
       method: "POST",
       headers: { Authorization: `Bearer ${customerToken}` },
-      body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q4", paymentMethod: "CARD" }),
+      body: JSON.stringify({ policyId: 101, scheduleId: 501, paymentMethod: "CARD" }),
     });
     assert.equal(dup.status, 409);
     assert.equal((await dup.json()).code, "DUPLICATE_PENDING_PAYMENT");
 
-    // Out-of-term billing period rejected
-    const outOfTerm = await api("/api/payments", {
+    // UPCOMING (future) installment rejected
+    const futureSched = await api("/api/payments", {
       method: "POST",
       headers: { Authorization: `Bearer ${customerToken}` },
-      body: JSON.stringify({ policyId: 101, billingPeriod: "2025-Q4", paymentMethod: "CARD" }),
+      body: JSON.stringify({ policyId: 101, scheduleId: 503, paymentMethod: "CARD" }),
     });
-    assert.equal(outOfTerm.status, 400);
+    assert.equal(futureSched.status, 400);
 
     // Billing period that already has a PAID record is blocked
     state.payments.push({
       id: state.nextPaymentId++,
       policyId: 101,
+      scheduleId: 502,
       receiptNumber: "RCP-PAID-Q1",
       billingPeriod: "2026-Q1",
       amount: 300,
@@ -632,7 +651,7 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
     const paidDup = await api("/api/payments", {
       method: "POST",
       headers: { Authorization: `Bearer ${customerToken}` },
-      body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q1", paymentMethod: "CARD" }),
+      body: JSON.stringify({ policyId: 101, scheduleId: 502, paymentMethod: "CARD" }),
     });
     assert.equal(paidDup.status, 409);
     assert.equal((await paidDup.json()).code, "PERIOD_ALREADY_PAID");

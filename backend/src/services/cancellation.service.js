@@ -243,6 +243,10 @@ async function reviewCancellation(actor, id, data, context = {}) {
         where: { policyId: existing.policyId, status: { in: ["UPCOMING", "DUE", "GRACE"] } },
         data: { status: "LAPSED", lapsedAt: now },
       });
+      await tx.commission.updateMany({
+        where: { policyId: existing.policyId, status: "EARNED" },
+        data: { status: "HELD" },
+      });
     }
 
     const customer = await tx.customer.findUnique({
@@ -349,8 +353,23 @@ async function payoutCancellationRefund(actor, id, data, context = {}) {
         },
         select: { id: true },
       });
+      await tx.paymentRefund.create({
+        data: {
+          paymentId: p.id,
+          amount: formatMinorUnits(takeU),
+          source: "FREELOOK",
+          reference: data.payoutRef,
+          createdById: actor.id,
+          processedAt: now,
+        },
+      });
       remainingUnits -= takeU;
     }
+
+    await tx.commission.updateMany({
+      where: { policyId: existing.policyId, status: { in: ["EARNED", "HELD"] } },
+      data: { status: "REVERSED" },
+    });
 
     await recordAudit(
       {

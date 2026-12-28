@@ -17,5 +17,17 @@ router.patch(
   validate({ params: idParamSchema }),
   reconciliationController.resolve
 );
+router.post(
+  "/mismatches/:id/propose-resolution",
+  requirePermission("payment:record_offline"),
+  validate({ params: idParamSchema }),
+  reconciliationController.proposeResolution
+);
+router.post(
+  "/mismatches/:id/approve-resolution",
+  requirePermission("payment:verify_offline"),
+  validate({ params: idParamSchema }),
+  reconciliationController.approveResolution
+);
 
 module.exports = router;

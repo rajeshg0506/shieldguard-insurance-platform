@@ -6,13 +6,6 @@ import { formatCurrency, formatDate } from "../utils/format";
 import { CreditCardIcon, DownloadIcon, PlusIcon, SearchIcon } from "../components/Icons";
 import { EmptyState, LoadingState, Modal, Pagination, StatusBadge } from "../components/UI";
 
-function computeInstallmentPreview(policy) {
-  if (!policy) return 0;
-  const divisor =
-    policy.billingCycle === "MONTHLY" ? 12 : policy.billingCycle === "QUARTERLY" ? 4 : 1;
-  return Number(policy.premiumAmount || 0) / divisor;
-}
-
 export default function PaymentsPage() {
   const { user } = useAuth();
   const { showToast } = useToast();
@@ -29,9 +22,11 @@ export default function PaymentsPage() {
   const [page, setPage] = useState(1);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [schedules, setSchedules] = useState([]);
+  const [schedulesLoading, setSchedulesLoading] = useState(false);
   const [form, setForm] = useState({
     policyId: "",
-    billingPeriod: "",
+    scheduleId: "",
     paymentMethod: "BANK_TRANSFER",
     notes: "",
   });
@@ -95,27 +90,53 @@ export default function PaymentsPage() {
     };
   }, [canRequestPayment, filters, isFinance, page, reloadKey, showToast]);
 
-  const selectedPolicy = policies.find((p) => String(p.id) === String(form.policyId)) || null;
+  const dueSchedules = schedules.filter((s) => s.status === "DUE" || s.status === "GRACE");
+  const selectedSchedule = dueSchedules.find((s) => String(s.id) === String(form.scheduleId)) || null;
   const offlinePolicy = policies.find((p) => String(p.id) === String(offlineForm.policyId)) || null;
   const offlineProofDocs = offlinePolicy
     ? documents.filter((d) => d.customerId === offlinePolicy.customerId)
     : [];
 
+  useEffect(() => {
+    if (!createOpen || !form.policyId) {
+      return undefined;
+    }
+    let cancelled = false;
+    api
+      .get(`/policies/${form.policyId}/schedule`)
+      .then((res) => {
+        if (!cancelled) setSchedules(res.data?.items || res.data || []);
+      })
+      .catch(() => {
+        if (!cancelled) setSchedules([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSchedulesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [createOpen, form.policyId]);
+
   const handleCreate = async (e) => {
     e.preventDefault();
+    if (!form.scheduleId) {
+      showToast("Please select a DUE or GRACE installment from the policy schedule.", "error");
+      return;
+    }
     setSaving(true);
     try {
       const payload = {
         policyId: Number(form.policyId),
+        scheduleId: Number(form.scheduleId),
         paymentMethod: form.paymentMethod,
       };
-      if (form.billingPeriod.trim()) payload.billingPeriod = form.billingPeriod.trim();
       if (form.notes.trim()) payload.notes = form.notes.trim();
 
       await api.post("/payments", payload);
-      showToast("Pending payment request created. Online payment coming soon.");
+      showToast("Pending schedule payment request created.");
       setCreateOpen(false);
-      setForm({ policyId: "", billingPeriod: "", paymentMethod: "BANK_TRANSFER", notes: "" });
+      setForm({ policyId: "", scheduleId: "", paymentMethod: "BANK_TRANSFER", notes: "" });
       loadPayments();
     } catch (err) {
       showToast(err.message, "error");
@@ -441,9 +462,14 @@ export default function PaymentsPage() {
               <select
                 required
                 value={form.policyId}
-                onChange={(e) => setForm((prev) => ({ ...prev, policyId: e.target.value }))}
+                onChange={(e) => {
+                  const nextPolicyId = e.target.value;
+                  setForm((prev) => ({ ...prev, policyId: nextPolicyId, scheduleId: "" }));
+                  setSchedules([]);
+                  setSchedulesLoading(Boolean(nextPolicyId));
+                }}
               >
-                <option value="">Select active policy...</option>
+                <option value="">Select active or pending-payment policy...</option>
                 {policies.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.policyNumber} — {p.customer?.user?.name} ({p.billingCycle})
@@ -451,14 +477,39 @@ export default function PaymentsPage() {
                 ))}
               </select>
             </div>
-            {selectedPolicy && (
+            <div className="form-field full">
+              <label htmlFor="payment-schedule-select">Schedule Installment (DUE / GRACE only)</label>
+              <select
+                id="payment-schedule-select"
+                required
+                disabled={!form.policyId || schedulesLoading}
+                value={form.scheduleId}
+                onChange={(e) => setForm((prev) => ({ ...prev, scheduleId: e.target.value }))}
+              >
+                <option value="">
+                  {schedulesLoading
+                    ? "Loading schedule..."
+                    : !form.policyId
+                      ? "Select a policy first"
+                      : dueSchedules.length === 0
+                        ? "No DUE/GRACE installments available"
+                        : "Select installment..."}
+                </option>
+                {dueSchedules.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    #{s.installmentNo} • {s.billingPeriod} • {formatCurrency(s.amount)} ({s.status})
+                  </option>
+                ))}
+              </select>
+            </div>
+            {selectedSchedule && (
               <div className="form-field full" style={{ fontSize: 13.5, color: "var(--text-secondary)" }}>
-                Estimated server installment:{" "}
-                <strong>{formatCurrency(computeInstallmentPreview(selectedPolicy))}</strong> (
-                {selectedPolicy.billingCycle})
+                Server installment amount:{" "}
+                <strong>{formatCurrency(selectedSchedule.amount)}</strong> (due{" "}
+                {formatDate(selectedSchedule.dueDate)})
               </div>
             )}
-            <div className="form-field">
+            <div className="form-field full">
               <label>Preferred Method</label>
               <select
                 value={form.paymentMethod}
@@ -469,14 +520,6 @@ export default function PaymentsPage() {
                 <option value="UPI">UPI</option>
                 <option value="CHECK">Check</option>
               </select>
-            </div>
-            <div className="form-field">
-              <label>Billing Period (optional)</label>
-              <input
-                value={form.billingPeriod}
-                onChange={(e) => setForm((p) => ({ ...p, billingPeriod: e.target.value }))}
-                placeholder="YYYY, YYYY-MM, or YYYY-Q1"
-              />
             </div>
             <div className="form-field full">
               <label>Notes (optional)</label>

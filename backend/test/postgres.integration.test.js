@@ -148,8 +148,8 @@ describe(
       activePolicyId = activePolicy.id;
       expiredPolicyId = expiredPolicy.id;
 
-      // Seed a PAID record for 2026-Q1 to verify DB-level and service-level blocking
-      await prisma.premiumPayment.create({
+      // Seed a PAID record for 2026-Q1 and PremiumSchedule rows to verify schedule-bound payment creation + DB unique index
+      const paidQ1 = await prisma.premiumPayment.create({
         data: {
           policyId: activePolicyId,
           receiptNumber: "RCP-PG-PAID-Q1",
@@ -159,6 +159,30 @@ describe(
           dueDate: new Date("2026-01-25"),
           paymentStatus: "PAID",
           paymentMethod: "CARD",
+        },
+      });
+      await prisma.premiumSchedule.create({
+        data: {
+          policyId: activePolicyId,
+          installmentNo: 1,
+          billingPeriod: "2026-Q1",
+          dueDate: new Date("2026-01-01"),
+          graceUntil: new Date("2026-01-31"),
+          amount: "300.00",
+          status: "PAID",
+          paidPaymentId: paidQ1.id,
+          paidAt: new Date("2026-01-10"),
+        },
+      });
+      await prisma.premiumSchedule.create({
+        data: {
+          policyId: activePolicyId,
+          installmentNo: 2,
+          billingPeriod: "2026-Q4",
+          dueDate: new Date("2026-10-01"),
+          graceUntil: new Date("2026-10-31"),
+          amount: "300.00",
+          status: "DUE",
         },
       });
 
@@ -190,13 +214,16 @@ describe(
     });
 
     it("blocks parallel duplicate payments for the same policy and billing period", async () => {
+      const q4Sched = await prisma.premiumSchedule.findFirst({
+        where: { policyId: activePolicyId, billingPeriod: "2026-Q4" },
+      });
       const calls = Array.from({ length: 5 }, () =>
         api("/api/payments", {
           method: "POST",
           headers: { Authorization: `Bearer ${customerToken}` },
           body: JSON.stringify({
             policyId: activePolicyId,
-            billingPeriod: "2026-Q4",
+            scheduleId: q4Sched.id,
             paymentMethod: "UPI",
           }),
         })
@@ -218,19 +245,23 @@ describe(
     });
 
     it("blocks payments for already-PAID periods and billing periods outside the policy term", async () => {
+      const q1Sched = await prisma.premiumSchedule.findFirst({
+        where: { policyId: activePolicyId, billingPeriod: "2026-Q1" },
+      });
       const paidDup = await api("/api/payments", {
         method: "POST",
         headers: { Authorization: `Bearer ${customerToken}` },
         body: JSON.stringify({
           policyId: activePolicyId,
-          billingPeriod: "2026-Q1",
+          scheduleId: q1Sched.id,
           paymentMethod: "CARD",
         }),
       });
       assert.equal(paidDup.status, 409);
       assert.equal((await paidDup.json()).code, "PERIOD_ALREADY_PAID");
 
-      const outOfTerm = await api("/api/payments", {
+      // Legacy free-text billingPeriod without scheduleId is rejected
+      const legacyNoSched = await api("/api/payments", {
         method: "POST",
         headers: { Authorization: `Bearer ${customerToken}` },
         body: JSON.stringify({
@@ -239,7 +270,7 @@ describe(
           paymentMethod: "CARD",
         }),
       });
-      assert.equal(outOfTerm.status, 400);
+      assert.equal(legacyNoSched.status, 400);
 
       // Direct DB insert into same PAID period must also be rejected by unique index
       await assert.rejects(

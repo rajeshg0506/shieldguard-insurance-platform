@@ -19,11 +19,12 @@ const listPaymentsQuerySchema = paginationQuerySchema.extend({
   paymentMethod: paymentMethodEnum.optional(),
 });
 
-// Strict schema: clients cannot send amount or paymentStatus. Both are determined on the server.
+// Strict schema: clients cannot send amount, paymentStatus, or free-text billingPeriod.
+// Every payment request must be bound to an existing PremiumSchedule installment row.
 const createPaymentSchema = z
   .object({
     policyId: z.coerce.number().int().positive(),
-    billingPeriod: billingPeriodSchema.optional(),
+    scheduleId: z.coerce.number().int().positive("scheduleId is required; legacy free-text billingPeriod payments are disabled"),
     paymentMethod: paymentMethodEnum.default("BANK_TRANSFER"),
     notes: z.string().trim().max(500).optional().nullable(),
   })

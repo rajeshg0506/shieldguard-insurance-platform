@@ -8,7 +8,7 @@ const { parsePagination, buildPaginatedResponse } = require("../utils/pagination
 const { lockPolicyRow, lockProposalRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
-const { getConfigNumber } = require("./config.service");
+const { getConfigNumber, getConfigValue } = require("./config.service");
 const { generatePremiumSchedulesForPolicy } = require("./schedule.service");
 const { computePricingExact, getGstRateBpsForPlan } = require("./pricing.service");
 const { divideMinorUnitsRoundHalfUp, multiplyBpsRoundHalfUp } = require("../utils/money");
@@ -990,6 +990,30 @@ async function cancelPolicy(actor, id, data, context = {}) {
 
   if (!canTransitionPolicy(existing.status, "CANCELLED")) {
     throw new BadRequestError(`Policy in status '${existing.status}' cannot be cancelled`);
+  }
+
+  // Prevent bypassing the free-look refund approval + FINANCE payout flow on eligible ACTIVE Health/Life policies.
+  const typeKey = String(existing.policyType || "").trim().toLowerCase();
+  if (existing.status === "ACTIVE" && (typeKey === "health" || typeKey === "life")) {
+    const [freeLookDays, rawBasis, paidCount] = await Promise.all([
+      getConfigNumber("policy.freelook_days_life_health", 30),
+      getConfigValue("policy.freelook_start_basis"),
+      prisma.premiumPayment.count({ where: { policyId: existing.id, paymentStatus: "PAID" } }),
+    ]);
+    const basis = rawBasis === "START_DATE" ? "START_DATE" : "ISSUE_DATE";
+    const anchor = basis === "START_DATE" ? new Date(existing.startDate) : new Date(existing.issuedAt || existing.createdAt || existing.startDate);
+    const eligibleUntil = new Date(
+      Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), anchor.getUTCDate()) +
+        freeLookDays * 24 * 60 * 60 * 1000 +
+        (24 * 60 * 60 * 1000 - 1)
+    );
+    if (paidCount > 0 && new Date() <= eligibleUntil) {
+      throw new BadRequestError(
+        "This ACTIVE Health/Life policy is inside its free-look period with paid premiums. Use the free-look cancellation workflow so Finance reviews the refund.",
+        null,
+        "USE_FREELOOK_FLOW"
+      );
+    }
   }
 
   await prisma.$transaction(async (tx) => {

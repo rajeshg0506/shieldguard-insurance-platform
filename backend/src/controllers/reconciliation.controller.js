@@ -25,8 +25,34 @@ const resolve = async (req, res) => {
   res.json({ success: true, message: "Mismatch resolved", data });
 };
 
+const proposeResolution = async (req, res) => {
+  const action = String(req.body?.action || "").toUpperCase();
+  const note = String(req.body?.note || "").trim();
+  const data = await reconciliationService.proposeMismatchResolution(
+    req.user,
+    req.validated.params.id,
+    { action, note },
+    { ipAddress: req.ip }
+  );
+  res.json({ success: true, message: "Resolution proposal submitted for second Finance approval", data });
+};
+
+const approveResolution = async (req, res) => {
+  const decision = String(req.body?.decision || "").toUpperCase();
+  const note = String(req.body?.note || "").trim();
+  const data = await reconciliationService.approveMismatchResolution(
+    req.user,
+    req.validated.params.id,
+    { decision, note },
+    { ipAddress: req.ip }
+  );
+  res.json({ success: true, message: `Resolution ${decision.toLowerCase()}d`, data });
+};
+
 module.exports = {
   listRuns,
   runNow,
   resolve,
+  proposeResolution,
+  approveResolution,
 };
