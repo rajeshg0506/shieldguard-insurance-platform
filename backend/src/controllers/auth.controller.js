@@ -47,15 +47,37 @@ const login = async (req, res) => {
     userAgent: req.get("user-agent") || "",
   });
 
-  if (result.mfaRequired || result.mfaEnrollmentRequired) {
+  if (result.mfaEnrollmentRequired) {
+    if (result.sessionBundle) {
+      setAuthCookies(res, {
+        accessToken: result.sessionBundle.accessToken,
+        refreshToken: result.sessionBundle.refreshToken,
+        csrfToken: result.sessionBundle.csrfToken,
+        secure: cookieSecureFlag(),
+        refreshMaxAgeMs: result.sessionBundle.refreshMaxAgeMs,
+      });
+    }
     return res.json({
       success: true,
-      message: result.mfaEnrollmentRequired
-        ? "MFA enrollment is required for staff accounts"
-        : "MFA verification code required",
+      message: "MFA enrollment is required for staff accounts (restricted session issued)",
       data: {
-        mfaRequired: result.mfaRequired,
-        mfaEnrollmentRequired: result.mfaEnrollmentRequired,
+        mfaRequired: false,
+        mfaEnrollmentRequired: true,
+        restrictedSession: true,
+        challengeToken: result.challengeToken,
+        csrfToken: result.sessionBundle?.csrfToken,
+        user: result.user,
+      },
+    });
+  }
+
+  if (result.mfaRequired) {
+    return res.json({
+      success: true,
+      message: "MFA verification code required",
+      data: {
+        mfaRequired: true,
+        mfaEnrollmentRequired: false,
         challengeToken: result.challengeToken,
         user: result.user,
       },
@@ -142,7 +164,10 @@ const mfaEnrollConfirm = async (req, res) => {
     ipAddress: req.ip,
   });
 
-  if (viaChallenge) {
+  if (viaChallenge || req.isMfaEnrollOnly) {
+    if (req.sessionId) {
+      await sessionService.revokeSessionById(userId, req.sessionId, { ipAddress: req.ip }).catch(() => {});
+    }
     const bundle = await sessionService.createSession(user, {
       ipAddress: req.ip,
       userAgent: req.get("user-agent") || "",

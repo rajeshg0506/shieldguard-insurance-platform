@@ -50,6 +50,12 @@ router.get(
   validate({ params: idParamSchema }),
   customerController.getById
 );
+router.get(
+  "/:id/sensitive",
+  requirePermission("customer:read"),
+  validate({ params: idParamSchema }),
+  customerController.getSensitive
+);
 router.patch(
   "/:id/assign-agent",
   requirePermission("customer:assign_agent"),

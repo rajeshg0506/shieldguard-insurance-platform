@@ -35,6 +35,13 @@ const getById = async (req, res) => {
   res.json({ success: true, data });
 };
 
+const getSensitive = async (req, res) => {
+  const data = await customerService.getCustomerSensitiveDetails(req.user, req.validated.params.id, {
+    ipAddress: req.ip,
+  });
+  res.json({ success: true, data });
+};
+
 const create = async (req, res) => {
   const data = await customerService.createCustomer(req.user, req.body, {
     ipAddress: req.ip,
@@ -94,6 +101,7 @@ module.exports = {
   listAgents,
   assignAgent,
   getById,
+  getSensitive,
   create,
   update,
   remove,

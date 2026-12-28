@@ -11,6 +11,7 @@ const { parsePagination, buildPaginatedResponse } = require("../utils/pagination
 const { toNumber } = require("../utils/money");
 const { recordAudit } = require("./audit.service");
 const { bumpPasswordVersion } = require("../utils/session");
+const { encryptSecret, decryptSecret, maskSensitiveTail } = require("../utils/encryption");
 const { MAX_PASSWORD_BYTES } = require("../validators/auth.validator");
 
 const CUSTOMER_INCLUDE = {
@@ -29,7 +30,10 @@ function serializeCustomer(customer) {
     dob: customer.dob,
     address: customer.address,
     emergencyContact: customer.emergencyContact,
-    nationalId: customer.nationalId,
+    nationalId: customer.nationalIdMasked || (customer.nationalId ? maskSensitiveTail(customer.nationalId) : null),
+    bankAccountMasked: customer.bankAccountMasked || null,
+    bankIfsc: customer.bankIfsc || null,
+    bankAccountHolder: customer.bankAccountHolder || null,
     createdAt: customer.createdAt,
     updatedAt: customer.updatedAt,
     user: customer.user
@@ -205,7 +209,13 @@ async function createCustomer(actor, data, context = {}) {
         dob: data.dob,
         address: data.address,
         emergencyContact: data.emergencyContact || null,
-        nationalId: data.nationalId || null,
+        nationalId: null,
+        nationalIdEnc: data.nationalId ? encryptSecret(data.nationalId) : null,
+        nationalIdMasked: data.nationalId ? maskSensitiveTail(data.nationalId) : null,
+        bankAccountEnc: data.bankAccount ? encryptSecret(data.bankAccount) : null,
+        bankAccountMasked: data.bankAccount ? maskSensitiveTail(data.bankAccount) : null,
+        bankIfsc: data.bankIfsc || null,
+        bankAccountHolder: data.bankAccountHolder || null,
       },
     });
 
@@ -215,7 +225,7 @@ async function createCustomer(actor, data, context = {}) {
         action: "CUSTOMER_CREATED",
         entityType: "Customer",
         entityId: createdCustomer.id,
-        metadata: { email: data.email, agentId },
+        metadata: { agentId, hasNationalId: Boolean(data.nationalId), hasBankDetails: Boolean(data.bankAccount) },
         ipAddress: context.ipAddress,
       },
       tx
@@ -278,8 +288,17 @@ async function updateCustomer(actor, id, data, context = {}) {
     }
 
     const customerUpdate = {};
-    for (const field of ["phone", "dob", "address", "emergencyContact", "nationalId", "agentId"]) {
+    for (const field of ["phone", "dob", "address", "emergencyContact", "agentId", "bankIfsc", "bankAccountHolder"]) {
       if (data[field] !== undefined) customerUpdate[field] = data[field];
+    }
+    if (data.nationalId !== undefined) {
+      customerUpdate.nationalId = null;
+      customerUpdate.nationalIdEnc = data.nationalId ? encryptSecret(data.nationalId) : null;
+      customerUpdate.nationalIdMasked = data.nationalId ? maskSensitiveTail(data.nationalId) : null;
+    }
+    if (data.bankAccount !== undefined) {
+      customerUpdate.bankAccountEnc = data.bankAccount ? encryptSecret(data.bankAccount) : null;
+      customerUpdate.bankAccountMasked = data.bankAccount ? maskSensitiveTail(data.bankAccount) : null;
     }
 
     await tx.customer.update({
@@ -430,12 +449,63 @@ async function assignAgent(actor, id, agentId, context = {}) {
   return serializeCustomer(updated);
 }
 
+async function getCustomerSensitiveDetails(actor, id, context = {}) {
+  const customer = await prisma.customer.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      userId: true,
+      agentId: true,
+      nationalId: true,
+      nationalIdEnc: true,
+      nationalIdMasked: true,
+      bankAccountEnc: true,
+      bankAccountMasked: true,
+      bankIfsc: true,
+      bankAccountHolder: true,
+    },
+  });
+  if (!customer) throw new NotFoundError("Customer not found");
+
+  const isOwner = actor.role === "CUSTOMER" && customer.userId === actor.id;
+  const isAuthorizedStaff = actor.role === "ADMIN" || actor.role === "FINANCE";
+  if (!isOwner && !isAuthorizedStaff) {
+    const { ForbiddenError } = require("../utils/errors");
+    throw new ForbiddenError("You are not authorized to view decrypted sensitive fields");
+  }
+
+  const nationalId = customer.nationalIdEnc
+    ? decryptSecret(customer.nationalIdEnc)
+    : customer.nationalId || null;
+  const bankAccount = customer.bankAccountEnc ? decryptSecret(customer.bankAccountEnc) : null;
+
+  await recordAudit({
+    actorId: actor.id,
+    action: "SENSITIVE_FIELD_VIEWED",
+    entityType: "Customer",
+    entityId: id,
+    metadata: { fields: ["nationalId", "bankAccount"], viewerRole: actor.role },
+    ipAddress: context.ipAddress,
+  });
+
+  return {
+    customerId: customer.id,
+    nationalId,
+    nationalIdMasked: customer.nationalIdMasked || (nationalId ? maskSensitiveTail(nationalId) : null),
+    bankAccount,
+    bankAccountMasked: customer.bankAccountMasked || null,
+    bankIfsc: customer.bankIfsc || null,
+    bankAccountHolder: customer.bankAccountHolder || null,
+  };
+}
+
 module.exports = {
   listCustomers,
   listUnassignedCustomers,
   listAgents,
   assignAgent,
   getCustomerById,
+  getCustomerSensitiveDetails,
   createCustomer,
   updateCustomer,
   deactivateCustomer,

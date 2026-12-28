@@ -135,6 +135,16 @@ export default function AdminUsersPage() {
     }
   };
 
+  const handleUnlock = async (user) => {
+    try {
+      await api.post(`/admin/users/${user.id}/unlock`, {});
+      showToast(`Unlocked ${user.email}`);
+      reloadAll();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
   const copyToken = async () => {
     try {
       await navigator.clipboard.writeText(issuedToken.token);
@@ -217,14 +227,26 @@ export default function AdminUsersPage() {
                       </td>
                       <td style={{ fontSize: 12 }}>{u.lastLoginAt ? formatDateTime(u.lastLoginAt) : "Never"}</td>
                       <td>
-                        <button
-                          type="button"
-                          className={`btn btn-sm ${u.isActive ? "btn-secondary" : "btn-primary"}`}
-                          disabled={u.id === currentUser?.id && u.isActive}
-                          onClick={() => handleToggleStatus(u)}
-                        >
-                          {u.isActive ? "Deactivate" : "Reactivate"}
-                        </button>
+                        <div className="row-actions">
+                          {u.lockoutUntil && new Date(u.lockoutUntil) > new Date() && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={u.role !== "CUSTOMER" && u.id === currentUser?.id}
+                              onClick={() => handleUnlock(u)}
+                            >
+                              Unlock
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${u.isActive ? "btn-secondary" : "btn-primary"}`}
+                            disabled={u.id === currentUser?.id && u.isActive}
+                            onClick={() => handleToggleStatus(u)}
+                          >
+                            {u.isActive ? "Deactivate" : "Reactivate"}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}

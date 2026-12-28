@@ -5,6 +5,7 @@ const { assertCustomerAccess } = require("../utils/access");
 const { sanitizeDisplayFileName } = require("../utils/generators");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { resolveSafeUploadPath } = require("../middleware/upload.middleware");
+const { verifyFileMagicBytes, scanUploadedFile } = require("../utils/fileSecurity");
 const { recordAudit } = require("./audit.service");
 const logger = require("../utils/logger");
 
@@ -68,6 +69,11 @@ async function uploadDocument(actor, file, body = {}, context = {}) {
   }
 
   try {
+    // 1. Inspect actual file magic bytes (never trust declared MIME/extension alone).
+    verifyFileMagicBytes(file.path, file.originalname);
+    // 2. Malware scan hook (fails closed when MALWARE_SCAN_ENABLED=true).
+    await scanUploadedFile(file.path);
+
     let customerId = body.customerId ? Number(body.customerId) : actor.customerId;
     let policy = null;
     let claim = null;
@@ -105,7 +111,7 @@ async function uploadDocument(actor, file, body = {}, context = {}) {
       throw new BadRequestError("Policy does not belong to the specified customer");
     }
 
-    const doc = await prisma.document.create({
+    const created = await prisma.document.create({
       data: {
         customerId,
         policyId: policy ? policy.id : null,
@@ -118,6 +124,11 @@ async function uploadDocument(actor, file, body = {}, context = {}) {
         fileSize: file.size,
         category: body.category || (claim ? "CLAIM" : policy ? "POLICY" : "OTHER"),
       },
+      select: { id: true, fileName: true, category: true, fileSize: true },
+    });
+
+    const doc = await prisma.document.findUnique({
+      where: { id: created.id },
       include: {
         customer: {
           include: { user: { select: { id: true, name: true, email: true } } },
@@ -134,7 +145,6 @@ async function uploadDocument(actor, file, body = {}, context = {}) {
       entityType: "Document",
       entityId: doc.id,
       metadata: {
-        fileName: doc.fileName,
         category: doc.category,
         fileSize: doc.fileSize,
       },
@@ -195,7 +205,7 @@ async function deleteDocument(actor, id, context = {}) {
     action: "DOCUMENT_DELETED",
     entityType: "Document",
     entityId: id,
-    metadata: { fileName: doc.fileName },
+    metadata: { category: doc.category },
     ipAddress: context.ipAddress,
   });
 

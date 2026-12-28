@@ -34,6 +34,17 @@ const setUserRole = async (req, res) => {
   });
 };
 
+const unlockUser = async (req, res) => {
+  const data = await adminService.unlockUser(req.user, req.validated.params.id, {
+    ipAddress: req.ip,
+  });
+  res.json({
+    success: true,
+    message: "Account lockout cleared",
+    data,
+  });
+};
+
 const listInvitations = async (_req, res) => {
   const data = await adminService.listInvitations();
   res.json({ success: true, data });
@@ -74,6 +85,7 @@ module.exports = {
   listUsers,
   setUserStatus,
   setUserRole,
+  unlockUser,
   listInvitations,
   createInvitation,
   revokeInvitation,

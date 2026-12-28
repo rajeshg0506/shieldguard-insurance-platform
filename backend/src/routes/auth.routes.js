@@ -3,7 +3,7 @@ const authController = require("../controllers/auth.controller");
 const { authenticate } = require("../middleware/auth.middleware");
 const { requireCsrfIfCookieAuth } = require("../middleware/csrf.middleware");
 const { validate } = require("../middleware/validate.middleware");
-const { createAuthLimiter } = require("../middleware/rateLimit.middleware");
+const { createAuthLimiter, createFailClosedAuthLimiter } = require("../middleware/rateLimit.middleware");
 const {
   registerSchema,
   loginSchema,
@@ -20,9 +20,15 @@ const {
 
 const router = express.Router();
 const authLimiter = createAuthLimiter();
+const strictAuthLimiter = createFailClosedAuthLimiter({ prefix: "auth-strict" });
+
+function optionalAuthenticate(req, res, next) {
+  if (req.body?.challengeToken) return next();
+  return authenticate(req, res, next);
+}
 
 router.post("/register", authLimiter, validate({ body: registerSchema }), authController.register);
-router.post("/login", authLimiter, validate({ body: loginSchema }), authController.login);
+router.post("/login", strictAuthLimiter, validate({ body: loginSchema }), authController.login);
 router.post("/refresh", authLimiter, requireCsrfIfCookieAuth, authController.refresh);
 router.post(
   "/accept-invitation",
@@ -31,12 +37,31 @@ router.post(
   authController.acceptInvitation
 );
 
-// MFA challenge endpoints (accepted with short-lived challengeToken before full session cookies exist)
-router.post("/mfa/enroll/start", authLimiter, validate({ body: mfaChallengeSchema }), authController.mfaEnrollStart);
-router.post("/mfa/enroll/confirm", authLimiter, validate({ body: mfaVerifySchema }), authController.mfaEnrollConfirm);
-router.post("/mfa/verify", authLimiter, validate({ body: mfaVerifySchema }), authController.mfaVerify);
+// MFA challenge/enrollment endpoints (fail-closed limiter; supports restricted enrollment session or challengeToken)
+router.post(
+  "/mfa/enroll/start",
+  strictAuthLimiter,
+  optionalAuthenticate,
+  requireCsrfIfCookieAuth,
+  validate({ body: mfaChallengeSchema }),
+  authController.mfaEnrollStart
+);
+router.post(
+  "/mfa/enroll/confirm",
+  strictAuthLimiter,
+  optionalAuthenticate,
+  requireCsrfIfCookieAuth,
+  validate({ body: mfaVerifySchema }),
+  authController.mfaEnrollConfirm
+);
+router.post(
+  "/mfa/verify",
+  strictAuthLimiter,
+  validate({ body: mfaVerifySchema }),
+  authController.mfaVerify
+);
 
-// Email verification & single-use password reset
+// Email verification & single-use password reset (fail-closed on reset routes)
 router.post(
   "/verify-email/request",
   authLimiter,
@@ -51,13 +76,13 @@ router.post(
 );
 router.post(
   "/forgot-password",
-  authLimiter,
+  strictAuthLimiter,
   validate({ body: emailRequestSchema }),
   authController.forgotPassword
 );
 router.post(
   "/reset-password",
-  authLimiter,
+  strictAuthLimiter,
   validate({ body: resetPasswordSchema }),
   authController.resetPassword
 );

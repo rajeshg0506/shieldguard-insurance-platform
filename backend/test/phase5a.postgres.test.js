@@ -433,12 +433,15 @@ describe("Phase 5A real-PostgreSQL pre-5 fixes, cookie sessions, reuse detection
       });
       assert.equal(fail.status, 401);
     }
+    // Per-account lockout after 5 failures returns IDENTICAL 401 INVALID_CREDENTIALS (no enumeration!)
     const lockedRes = await api("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ email: "p5a-lock@test.local", password: custPass }),
     });
-    assert.equal(lockedRes.status, 423);
-    assert.equal((await lockedRes.json()).code, "ACCOUNT_LOCKED");
+    assert.equal(lockedRes.status, 401);
+    assert.equal((await lockedRes.json()).code, "INVALID_CREDENTIALS");
+    const lockedUserDb = await prisma.user.findUnique({ where: { id: users.lockUser.id } });
+    assert.ok(lockedUserDb.lockoutUntil && new Date(lockedUserDb.lockoutUntil) > new Date());
 
     // 3. Single-use email verification & password reset
     const { hashOpaqueToken, generateOpaqueToken } = require("../src/services/session.service");

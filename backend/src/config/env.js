@@ -45,12 +45,6 @@ const envSchema = z.object({
   JWT_EXPIRES_IN: z.string().min(1).default("15m"),
   BCRYPT_SALT_ROUNDS: z.coerce.number().int().min(4).max(14).default(12),
   CORS_ORIGIN: z.string().default("http://localhost:5173"),
-  MAX_UPLOAD_SIZE_MB: z.coerce.number().positive().max(25).default(5),
-  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(15 * 60 * 1000),
-  RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
-  AUTH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
-  PUBLIC_QUOTE_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
-  TRUST_PROXY: z.coerce.number().int().min(0).default(0),
   PUBLIC_BASE_URL: z.string().url().default("http://localhost:5173"),
   ALLOW_INDEXING: z
     .enum(["true", "false"])
@@ -61,8 +55,23 @@ const envSchema = z.object({
     .enum(["true", "false"])
     .optional()
     .transform((v) => (v === undefined ? undefined : v === "true")),
+  MAX_UPLOAD_SIZE_MB: z.coerce.number().positive().max(25).default(5),
+  PRIVATE_UPLOAD_DIR: z.string().optional().default(""),
+  MALWARE_SCAN_ENABLED: z
+    .enum(["true", "false"])
+    .optional()
+    .default("false")
+    .transform((v) => v === "true"),
+  MALWARE_SCAN_COMMAND: z.string().optional().default("clamscan"),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(15 * 60 * 1000),
+  RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
+  AUTH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
+  PUBLIC_QUOTE_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
+  TRUST_PROXY: z.coerce.number().int().min(0).default(0),
   KYC_HMAC_KEY: z.string().optional().default(""),
   DATA_ENCRYPTION_KEY: z.string().optional().default(""),
+  DATA_ENCRYPTION_KEYS: z.string().optional().default(""),
+  DATA_ENCRYPTION_ACTIVE_VERSION: z.string().optional().default(""),
   RAZORPAY_KEY_ID: z.string().optional().default(""),
   RAZORPAY_KEY_SECRET: z.string().optional().default(""),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional().default(""),
@@ -112,6 +121,13 @@ function getEnv() {
   const corsOrigins = parsed.data.CORS_ORIGIN.split(",")
     .map((origin) => origin.trim())
     .filter(Boolean);
+
+  // Refuse to start with wildcard CORS while credentials (cookies) are enabled.
+  if (corsOrigins.includes("*")) {
+    throw new Error(
+      "Invalid environment configuration: CORS_ORIGIN must not contain '*' when credentials are enabled"
+    );
+  }
 
   cachedEnv = {
     ...parsed.data,

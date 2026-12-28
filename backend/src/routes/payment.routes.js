@@ -4,6 +4,7 @@ const { authenticate } = require("../middleware/auth.middleware");
 const { requirePermission } = require("../auth/permissions");
 const { validate } = require("../middleware/validate.middleware");
 const { createSensitiveActionLimiter } = require("../middleware/rateLimit.middleware");
+const { idempotency } = require("../middleware/idempotency.middleware");
 const { idParamSchema } = require("../validators/common.validator");
 const {
   listPaymentsQuerySchema,
@@ -26,6 +27,7 @@ router.post(
   "/razorpay/order",
   paymentWriteLimiter,
   requirePermission("payment:create"),
+  idempotency("payment:razorpay-order"),
   validate({ body: createRazorpayOrderSchema }),
   paymentController.createRazorpayOrder
 );
@@ -52,6 +54,7 @@ router.post(
   "/",
   paymentWriteLimiter,
   requirePermission("payment:create"),
+  idempotency("payment:create"),
   validate({ body: createPaymentSchema }),
   paymentController.create
 );
@@ -59,6 +62,7 @@ router.post(
   "/offline",
   paymentWriteLimiter,
   requirePermission("payment:record_offline"),
+  idempotency("payment:offline"),
   validate({ body: recordOfflinePaymentSchema }),
   paymentController.recordOffline
 );

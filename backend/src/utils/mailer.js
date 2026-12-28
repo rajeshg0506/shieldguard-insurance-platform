@@ -96,6 +96,17 @@ async function sendPasswordReset({ to, expiresAt, resetToken }) {
   });
 }
 
+async function sendAccountLockedNotice({ to, unlockAt }) {
+  return sendMail({
+    to,
+    subject: "Security alert: your ShieldGuard account was temporarily locked",
+    template: "account-locked",
+    metadata: {
+      unlockAt: unlockAt instanceof Date ? unlockAt.toISOString() : String(unlockAt),
+    },
+  });
+}
+
 module.exports = {
   sendMail,
   sendStaffInvitation,
@@ -103,5 +114,6 @@ module.exports = {
   sendPolicyStatusNotice,
   sendEmailVerification,
   sendPasswordReset,
+  sendAccountLockedNotice,
   maskEmail,
 };

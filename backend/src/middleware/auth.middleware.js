@@ -1,7 +1,18 @@
 const prisma = require("../config/prisma");
-const { UnauthorizedError } = require("../utils/errors");
+const { ForbiddenError, UnauthorizedError } = require("../utils/errors");
 const { verifyAccessToken } = require("../utils/session");
 const { ACCESS_COOKIE_NAME, parseCookies } = require("../utils/cookies");
+
+const ENROLL_ONLY_ALLOWED_PATHS = new Set([
+  "/api/auth/mfa/enroll/start",
+  "/api/auth/mfa/enroll/confirm",
+  "/api/auth/logout",
+  "/api/auth/logout-all",
+]);
+
+function normalizePath(req) {
+  return String(req.originalUrl || req.url || "").split("?")[0].replace(/\/+$/, "") || "/";
+}
 
 async function authenticate(req, _res, next) {
   try {
@@ -56,7 +67,7 @@ async function authenticate(req, _res, next) {
     if (decoded.sessionId && prisma.session && typeof prisma.session.findUnique === "function") {
       const session = await prisma.session.findUnique({
         where: { id: decoded.sessionId },
-        select: { id: true, userId: true, revokedAt: true, expiresAt: true },
+        select: { id: true, userId: true, revokedAt: true, expiresAt: true, mfaVerified: true },
       });
       if (!session || session.userId !== user.id || session.revokedAt !== null || session.expiresAt <= new Date()) {
         throw new UnauthorizedError(
@@ -69,8 +80,22 @@ async function authenticate(req, _res, next) {
       req.sessionId = null;
     }
 
-    // If a staff account has MFA enabled, tokens must come from an MFA-verified login.
-    if (user.role !== "CUSTOMER" && user.totpEnabled && !decoded.mfaVerified) {
+    // Restricted enrollment-only session for staff without MFA enrolled:
+    // ONLY MFA enrollment endpoints and logout are permitted; every other route returns 403.
+    const isRestrictedEnrollSession =
+      decoded.scope === "MFA_ENROLL_ONLY" ||
+      (decoded.sessionId !== null && user.role !== "CUSTOMER" && !user.totpEnabled);
+
+    if (isRestrictedEnrollSession) {
+      const reqPath = normalizePath(req);
+      if (!ENROLL_ONLY_ALLOWED_PATHS.has(reqPath)) {
+        throw new ForbiddenError(
+          "MFA enrollment is required before accessing this resource",
+          "MFA_ENROLLMENT_REQUIRED"
+        );
+      }
+      req.isMfaEnrollOnly = true;
+    } else if (user.role !== "CUSTOMER" && user.totpEnabled && !decoded.mfaVerified) {
       throw new UnauthorizedError("MFA verification required", "MFA_REQUIRED");
     }
 
@@ -90,4 +115,5 @@ async function authenticate(req, _res, next) {
 
 module.exports = {
   authenticate,
+  ENROLL_ONLY_ALLOWED_PATHS,
 };

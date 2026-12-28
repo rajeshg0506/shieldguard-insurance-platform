@@ -41,6 +41,9 @@ async function listUsers(query = {}) {
         email: true,
         role: true,
         isActive: true,
+        lockoutUntil: true,
+        failedLoginAttempts: true,
+        totpEnabled: true,
         lastLoginAt: true,
         createdAt: true,
       },
@@ -362,11 +365,52 @@ async function acceptInvitation(data, context = {}) {
   return user;
 }
 
+async function unlockUser(actor, userId, context = {}) {
+  const existing = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, role: true, isActive: true, failedLoginAttempts: true, lockoutUntil: true },
+  });
+  if (!existing) {
+    throw new NotFoundError("User not found");
+  }
+  // Staff accounts (including ADMIN) must be unlocked by a DIFFERENT active ADMIN.
+  if (existing.role !== "CUSTOMER" && Number(actor.id) === Number(userId)) {
+    throw new BadRequestError(
+      "You cannot unlock your own staff account; another ADMIN must unlock it",
+      null,
+      "SELF_UNLOCK_BLOCKED"
+    );
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const u = await tx.user.update({
+      where: { id: userId },
+      data: { failedLoginAttempts: 0, lockoutUntil: null },
+      select: { id: true, role: true, isActive: true, failedLoginAttempts: true, lockoutUntil: true },
+    });
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "USER_ACCOUNT_UNLOCKED",
+        entityType: "User",
+        entityId: userId,
+        metadata: { targetRole: existing.role },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+    return u;
+  });
+
+  return updated;
+}
+
 module.exports = {
   hashInviteToken,
   listUsers,
   setUserStatus,
   setUserRole,
+  unlockUser,
   createInvitation,
   listInvitations,
   revokeInvitation,

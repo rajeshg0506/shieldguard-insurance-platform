@@ -4,6 +4,7 @@ const { authenticate } = require("../middleware/auth.middleware");
 const { requirePermission } = require("../auth/permissions");
 const { validate } = require("../middleware/validate.middleware");
 const { createSensitiveActionLimiter } = require("../middleware/rateLimit.middleware");
+const { idempotency } = require("../middleware/idempotency.middleware");
 const { idParamSchema } = require("../validators/common.validator");
 const {
   listClaimsQuerySchema,
@@ -36,6 +37,7 @@ router.post(
   "/",
   claimWriteLimiter,
   requirePermission("claim:create"),
+  idempotency("claim:create"),
   validate({ body: createClaimSchema }),
   claimController.create
 );

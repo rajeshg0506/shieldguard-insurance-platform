@@ -299,9 +299,15 @@ model Customer {
   phone            String
   dob              DateTime
   address          String
-  emergencyContact String?
-  nationalId       String?
-  isAnonymized     Boolean   @default(false)
+  emergencyContact  String?
+  nationalId        String?
+  nationalIdEnc     String?
+  nationalIdMasked  String?
+  bankAccountEnc    String?
+  bankAccountMasked String?
+  bankIfsc          String?
+  bankAccountHolder String?
+  isAnonymized      Boolean   @default(false)
   anonymizedAt     DateTime?
 
   user            User              @relation(fields: [userId], references: [id], onDelete: Restrict)
@@ -1111,4 +1117,19 @@ model RateLimitBucket {
   resetAt DateTime
 
   @@index([resetAt])
+}
+
+model IdempotencyRecord {
+  id           Int      @id @default(autoincrement())
+  scope        String
+  actorId      Int
+  key          String
+  requestHash  String
+  statusCode   Int
+  responseBody Json
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+
+  @@unique([scope, actorId, key])
+  @@index([expiresAt])
 }

@@ -19,7 +19,7 @@ const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 const { getConfigNumber } = require("./config.service");
 const { createSession, revokeAllUserSessions, hashOpaqueToken, generateOpaqueToken } = require("./session.service");
-const { sendEmailVerification, sendPasswordReset } = require("../utils/mailer");
+const { sendEmailVerification, sendPasswordReset, sendAccountLockedNotice } = require("../utils/mailer");
 
 const GENERIC_LOGIN_ERROR = "Invalid email or password";
 const GENERIC_LOCKED_ERROR =
@@ -75,7 +75,8 @@ function sanitizeUser(user) {
           dob: user.customer.dob,
           address: user.customer.address,
           emergencyContact: user.customer.emergencyContact,
-          nationalId: user.customer.nationalId,
+          nationalId: user.customer.nationalIdMasked || null,
+          bankAccountMasked: user.customer.bankAccountMasked || null,
         }
       : null,
   };
@@ -223,12 +224,14 @@ async function login(data, context = {}) {
       entityId: user.id,
       ipAddress: context.ipAddress,
     });
-    throw new AppError(GENERIC_LOCKED_ERROR, 423, "ACCOUNT_LOCKED");
+    // Return IDENTICAL status/code/message as unknown email & wrong password (no enumeration).
+    throw new UnauthorizedError(GENERIC_LOGIN_ERROR, "INVALID_CREDENTIALS");
   }
 
   const valid = await bcrypt.compare(data.password, user.password);
 
   if (!valid || !user.isActive) {
+    let lockedAt = null;
     if (!valid && user.isActive) {
       const [threshold, baseMinutes] = await Promise.all([
         getConfigNumber("auth.lockout_threshold", 5),
@@ -237,6 +240,7 @@ async function login(data, context = {}) {
       const nextAttempts = (user.failedLoginAttempts || 0) + 1;
       const lockMinutes = computeLockoutMinutes(nextAttempts, threshold, baseMinutes);
       const lockoutUntil = lockMinutes > 0 ? new Date(now.getTime() + lockMinutes * MINUTE_MS) : null;
+      if (lockoutUntil) lockedAt = lockoutUntil;
 
       await prisma.$transaction(async (tx) => {
         await tx.user.update({
@@ -256,6 +260,9 @@ async function login(data, context = {}) {
           tx
         );
       });
+      if (lockedAt) {
+        await sendAccountLockedNotice({ to: user.email, unlockAt: lockedAt });
+      }
     } else {
       await recordAudit({
         actorId: user.id,
@@ -273,17 +280,25 @@ async function login(data, context = {}) {
   if (user.role !== "CUSTOMER") {
     if (!user.totpEnabled) {
       const challengeToken = issueMfaChallengeToken(user, "MFA_ENROLL");
+      const restrictedSessionBundle = await createSession(user, {
+        ipAddress: context.ipAddress,
+        userAgent: context.userAgent,
+        mfaVerified: false,
+        scope: "MFA_ENROLL_ONLY",
+      });
       await recordAudit({
         actorId: user.id,
         action: "MFA_ENROLLMENT_CHALLENGED",
         entityType: "User",
         entityId: user.id,
+        metadata: { restrictedSessionId: restrictedSessionBundle.session.id },
         ipAddress: context.ipAddress,
       });
       return {
         mfaEnrollmentRequired: true,
         mfaRequired: false,
         challengeToken,
+        sessionBundle: restrictedSessionBundle,
         user: sanitizeUser(user),
       };
     }
@@ -363,7 +378,8 @@ async function getMe(userId) {
           dob: user.customer.dob,
           address: user.customer.address,
           emergencyContact: user.customer.emergencyContact,
-          nationalId: user.customer.nationalId,
+          nationalId: user.customer.nationalIdMasked || null,
+          bankAccountMasked: user.customer.bankAccountMasked || null,
         }
       : null,
   };

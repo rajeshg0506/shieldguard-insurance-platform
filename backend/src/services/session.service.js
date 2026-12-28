@@ -15,7 +15,7 @@ function generateOpaqueToken(bytes = 48) {
   return crypto.randomBytes(bytes).toString("hex");
 }
 
-async function createSession(user, { ipAddress = null, userAgent = null, mfaVerified = false, familyId = null } = {}, client = prisma) {
+async function createSession(user, { ipAddress = null, userAgent = null, mfaVerified = false, scope = null, familyId = null } = {}, client = prisma) {
   const refreshDays = await getConfigNumber("auth.refresh_session_days", 7, client);
   const refreshToken = generateOpaqueToken(48);
   const csrfToken = generateOpaqueToken(32);
@@ -46,6 +46,7 @@ async function createSession(user, { ipAddress = null, userAgent = null, mfaVeri
   const accessToken = issueAccessToken(user, {
     sessionId: session.id,
     mfa: Boolean(mfaVerified),
+    scope,
   });
 
   return {

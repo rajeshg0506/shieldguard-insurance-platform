@@ -25,6 +25,9 @@ function issueAccessToken(user, options = {}) {
   if (options.mfa !== undefined) {
     payload.mfa = Boolean(options.mfa);
   }
+  if (options.scope) {
+    payload.scp = options.scope;
+  }
 
   return jwt.sign(payload, jwtConfig.secret, {
     expiresIn: options.expiresIn || jwtConfig.expiresIn,
@@ -116,6 +119,7 @@ function verifyAccessToken(token) {
     passwordVersion: decoded.pv,
     sessionId: typeof decoded.sid === "string" ? decoded.sid : null,
     mfaVerified: Boolean(decoded.mfa),
+    scope: typeof decoded.scp === "string" ? decoded.scp : null,
   };
 }
 

@@ -1,49 +1,29 @@
-# Security & OWASP ASVS Level 2 Checklist
+# Security Architecture & OWASP ASVS Level 2 Checklist
 
-Status legend: **Done** | **Partial** | **Planned (Phase X)**
+> **Notice:** ShieldGuard is a **DEMO** insurance portal (test payments only). This checklist maps implemented controls against OWASP ASVS Level 2 honestly and is **not** a third-party certification or penetration test report.
 
-| Area | Control | Status | Notes |
+## Summary Status
+| Area | ASVS Ref | Status | Notes |
 | --- | --- | --- | --- |
-| Auth & Passwords | bcrypt default cost 12, enforce >= 12 outside test | **Done (Step 0)** | `backend/src/config/env.js` |
-| Auth & Passwords | 72-byte UTF-8 password cap | **Done (Step 0)** | `auth.validator.js`, `auth.service.js`, `customer.service.js` |
-| Auth & Passwords | Min 12 chars + breached-password check | Planned (Phase 5) | Currently min 8 chars + letter & number |
-| Auth & Enumeration | Dummy bcrypt compare on unknown email, generic login error | **Done (Step 0)** | Unknown/wrong/deactivated all return `401 Invalid email or password` |
-| Auth & Enumeration | Anti-enumeration registration (`202` generic response) | **Done (Step 0)** | No email-existence oracle on `POST /api/auth/register` |
-| Sessions | `passwordVersion` revocation on password change, logout, deactivation, role change | **Done (Phase 1 / 2 / 3)** | `utils/session.js`; legacy unversioned tokens rejected |
-| Sessions | 15m access token default (`JWT_EXPIRES_IN=15m`) | **Done (Step 0)** | Still in `localStorage` until Phase 5 cookie migration |
-| Sessions | Rotating refresh cookie (HttpOnly/Secure/SameSite), Session table, CSRF | Planned (Phase 5) |  |
-| Secrets | Reject `JWT_SECRET < 32` or weak/placeholder outside `test` | **Done (Step 0)** | Verified against `backend/.env` |
-| MFA | Mandatory TOTP + recovery codes for staff roles | Planned (Phase 5) |  |
-| Lockout / Rate Limit | IP rate limits on API & auth routes | **Partial** | In-memory; PG-backed shared store + per-account lockout in Phase 5 |
-| Authorization | Agent scoped strictly to assigned customers | **Done (Phase 1)** | Verified on real PostgreSQL |
-| Authorization | Central 6-role matrix + maker-checker (`actor != creator`) | **Done (Phase 2)** | `backend/src/auth/permissions.js`; ADMIN excluded from daily approvals |
-| Authorization | Last active ADMIN protected from deactivation & demotion | **Done (Phase 3)** | Row-locked `FOR UPDATE` check in `admin.service.js` |
-| Authorization | Staff invitations (SHA-256 single-use expiring token, never logged, mail adapter) | **Done (Phase 2 / 3)** | Atomic claim; `mailer.js` masks emails & never logs raw token |
-| Authorization | Dual claim approval above snapshotted limit; restart if 2nd approver edits amount | **Done (Phase 2 / 3)** | `approvalLimitSnapshot`, `firstApprovedAmount`, `secondApprovedAmount` |
-| Authorization | Two-person FINANCE offline payment verification with same-customer proof doc | **Done (Phase 2 / 3)** | Mandatory ref & same-customer proof doc; recorder != verifier |
-| Authorization | Isolated role dashboard APIs & React 403 guards | **Done (Phase 3)** | Exact key sets verified on real PostgreSQL; cross-role returns `403` |
-| Configuration | Typed min/max/TTL validation + audit logging on `SystemConfig` | **Done (Phase 3)** | `CONFIG_RULES` in `config.service.js` |
-| Authorization | Proposal approver != Policy issuer (different UNDERWRITER) | **Done (Phase 4A)** | `Policy.proposalId`, `assertNotSelfApproval` on both creator and reviewer |
-| Authorization | KYC maker-checker (`actor != submittedById`), masked ID + keyed HMAC | **Done (Phase 4A / 4B)** | Full number discarded immediately; duplicate PAN/ID blocked via `documentNumberHmac` |
-| Data Integrity | Policy starts `PENDING_PAYMENT`, activates only on verified payment | **Done (Phase 4A / 4B)** | Unified `settleVerifiedSchedulePayment` for Razorpay & two-person offline |
-| Payments | `PaymentAttempt` tied to `PremiumSchedule`, one open attempt (`openScheduleId UNIQUE`) | **Done (Phase 4B)** | Failed/expired attempts release slot; partial/tampered/wrong-currency rejected |
-| Payments | Razorpay TEST raw-body HMAC webhook + `timingSafeEqual` + atomic event-ID tx | **Done (Phase 4B)** | Dedicated webhook rate limit + pre-parser header check; `WebhookEvent` inserted inside settlement tx so mid-way failures roll back cleanly |
-| Payments | Receipts only for `PAID` + extended daily reconciliation alerts | **Done (Phase 4B)** | Checks missing ref, `RECEIPT_WITHOUT_PAID_SOURCE`, and `PAID_ATTEMPT_POLICY_NOT_ACTIVE` |
-| Secrets | Dedicated `KYC_HMAC_KEY` required (32+ chars, non-weak) outside `test` | **Done (Phase 4B)** | Server refuses to boot without separate `KYC_HMAC_KEY` |
-| Claims | Full lifecycle (`INTIMATED → CLOSED`), deductible, duplicate flag, doc requests | **Done (Phase 4C-1)** | Exact `BigInt` deductible math; `ClaimStatusHistory` turnaround trail |
-| Cancellations | Free-look cancellation with Underwriter review & Finance refund payout | **Done (Phase 4C-1)** | Refund derived strictly from verified `PAID` receipts; maker-checker enforced |
-| Documents | Customer Information Sheet JSON & PDF with embedded `₹` font glyph | **Done (Phase 4C-1)** | Falls back to `"INR "` when no `U+20B9` TTF font is available |
-| Data Integrity | Server-priced `PENDING` payments, no `/pay`, DB unique `(policyId, billingPeriod)` | **Done (Phase 1)** | Verified under parallel load on real PostgreSQL |
-| Data Integrity | Fail-closed row lock helper (`lockPolicyRow`) | **Done (Step 0)** | Throws outside `test` if `$queryRaw` missing |
-| Data Integrity | Flat `$transaction` bodies with post-commit hydration (no `pg@9` concurrent client query warning) | **Done (Phase 3)** | `policy`, `customer`, `proposal`, `claim`, `payment`, `config` services |
-| Data Retention | `ON DELETE RESTRICT` on financial/document FKs, soft deactivation | **Done (Step 0)** | Migration `20261228120000_step0_restrict_deletes` |
-| Input Validation | `.strict()` on auth, policy, claim, payment, admin, proposal writes | **Partial** | Complete all remaining write schemas in Phase 5 |
-| Uploads | MIME/ext allowlist, UUID names, traversal check | **Partial** | Magic bytes, malware hook, private storage outside `src/`, count limits in Phase 5 |
-| Encryption | AES-256-GCM for national ID & bank details + masking | Planned (Phase 5) |  |
-| Headers / CORS | Helmet, body limit `1mb`, explicit CORS check | **Partial** | Strict CSP, HSTS, reject `*` with credentials in Phase 5 |
-| Audit Log | Structured logging with secret redaction, DB audit rows | **Partial** | Append-only DB trigger & sensitive-view logging in Phase 5 |
-| CSV Safety | Formula-injection neutralization | **Done (Phase 1)** | `utils/csv.js` |
+| Authentication & Passwords | V2.1 | **Done** | bcrypt cost 12 (`>=12` enforced outside `test`), min 12 chars, 72-byte UTF-8 cap, offline common/breached denylist, repetition/email/name checks |
+| Credential Stuffing / Brute Force | V2.2 | **Done** | Per-account exponential backoff lockout (cap 24h), identical `401` response & dummy bcrypt compare for unknown/wrong/locked/inactive accounts, owner lockout email notice, ADMIN/peer-ADMIN unlock endpoint, fail-closed PG-backed rate limits on login/reset/MFA |
+| Multi-Factor Auth (MFA) | V2.8 | **Done** | Mandatory RFC 6238 TOTP for every non-customer role; restricted `MFA_ENROLL_ONLY` sessions block all non-enrollment routes with `403`; `totpLastStep` replay protection; 10 salted scrypt single-use recovery codes; server-shell break-glass script (zero PII in audit/stdout) |
+| Email Verification & Reset | V2.5 | **Done** | SHA-256 hashed single-use expiring tokens; anti-enumeration `202` responses; reset revokes all sessions and clears lockout |
+| Sessions & Cookies | V3.2–V3.5 | **Done** | Zero `localStorage` tokens; 15m `sg_access` + rotating `sg_refresh` in `HttpOnly`, `SameSite=Lax`, `Secure` (prod) cookies backed by PostgreSQL `Session` table; reuse detection revokes entire token family; `GET/DELETE /api/auth/sessions`, `logout`, `logout-all` |
+| CSRF Protection | V4.2 | **Done** | Double-submit `sg_csrf` cookie + `X-CSRF-Token` verified with `crypto.timingSafeEqual` on all mutating cookie-authenticated requests |
+| Access Control & Maker-Checker | V4.1–V4.3 | **Done** | Central default-deny permission matrix across 6 roles (`ADMIN` excluded from daily approvals), strict agent customer scoping, `actor != creator` maker-checker on KYC/proposals/policy issuance/endorsements/dual claim approvals/free-look refunds/offline payments/privacy erasure |
+| Input Validation & Mass Assignment | V5.1 | **Done** | Strict Zod v4 schemas rejecting unknown fields on write routes; server-only `BigInt` pricing & GST calculations; `8kb` body cap on public quote |
+| Data Protection & Encryption | V6.2–V6.4 | **Done (5B)** | Key-versioned AES-256-GCM (`v1:...`, `AAD=version`) for TOTP secrets, `nationalIdEnc`, and `bankAccountEnc`; masked API/UI/export outputs; audited view endpoint `GET /api/customers/:id/sensitive`; dry-run migration script `scripts/encrypt-customer-pii.js` |
+| Audit Logging & Privacy | V7.1–V7.4 | **Done (5B)** | PostgreSQL `BEFORE UPDATE OR DELETE` trigger makes `AuditLog` append-only while remaining compatible with soft deactivation and privacy erasure; `sanitizeAuditMetadata` strips PII/secret keys before write |
+| File Upload Security | V12.1–V12.5 | **Done (5B)** | Private storage (`backend/private_uploads/`, outside web root), random UUID filenames, size/count limits, magic-byte content inspection, fail-closed malware-scan hook when `MALWARE_SCAN_ENABLED=true`, `attachment` + `nosniff` downloads |
+| HTTP Security Headers & CORS | V14.4–V14.5 | **Done (5B)** | Strict Helmet CSP (`default-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`), HSTS in production, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex, nofollow` by default, explicit CORS allowlist refusing startup on `"*"` with credentials |
+| Idempotency & Concurrency | V11.1 | **Done** | PostgreSQL row locks (`FOR UPDATE`) on money/coverage/issuance; `Idempotency-Key` middleware on payment & claim creation; atomic webhook event + settlement transaction |
+| Dependency Hygiene | V14.2 | **Partial (see below)** | Removed unused `express-validator`. `frontend`: **0 vulnerabilities** (`npm audit fix`). `backend`: **0 critical**; all direct runtime issues fixed (`zod`, `multer`, `body-parser`, `morgan`, `cross-spawn`, `brace-expansion`, `fast-uri`). Remaining: `4 high, 2 moderate` transitive advisories solely inside `prisma@7` CLI (`effect`, `mysql2` — unused on PostgreSQL) and `nodemon` (`minimatch` dev-only); fixing requires breaking `prisma@8` major upgrade |
 
-## Required Manual Secret Rotation
-- Rotate the weak PostgreSQL password and 31-character `JWT_SECRET` in `backend/.env`.
-- Never commit `.env`, `backups/`, or `src/uploads/`.
+## Items NOT Done Yet (Planned for Phase 6 / Pre-Production)
+- **Containerization, TLS reverse proxy & CI gates:** Dockerfiles, `docker-compose`, Nginx/Caddy HTTPS termination, GitHub Actions pipeline (lint, test, real-PG, audit, secret scan).
+- **Playwright E2E & load testing:** End-to-end browser verification and k6/autocannon benchmarks.
+- **External mail transport:** `mailer.js` is console-safe in dev; wire SMTP/SES/Resend with SPF/DKIM/DMARC before real users.
+- **KMS / HSM secret storage:** Move `JWT_SECRET`, `KYC_HMAC_KEY`, and `DATA_ENCRYPTION_KEYS` out of `.env` into a managed secrets vault.
+- **Automated encrypted off-site backups & scheduled restore verification.**
+- **Third-party penetration test, legal/DPDP/IRDAI compliance review, and live payment provider onboarding** before real customers or real money.

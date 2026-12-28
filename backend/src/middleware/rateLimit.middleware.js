@@ -1,28 +1,53 @@
 const { rateLimit } = require("express-rate-limit");
 const { getEnv } = require("../config/env");
 const { PostgresRateLimitStore } = require("./pgRateLimitStore");
+const logger = require("../utils/logger");
 
 function shouldUsePgStore() {
   return process.env.NODE_ENV !== "test" || process.env.ENABLE_PG_RATE_LIMIT_TEST === "true";
 }
 
-function buildRateLimitOptions(prefix, windowMs, max, message, { forceEnableInTest = false } = {}) {
+function buildRateLimitOptions(prefix, windowMs, max, message, { forceEnableInTest = false, failClosed = false } = {}) {
   const opts = {
     windowMs,
     max,
     standardHeaders: true,
     legacyHeaders: false,
+    passOnStoreError: !failClosed,
     message: {
       success: false,
       code: "RATE_LIMITED",
       message,
     },
-    skip: () => process.env.NODE_ENV === "test" && !forceEnableInTest && process.env.ENABLE_PG_RATE_LIMIT_TEST !== "true",
+    skip: () =>
+      process.env.NODE_ENV === "test" &&
+      !forceEnableInTest &&
+      process.env.ENABLE_PG_RATE_LIMIT_TEST !== "true",
   };
   if (shouldUsePgStore()) {
     opts.store = new PostgresRateLimitStore({ prefix, windowMs });
   }
   return opts;
+}
+
+// Wrap a limiter so any store outage on critical auth routes (login, reset, MFA) fails CLOSED (503).
+function wrapFailClosed(limiter, label) {
+  return (req, res, next) => {
+    limiter(req, res, (err) => {
+      if (err) {
+        logger.error("Rate limit store unavailable (fail-closed)", {
+          label,
+          errorMessage: err.message,
+        });
+        return res.status(503).json({
+          success: false,
+          code: "RATE_LIMIT_UNAVAILABLE",
+          message: "Service temporarily unavailable. Please retry shortly.",
+        });
+      }
+      return next();
+    });
+  };
 }
 
 function createApiLimiter() {
@@ -39,7 +64,8 @@ function createApiLimiter() {
       "api",
       env.RATE_LIMIT_WINDOW_MS,
       env.RATE_LIMIT_MAX,
-      "Too many requests. Please slow down and try again shortly."
+      "Too many requests. Please slow down and try again shortly.",
+      { failClosed: false }
     )
   );
 }
@@ -53,15 +79,38 @@ function createAuthLimiter(options = {}) {
     }
   })();
 
-  return rateLimit(
+  const limiter = rateLimit(
     buildRateLimitOptions(
-      "auth",
+      options.prefix || "auth",
       env.RATE_LIMIT_WINDOW_MS,
       options.max || env.AUTH_RATE_LIMIT_MAX,
       "Too many authentication attempts. Please try again later.",
-      options
+      { ...options, failClosed: false }
     )
   );
+  return limiter;
+}
+
+// Dedicated fail-closed limiter for login, password reset, and MFA endpoints.
+function createFailClosedAuthLimiter(options = {}) {
+  const env = (() => {
+    try {
+      return getEnv();
+    } catch {
+      return { RATE_LIMIT_WINDOW_MS: 15 * 60 * 1000, AUTH_RATE_LIMIT_MAX: 20 };
+    }
+  })();
+
+  const limiter = rateLimit(
+    buildRateLimitOptions(
+      options.prefix || "auth-strict",
+      env.RATE_LIMIT_WINDOW_MS,
+      options.max || env.AUTH_RATE_LIMIT_MAX,
+      "Too many authentication attempts. Please try again later.",
+      { ...options, failClosed: true }
+    )
+  );
+  return wrapFailClosed(limiter, options.prefix || "auth-strict");
 }
 
 function createSensitiveActionLimiter(prefix = "sensitive", max = 30) {
@@ -78,7 +127,8 @@ function createSensitiveActionLimiter(prefix = "sensitive", max = 30) {
       prefix,
       env.RATE_LIMIT_WINDOW_MS,
       max,
-      "Too many sensitive action requests. Please try again shortly."
+      "Too many sensitive action requests. Please try again shortly.",
+      { failClosed: false }
     )
   );
 }
@@ -98,7 +148,7 @@ function createPublicQuoteLimiter(options = {}) {
       env.RATE_LIMIT_WINDOW_MS,
       options.max || env.PUBLIC_QUOTE_RATE_LIMIT_MAX,
       "Too many public quote requests. Please try again later.",
-      options
+      { ...options, failClosed: false }
     )
   );
 }
@@ -109,7 +159,8 @@ function createWebhookLimiter() {
       "webhook",
       60 * 1000,
       120,
-      "Too many webhook requests. Please retry shortly."
+      "Too many webhook requests. Please retry shortly.",
+      { failClosed: false }
     )
   );
 }
@@ -117,6 +168,8 @@ function createWebhookLimiter() {
 module.exports = {
   createApiLimiter,
   createAuthLimiter,
+  createFailClosedAuthLimiter,
+  wrapFailClosed,
   createSensitiveActionLimiter,
   createPublicQuoteLimiter,
   createWebhookLimiter,

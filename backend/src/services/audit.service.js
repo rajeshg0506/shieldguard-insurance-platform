@@ -2,18 +2,70 @@ const prisma = require("../config/prisma");
 const logger = require("../utils/logger");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 
+// Audit metadata must NEVER store personal data or secrets.
+const BLOCKED_METADATA_KEYS = new Set([
+  "email",
+  "phone",
+  "address",
+  "name",
+  "fullname",
+  "dob",
+  "emergencycontact",
+  "nationalid",
+  "nationalidenc",
+  "pan",
+  "aadhaar",
+  "bankaccount",
+  "bankaccountenc",
+  "bankifsc",
+  "bankaccountholder",
+  "password",
+  "passwordhash",
+  "token",
+  "refreshtoken",
+  "invitetoken",
+  "resettoken",
+  "challengetoken",
+  "secret",
+  "totpsecret",
+  "recoverycode",
+  "recoverycodes",
+]);
+
+function sanitizeAuditMetadata(value) {
+  if (value === null || value === undefined) return undefined;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeAuditMetadata(item)).filter((v) => v !== undefined);
+  }
+  if (typeof value === "object" && !(value instanceof Date)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (BLOCKED_METADATA_KEYS.has(k.toLowerCase())) {
+        continue;
+      }
+      const cleaned = sanitizeAuditMetadata(v);
+      if (cleaned !== undefined) {
+        out[k] = cleaned;
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+  return value;
+}
+
 async function recordAudit(
   { actorId = null, action, entityType, entityId = null, metadata = null, ipAddress = null },
   client = prisma
 ) {
   try {
+    const safeMetadata = sanitizeAuditMetadata(metadata);
     await client.auditLog.create({
       data: {
         actorId,
         action,
         entityType,
         entityId,
-        metadata: metadata || undefined,
+        metadata: safeMetadata,
         ipAddress: ipAddress || null,
       },
     });
@@ -79,4 +131,5 @@ async function listAuditLogs(query = {}) {
 module.exports = {
   recordAudit,
   listAuditLogs,
+  sanitizeAuditMetadata,
 };

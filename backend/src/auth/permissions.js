@@ -202,6 +202,7 @@ const ROLE_PERMISSIONS = Object.freeze({
     "document:read",
     "commission:read",
     "admin:users",
+    "admin:unlock",
     "admin:invitations",
     "admin:config",
     "audit:read",

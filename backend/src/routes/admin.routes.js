@@ -37,6 +37,12 @@ router.patch(
   validate({ params: idParamSchema, body: updateUserRoleSchema }),
   adminController.setUserRole
 );
+router.post(
+  "/users/:id/unlock",
+  requirePermission("admin:unlock"),
+  validate({ params: idParamSchema }),
+  adminController.unlockUser
+);
 
 router.get(
   "/invitations",
