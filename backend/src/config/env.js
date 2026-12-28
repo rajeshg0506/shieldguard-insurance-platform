@@ -1,12 +1,47 @@
 const { z } = require("zod");
 
+const WEAK_JWT_SECRET_VALUES = new Set([
+  "secret",
+  "jwt_secret",
+  "jwt-secret",
+  "changeme",
+  "change-me",
+  "password",
+  "default",
+  "development",
+  "dev-secret",
+  "supersecret",
+  "mysecretkey",
+  "your-secret-key",
+  "insurance-secret",
+  "shieldguard-secret",
+]);
+
+const WEAK_JWT_SECRET_SUBSTRINGS = [
+  "replace-with",
+  "change-this",
+  "changeme",
+  "your-secret",
+  "your_secret",
+  "example-secret",
+  "dummy-secret",
+  "placeholder",
+  "super-secret-key",
+];
+
+function isWeakJwtSecret(secret) {
+  const normalized = String(secret || "").trim().toLowerCase();
+  if (WEAK_JWT_SECRET_VALUES.has(normalized)) return true;
+  if (WEAK_JWT_SECRET_SUBSTRINGS.some((s) => normalized.includes(s))) return true;
+  if (new Set(secret).size < 6) return true;
+  return false;
+}
+
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().min(1).max(65535).default(5000),
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
-  JWT_SECRET: z
-    .string()
-    .min(16, "JWT_SECRET must be at least 16 characters long"),
+  JWT_SECRET: z.string().min(1, "JWT_SECRET is required"),
   JWT_EXPIRES_IN: z.string().min(1).default("7d"),
   BCRYPT_SALT_ROUNDS: z.coerce.number().int().min(4).max(14).default(10),
   CORS_ORIGIN: z.string().default("http://localhost:5173"),
@@ -30,10 +65,17 @@ function getEnv() {
     throw new Error(`Invalid environment configuration: ${details}`);
   }
 
-  if (parsed.data.NODE_ENV === "production" && parsed.data.JWT_SECRET.length < 32) {
-    throw new Error(
-      "Invalid environment configuration: JWT_SECRET must be at least 32 characters in production"
-    );
+  if (parsed.data.NODE_ENV !== "test") {
+    if (parsed.data.JWT_SECRET.length < 32) {
+      throw new Error(
+        "Invalid environment configuration: JWT_SECRET must be at least 32 characters"
+      );
+    }
+    if (isWeakJwtSecret(parsed.data.JWT_SECRET)) {
+      throw new Error(
+        "Invalid environment configuration: JWT_SECRET is too weak or uses a known placeholder value"
+      );
+    }
   }
 
   const corsOrigins = parsed.data.CORS_ORIGIN.split(",")
@@ -56,5 +98,6 @@ function resetEnvCache() {
 module.exports = {
   getEnv,
   resetEnvCache,
+  isWeakJwtSecret,
   envSchema,
 };

@@ -9,7 +9,7 @@ Full-stack insurance management platform built with **Node.js, Express 5, Prisma
 - **Customer 360 Management**: Full CRUD, search/pagination, agent assignment, CSV export, and linked policies/documents view.
 - **Policy Lifecycle**: Issue policies with collision-resistant `POL-*` numbers, auto-expiration sync, atomic renewals (`POST /:id/renew`), cancellations with reason, upcoming-renewal tracking (`?days=30`), PDF Certificate downloads, and CSV export.
 - **Claims Processing**: Submission against `ACTIVE` policies with coverage-limit validation, strict state-machine transitions (`PENDING -> UNDER_REVIEW -> APPROVED | REJECTED`), partial approvals, reviewer notes, automatic notifications, PDF Claim Summary downloads, and CSV export.
-- **Premium Payments**: Record payments, automatic `OVERDUE` status sync, `Mark Paid` workflow, PDF Receipt downloads, and CSV export.
+- **Premium Payments**: Server-calculated pending payment requests (no client-controlled amount or status; `PATCH /api/payments/:id/pay` removed), duplicate-period blocking across `PENDING`/`OVERDUE`/`PAID`, automatic `OVERDUE` status sync, PDF summaries, and CSV export. (Online payments arrive in Phase 4.)
 - **Secure Document Vault**: Multipart uploads (PDF, PNG, JPG, JPEG, WEBP, DOC, DOCX; 5 MB default limit) linked to customers, policies, or claims, UUID filenames, authenticated downloads with path-traversal protection, and clean deletion from disk + DB.
 - **Notifications & Audit Logs**: Persistent in-app notifications with unread badge counts, plus an immutable admin-only audit trail covering logins, policy changes, claim decisions, payments, and file events.
 - **Dashboard & Analytics**: Role-aware KPIs (active policies, total coverage, collected/pending/overdue revenue, loss ratio), 6-month revenue vs. claims chart, status/category breakdowns, upcoming renewals, and overdue payment alerts.
@@ -18,7 +18,7 @@ Full-stack insurance management platform built with **Node.js, Express 5, Prisma
 
 - **Prisma 7 PostgreSQL Driver Adapter**: Configured via `@prisma/adapter-pg` and `pg.Pool` with pool sizing and timeouts.
 - **Decimal Financial Precision**: Money fields use PostgreSQL `DECIMAL(12,2)` instead of `DOUBLE PRECISION`.
-- **Fail-Fast Env Validation**: `src/config/env.js` validates required environment variables and enforces a 32+ character `JWT_SECRET` in production.
+- **Fail-Fast Env Validation**: `src/config/env.js` validates required environment variables and refuses a `JWT_SECRET` shorter than 32 characters or matching known weak/placeholder values in every environment except `test`.
 - **Centralized Error Handling**: Maps `AppError`, `ZodError`, Prisma (`P2002`, `P2025`, `P2003`, etc.), Multer, JWT, and malformed JSON errors to consistent JSON responses with `X-Request-Id`.
 - **Security Hardening**: Helmet headers, configurable CORS allowlist, JSON body size cap (`1mb`), general + auth rate limits, CSV formula-injection neutralization, structured log redaction, and graceful `SIGINT`/`SIGTERM` shutdown.
 - **Health Probes**: `/api/health/live`, `/api/health/ready` (DB ping + latency), and `/api/health`.
@@ -37,14 +37,16 @@ npm install
 # Copy .env.example to .env and configure DATABASE_URL and JWT_SECRET
 npm run prisma:generate
 npm run prisma:migrate
+# Optional for local development only (refuses to run in NODE_ENV=production):
+# Set SEED_DEFAULT_PASSWORD (min 12 characters) in your shell before running:
 npm run seed
 npm run dev
 ```
 
-Default demo accounts created by `npm run seed` (password: `ShieldGuard123!`, override with `SEED_DEFAULT_PASSWORD`):
-- **Admin**: `admin@shieldguard.demo`
-- **Agent**: `agent@shieldguard.demo`
-- **Customer**: `customer@shieldguard.demo`
+Generate a strong `JWT_SECRET` (64+ random characters):
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
+```
 
 ### 2. Frontend
 ```bash
@@ -70,10 +72,10 @@ cd frontend && npm run lint && npm run build
 | `/api/health` | `/live`, `/ready`, `/` |
 | `/api/auth` | `POST /register`, `POST /login`, `GET /me`, `PATCH /me`, `POST /change-password`, `POST /logout` |
 | `/api/plans` | `GET /`, `POST /quote`, `POST /` (Admin), `PATCH /:id` (Admin) |
-| `/api/customers` | `GET /`, `GET /agents`, `GET /export`, `POST /`, `GET /:id`, `PATCH /:id`, `DELETE /:id` (Admin) |
-| `/api/policies` | `GET /`, `GET /expiring`, `GET /export`, `POST /`, `GET /:id`, `GET /:id/certificate`, `PATCH /:id`, `POST /:id/renew`, `POST /:id/cancel` |
-| `/api/claims` | `GET /`, `GET /export`, `POST /`, `GET /:id`, `GET /:id/summary`, `PATCH /:id/review` |
-| `/api/payments` | `GET /`, `GET /export`, `POST /`, `GET /:id`, `GET /:id/receipt`, `PATCH /:id/pay` |
+| `/api/customers` | `GET /`, `GET /unassigned` (Admin), `GET /agents`, `GET /export`, `POST /`, `GET /:id`, `PATCH /:id`, `PATCH /:id/assign-agent` (Admin), `DELETE /:id` (Admin) |
+| `/api/policies` | `GET /`, `GET /expiring`, `GET /export`, `POST /` (Admin), `GET /:id`, `GET /:id/certificate`, `PATCH /:id` (Admin, notes only), `POST /:id/renew` (Admin), `POST /:id/cancel` (Admin) |
+| `/api/claims` | `GET /`, `GET /export`, `POST /`, `GET /:id`, `GET /:id/summary`, `PATCH /:id/review` (Admin) |
+| `/api/payments` | `GET /`, `GET /export`, `POST /` (always `PENDING`, server-priced), `GET /:id`, `GET /:id/receipt` |
 | `/api/documents` | `GET /`, `POST /` (multipart `file`), `GET /:id/download`, `DELETE /:id` |
 | `/api/dashboard` | `GET /` |
 | `/api/notifications` | `GET /`, `PATCH /read-all`, `PATCH /:id/read` |

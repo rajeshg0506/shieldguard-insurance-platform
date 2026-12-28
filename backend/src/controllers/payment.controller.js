@@ -18,21 +18,7 @@ const create = async (req, res) => {
   });
   res.status(201).json({
     success: true,
-    message: "Payment recorded successfully",
-    data,
-  });
-};
-
-const markPaid = async (req, res) => {
-  const data = await paymentService.markPaymentPaid(
-    req.user,
-    req.validated.params.id,
-    req.body,
-    { ipAddress: req.ip }
-  );
-  res.json({
-    success: true,
-    message: "Payment marked as PAID",
+    message: "Pending payment request created. Online payment coming soon.",
     data,
   });
 };
@@ -49,6 +35,7 @@ const exportCsv = async (req, res) => {
     { label: "Receipt Number", key: "receiptNumber" },
     { label: "Policy Number", value: (r) => r.policy?.policyNumber || "" },
     { label: "Customer", value: (r) => r.policy?.customer?.user?.name || "" },
+    { label: "Billing Period", key: "billingPeriod" },
     { label: "Amount", key: "amount" },
     { label: "Status", key: "paymentStatus" },
     { label: "Method", key: "paymentMethod" },
@@ -62,7 +49,6 @@ module.exports = {
   list,
   getById,
   create,
-  markPaid,
   downloadReceipt,
   exportCsv,
 };

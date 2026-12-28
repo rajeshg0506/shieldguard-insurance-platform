@@ -1,8 +1,8 @@
 const prisma = require("../config/prisma");
-const { BadRequestError, NotFoundError } = require("../utils/errors");
-const { assertCustomerAccess, canTransitionClaim } = require("../utils/access");
+const { BadRequestError, ForbiddenError, NotFoundError } = require("../utils/errors");
+const { assertCustomerAccess, canTransitionClaim, isAdmin } = require("../utils/access");
 const { generateClaimNumber } = require("../utils/generators");
-const { toNumber } = require("../utils/money");
+const { formatMinorUnits, toMinorUnits, toNumber } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { recordAudit } = require("./audit.service");
 const { createNotification, notifyStaff } = require("./notification.service");
@@ -36,6 +36,42 @@ function serializeClaim(claim) {
   };
 }
 
+function toUtcDateOnlyMs(date) {
+  const d = new Date(date);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+// Count each claim once: approved amount for APPROVED, claimed amount for open, 0 for REJECTED.
+function computeUsedCoverageUnits(claims, excludeClaimId = null) {
+  let total = 0n;
+  for (const c of claims) {
+    if (excludeClaimId !== null && c.id === excludeClaimId) continue;
+    if (c.status === "APPROVED") {
+      total += toMinorUnits(c.approvedAmount !== null && c.approvedAmount !== undefined ? c.approvedAmount : c.claimAmount);
+    } else if (c.status === "PENDING" || c.status === "UNDER_REVIEW") {
+      total += toMinorUnits(c.claimAmount);
+    }
+    // REJECTED contributes 0
+  }
+  return total;
+}
+
+function assertIncidentDateInPolicyPeriod(incidentDate, policy) {
+  const incMs = toUtcDateOnlyMs(incidentDate);
+  const startMs = toUtcDateOnlyMs(policy.startDate);
+  const endMs = toUtcDateOnlyMs(policy.endDate);
+  const todayMs = toUtcDateOnlyMs(new Date());
+
+  if (incMs > todayMs) {
+    throw new BadRequestError("Incident date cannot be in the future");
+  }
+  if (incMs < startMs || incMs > endMs) {
+    throw new BadRequestError(
+      `Incident date must fall within the policy period (${new Date(startMs).toISOString().slice(0, 10)} to ${new Date(endMs).toISOString().slice(0, 10)})`
+    );
+  }
+}
+
 function buildClaimWhere(user, query = {}) {
   const where = {};
   const policyFilter = {};
@@ -43,7 +79,7 @@ function buildClaimWhere(user, query = {}) {
   if (user.role === "CUSTOMER") {
     policyFilter.customer = { userId: user.id };
   } else if (user.role === "AGENT") {
-    policyFilter.customer = { OR: [{ agentId: user.id }, { agentId: null }] };
+    policyFilter.customer = { agentId: user.id };
   }
   if (query.customerId) {
     policyFilter.customerId = Number(query.customerId);
@@ -128,42 +164,61 @@ async function getClaimById(user, id) {
 async function createClaim(actor, data, context = {}) {
   await syncExpiredPolicies();
 
-  const policy = await prisma.policy.findUnique({
-    where: { id: data.policyId },
-    include: {
-      customer: {
-        include: { user: { select: { id: true, name: true, email: true } } },
+  const { claim, policy } = await prisma.$transaction(async (tx) => {
+    if (typeof tx.$queryRaw === "function") {
+      await tx.$queryRaw`SELECT id FROM "Policy" WHERE id = ${data.policyId} FOR UPDATE`;
+    }
+
+    const foundPolicy = await tx.policy.findUnique({
+      where: { id: data.policyId },
+      include: {
+        customer: {
+          include: { user: { select: { id: true, name: true, email: true } } },
+        },
       },
-    },
-  });
+    });
 
-  if (!policy) {
-    throw new NotFoundError("Policy not found");
-  }
+    if (!foundPolicy) {
+      throw new NotFoundError("Policy not found");
+    }
 
-  assertCustomerAccess(actor, policy.customer);
+    assertCustomerAccess(actor, foundPolicy.customer);
 
-  if (policy.status !== "ACTIVE") {
-    throw new BadRequestError(
-      `Claims can only be submitted on ACTIVE policies (current status: ${policy.status})`
-    );
-  }
+    if (foundPolicy.status !== "ACTIVE") {
+      throw new BadRequestError(
+        `Claims can only be submitted on ACTIVE policies (current status: ${foundPolicy.status})`
+      );
+    }
 
-  const coverage = toNumber(policy.coverageAmount);
-  if (coverage > 0 && data.claimAmount > coverage) {
-    throw new BadRequestError(
-      `Claim amount (${data.claimAmount}) exceeds policy coverage limit (${coverage})`
-    );
-  }
+    if (!data.incidentDate) {
+      throw new BadRequestError("Incident date is required");
+    }
+    assertIncidentDateInPolicyPeriod(data.incidentDate, foundPolicy);
 
-  const claim = await prisma.$transaction(async (tx) => {
+    const existingClaims = await tx.claim.findMany({
+      where: { policyId: foundPolicy.id },
+      select: { id: true, status: true, claimAmount: true, approvedAmount: true },
+    });
+
+    const coverageUnits = toMinorUnits(foundPolicy.coverageAmount);
+    const usedUnits = computeUsedCoverageUnits(existingClaims);
+    const remainingUnits = coverageUnits - usedUnits;
+    const requestedUnits = toMinorUnits(data.claimAmount);
+
+    if (coverageUnits > 0n && requestedUnits > remainingUnits) {
+      const displayRemaining = remainingUnits > 0n ? formatMinorUnits(remainingUnits) : "0.00";
+      throw new BadRequestError(
+        `Claim amount (${formatMinorUnits(requestedUnits)}) exceeds remaining policy coverage (${displayRemaining})`
+      );
+    }
+
     const created = await tx.claim.create({
       data: {
         policyId: data.policyId,
         claimNumber: generateClaimNumber(),
-        claimAmount: data.claimAmount,
+        claimAmount: formatMinorUnits(requestedUnits),
         reason: data.reason,
-        incidentDate: data.incidentDate || new Date(),
+        incidentDate: data.incidentDate,
         status: "PENDING",
       },
       include: {
@@ -185,8 +240,9 @@ async function createClaim(actor, data, context = {}) {
         entityId: created.id,
         metadata: {
           claimNumber: created.claimNumber,
-          policyNumber: policy.policyNumber,
+          policyNumber: foundPolicy.policyNumber,
           claimAmount: data.claimAmount,
+          incidentDate: data.incidentDate.toISOString(),
         },
         ipAddress: context.ipAddress,
       },
@@ -195,17 +251,17 @@ async function createClaim(actor, data, context = {}) {
 
     await createNotification(
       {
-        userId: policy.customer.userId,
+        userId: foundPolicy.customer.userId,
         type: "CLAIM_SUBMITTED",
         title: "Claim Submitted",
-        message: `Claim ${created.claimNumber} for policy ${policy.policyNumber} has been submitted for review.`,
+        message: `Claim ${created.claimNumber} for policy ${foundPolicy.policyNumber} has been submitted for review.`,
         entityType: "Claim",
         entityId: created.id,
       },
       tx
     );
 
-    return created;
+    return { claim: created, policy: foundPolicy };
   });
 
   await notifyStaff({
@@ -220,46 +276,76 @@ async function createClaim(actor, data, context = {}) {
 }
 
 async function reviewClaim(actor, id, data, context = {}) {
-  const existing = await prisma.claim.findUnique({
-    where: { id },
-    include: {
-      policy: {
-        include: {
-          customer: {
-            include: { user: { select: { id: true, name: true, email: true } } },
-          },
-        },
-      },
-    },
-  });
-
-  if (!existing) {
-    throw new NotFoundError("Claim not found");
-  }
-
-  assertCustomerAccess(actor, existing.policy.customer);
-
-  if (!canTransitionClaim(existing.status, data.status)) {
-    throw new BadRequestError(
-      `Invalid claim status transition from '${existing.status}' to '${data.status}'`
-    );
-  }
-
-  const requestedAmount = toNumber(existing.claimAmount);
-  let approvedAmount = null;
-  if (data.status === "APPROVED") {
-    approvedAmount =
-      data.approvedAmount !== null && data.approvedAmount !== undefined
-        ? data.approvedAmount
-        : requestedAmount;
-    if (approvedAmount > requestedAmount) {
-      throw new BadRequestError(
-        `Approved amount (${approvedAmount}) cannot exceed requested claim amount (${requestedAmount})`
-      );
-    }
+  if (!isAdmin(actor)) {
+    throw new ForbiddenError("Only ADMIN can review or decide claims");
   }
 
   const updated = await prisma.$transaction(async (tx) => {
+    const existing = await tx.claim.findUnique({
+      where: { id },
+      include: {
+        policy: {
+          include: {
+            customer: {
+              include: { user: { select: { id: true, name: true, email: true } } },
+            },
+          },
+        },
+      },
+    });
+
+    if (!existing) {
+      throw new NotFoundError("Claim not found");
+    }
+
+    if (typeof tx.$queryRaw === "function") {
+      await tx.$queryRaw`SELECT id FROM "Policy" WHERE id = ${existing.policyId} FOR UPDATE`;
+    }
+
+    assertCustomerAccess(actor, existing.policy.customer);
+
+    if (!canTransitionClaim(existing.status, data.status)) {
+      throw new BadRequestError(
+        `Invalid claim status transition from '${existing.status}' to '${data.status}'`
+      );
+    }
+
+    const requestedUnits = toMinorUnits(existing.claimAmount);
+    let approvedAmount = null;
+
+    if (data.status === "APPROVED") {
+      const approvedUnits =
+        data.approvedAmount !== null && data.approvedAmount !== undefined
+          ? toMinorUnits(data.approvedAmount)
+          : requestedUnits;
+
+      if (approvedUnits <= 0n) {
+        throw new BadRequestError("Approved amount must be greater than zero");
+      }
+      if (approvedUnits > requestedUnits) {
+        throw new BadRequestError(
+          `Approved amount (${formatMinorUnits(approvedUnits)}) cannot exceed requested claim amount (${formatMinorUnits(requestedUnits)})`
+        );
+      }
+
+      // Re-verify remaining coverage excluding this claim so each claim is counted exactly once.
+      const policyClaims = await tx.claim.findMany({
+        where: { policyId: existing.policyId },
+        select: { id: true, status: true, claimAmount: true, approvedAmount: true },
+      });
+      const coverageUnits = toMinorUnits(existing.policy.coverageAmount);
+      const usedExcludingSelf = computeUsedCoverageUnits(policyClaims, existing.id);
+      const remainingUnits = coverageUnits - usedExcludingSelf;
+      if (coverageUnits > 0n && approvedUnits > remainingUnits) {
+        const displayRemaining = remainingUnits > 0n ? formatMinorUnits(remainingUnits) : "0.00";
+        throw new BadRequestError(
+          `Approved amount (${formatMinorUnits(approvedUnits)}) exceeds remaining policy coverage (${displayRemaining})`
+        );
+      }
+
+      approvedAmount = formatMinorUnits(approvedUnits);
+    }
+
     const result = await tx.claim.update({
       where: { id },
       data: {
@@ -340,4 +426,6 @@ module.exports = {
   reviewClaim,
   exportClaims,
   serializeClaim,
+  computeUsedCoverageUnits,
+  assertIncidentDateInPolicyPeriod,
 };

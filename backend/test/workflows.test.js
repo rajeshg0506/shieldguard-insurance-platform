@@ -11,10 +11,12 @@ const jwt = require("jsonwebtoken");
 
 const { createApp } = require("../src/app");
 const prisma = require("../src/config/prisma");
+const { issueAccessToken } = require("../src/utils/session");
 
-describe("End-to-end domain workflows (mocked Prisma)", () => {
+describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
   let server;
   let baseUrl;
+  let adminToken;
   let agentToken;
   let customerToken;
   let state;
@@ -32,14 +34,16 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
   before(async () => {
     const hash = await bcrypt.hash("Pass1234!", 4);
     state = {
-      nextUserId: 3,
-      nextCustomerId: 11,
-      nextPolicyId: 102,
+      nextUserId: 5,
+      nextCustomerId: 13,
+      nextPolicyId: 103,
       nextClaimId: 201,
       nextPaymentId: 301,
       users: [
-        { id: 1, name: "Agent Maya", email: "agent@test.local", password: hash, role: "AGENT", isActive: true, customer: null },
-        { id: 2, name: "Rohan", email: "rohan@test.local", password: hash, role: "CUSTOMER", isActive: true, customer: { id: 10, userId: 2, agentId: 1, phone: "555-0100", dob: new Date("1991-01-01"), address: "1 Main St" } },
+        { id: 1, name: "Admin Aarav", email: "admin@test.local", password: hash, role: "ADMIN", isActive: true, passwordVersion: 1, customer: null },
+        { id: 2, name: "Agent Maya", email: "agent@test.local", password: hash, role: "AGENT", isActive: true, passwordVersion: 1, customer: null },
+        { id: 3, name: "Rohan", email: "rohan@test.local", password: hash, role: "CUSTOMER", isActive: true, passwordVersion: 1, customer: { id: 10, userId: 3, agentId: 2, phone: "555-0100", dob: new Date("1991-01-01"), address: "1 Main St" } },
+        { id: 4, name: "Unassigned Priya", email: "priya@test.local", password: hash, role: "CUSTOMER", isActive: true, passwordVersion: 1, customer: { id: 11, userId: 4, agentId: null, phone: "555-0101", dob: new Date("1993-01-01"), address: "2 Main St" } },
       ],
       policies: [
         {
@@ -48,13 +52,27 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
           planId: null,
           policyNumber: "POL-WF-101",
           policyType: "Health",
-          premiumAmount: 1000,
+          premiumAmount: 1200,
           coverageAmount: 50000,
           deductible: 500,
-          billingCycle: "ANNUAL",
+          billingCycle: "QUARTERLY",
           startDate: new Date("2026-01-01"),
           endDate: new Date("2027-06-01"),
           status: "ACTIVE",
+        },
+        {
+          id: 102,
+          customerId: 10,
+          planId: null,
+          policyNumber: "POL-WF-EXP",
+          policyType: "Auto",
+          premiumAmount: 900,
+          coverageAmount: 30000,
+          deductible: 500,
+          billingCycle: "ANNUAL",
+          startDate: new Date("2025-01-01"),
+          endDate: new Date("2025-12-31"),
+          status: "EXPIRED",
         },
       ],
       claims: [],
@@ -75,12 +93,21 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
     };
 
     const mockClient = {
-      $queryRaw: async () => [{ ok: 1 }],
+      $queryRaw: async () => [{ id: 101 }],
       $disconnect: async () => {},
       $transaction: async (fn) => fn(mockClient),
       user: {
         findUnique: async ({ where }) => {
           const u = state.users.find((x) => (where.id ? x.id === where.id : x.email === where.email));
+          return u ? { ...u } : null;
+        },
+        findFirst: async ({ where }) => {
+          const u = state.users.find(
+            (x) =>
+              x.id === where.id &&
+              x.isActive === where.isActive &&
+              (!where.role?.in || where.role.in.includes(x.role))
+          );
           return u ? { ...u } : null;
         },
         findMany: async () => state.users.filter((u) => u.role !== "CUSTOMER"),
@@ -92,6 +119,7 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
             password: data.password,
             role: data.role,
             isActive: true,
+            passwordVersion: 1,
             lastLoginAt: null,
             createdAt: new Date(),
             customer: {
@@ -106,8 +134,48 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
         },
         update: async ({ where, data }) => {
           const u = state.users.find((x) => x.id === where.id);
-          Object.assign(u, data);
+          if (data.passwordVersion?.increment) {
+            u.passwordVersion += data.passwordVersion.increment;
+          }
+          const copy = { ...data };
+          delete copy.passwordVersion;
+          Object.assign(u, copy);
           return { ...u };
+        },
+      },
+      customer: {
+        count: async () => state.users.filter((u) => u.customer).length,
+        findUnique: async ({ where }) => {
+          const u = state.users.find((x) => x.customer?.id === where.id);
+          return u
+            ? {
+                ...u.customer,
+                user: { id: u.id, name: u.name, email: u.email, role: u.role, isActive: u.isActive },
+                agent: u.customer.agentId ? { id: u.customer.agentId, name: "Agent Maya", email: "agent@test.local" } : null,
+                policies: [],
+                documents: [],
+              }
+            : null;
+        },
+        findMany: async ({ where }) => {
+          let list = state.users.filter((u) => u.customer);
+          if (where?.agentId === null) list = list.filter((u) => u.customer.agentId === null);
+          else if (typeof where?.agentId === "number") list = list.filter((u) => u.customer.agentId === where.agentId);
+          return list.map((u) => ({
+            ...u.customer,
+            user: { id: u.id, name: u.name, email: u.email, role: u.role, isActive: u.isActive },
+            agent: u.customer.agentId ? { id: u.customer.agentId, name: "Agent Maya", email: "agent@test.local" } : null,
+            _count: { policies: 0, documents: 0 },
+          }));
+        },
+        update: async ({ where, data }) => {
+          const u = state.users.find((x) => x.customer?.id === where.id);
+          Object.assign(u.customer, data);
+          return {
+            ...u.customer,
+            user: { id: u.id, name: u.name, email: u.email, role: u.role, isActive: u.isActive },
+            agent: u.customer.agentId ? { id: u.customer.agentId, name: "Agent Maya", email: "agent@test.local" } : null,
+          };
         },
       },
       policy: {
@@ -130,12 +198,15 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
         },
       },
       claim: {
-        findMany: async () =>
-          state.claims.map((c) => ({
+        findMany: async ({ where }) => {
+          let list = state.claims;
+          if (where?.policyId) list = list.filter((c) => c.policyId === where.policyId);
+          return list.map((c) => ({
             ...c,
             policy: attachCustomer(state.policies.find((p) => p.id === c.policyId)),
             reviewedBy: c.reviewedById ? state.users.find((u) => u.id === c.reviewedById) : null,
-          })),
+          }));
+        },
         count: async () => state.claims.length,
         findUnique: async ({ where }) => {
           const c = state.claims.find((x) => x.id === where.id);
@@ -159,26 +230,28 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
           return {
             ...c,
             policy: attachCustomer(state.policies.find((p) => p.id === c.policyId)),
-            reviewedBy: c.reviewedById ? { id: c.reviewedById, name: "Agent Maya", email: "agent@test.local" } : null,
+            reviewedBy: c.reviewedById ? { id: c.reviewedById, name: "Admin Aarav", email: "admin@test.local" } : null,
           };
         },
       },
       premiumPayment: {
         updateMany: async () => ({ count: 0 }),
+        findFirst: async ({ where }) => {
+          return (
+            state.payments.find(
+              (pay) =>
+                pay.policyId === where.policyId &&
+                pay.billingPeriod === where.billingPeriod &&
+                (!where.paymentStatus?.in || where.paymentStatus.in.includes(pay.paymentStatus))
+            ) || null
+          );
+        },
         findMany: async () =>
           state.payments.map((pay) => ({
             ...pay,
             policy: attachCustomer(state.policies.find((p) => p.id === pay.policyId)),
           })),
         count: async () => state.payments.length,
-        findUnique: async ({ where }) => {
-          const pay = state.payments.find((x) => x.id === where.id);
-          if (!pay) return null;
-          return {
-            ...pay,
-            policy: attachCustomer(state.policies.find((p) => p.id === pay.policyId)),
-          };
-        },
         create: async ({ data }) => {
           const pay = { id: state.nextPaymentId++, ...data };
           state.payments.push(pay);
@@ -187,17 +260,6 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
             policy: attachCustomer(state.policies.find((p) => p.id === pay.policyId)),
           };
         },
-        update: async ({ where, data }) => {
-          const pay = state.payments.find((x) => x.id === where.id);
-          Object.assign(pay, data);
-          return {
-            ...pay,
-            policy: attachCustomer(state.policies.find((p) => p.id === pay.policyId)),
-          };
-        },
-      },
-      customer: {
-        count: async () => state.users.filter((u) => u.customer).length,
       },
       notification: {
         create: async ({ data }) => {
@@ -219,8 +281,9 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
     };
 
     prisma.setPrismaForTesting(mockClient);
-    agentToken = jwt.sign({ sub: "1", role: "AGENT" }, process.env.JWT_SECRET, { expiresIn: "1h" });
-    customerToken = jwt.sign({ sub: "2", role: "CUSTOMER" }, process.env.JWT_SECRET, { expiresIn: "1h" });
+    adminToken = issueAccessToken(state.users[0]);
+    agentToken = issueAccessToken(state.users[1]);
+    customerToken = issueAccessToken(state.users[2]);
 
     server = http.createServer(createApp());
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -232,150 +295,330 @@ describe("End-to-end domain workflows (mocked Prisma)", () => {
     await prisma.disconnectPrisma();
   });
 
-  it("forces CUSTOMER role on public registration and hashes password", async () => {
-    const res = await api("/api/auth/register", {
+  it("forces CUSTOMER role on public registration and revokes old tokens after password change", async () => {
+    const reg = await api("/api/auth/register", {
       method: "POST",
       body: JSON.stringify({
-        name: "New User",
-        email: "new@test.local",
+        name: "Revoke Test",
+        email: "revoke@test.local",
         password: "StrongPassword9",
-        role: "ADMIN", // attempted privilege escalation must be ignored
+        role: "ADMIN",
         phone: "555-9999",
         dob: "1995-05-05",
         address: "99 Oak Street, Austin",
       }),
     });
-    assert.equal(res.status, 201);
-    const body = await res.json();
-    assert.equal(body.data.user.role, "CUSTOMER");
-    assert.ok(body.data.token);
-    const stored = state.users.find((u) => u.email === "new@test.local");
-    assert.notEqual(stored.password, "StrongPassword9");
-    assert.ok(stored.password.startsWith("$2"));
-  });
+    assert.equal(reg.status, 201);
+    const regBody = await reg.json();
+    assert.equal(regBody.data.user.role, "CUSTOMER");
+    const oldToken = regBody.data.token;
 
-  it("logs in with valid credentials and rejects wrong password", async () => {
-    const ok = await api("/api/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ email: "rohan@test.local", password: "Pass1234!" }),
-    });
-    assert.equal(ok.status, 200);
-    const okBody = await ok.json();
-    assert.ok(okBody.data.token);
+    // Legacy token without pv is rejected immediately
+    const legacy = jwt.sign({ sub: "1", role: "ADMIN" }, process.env.JWT_SECRET, { expiresIn: "1h" });
+    const legacyRes = await api("/api/auth/me", { headers: { Authorization: `Bearer ${legacy}` } });
+    assert.equal(legacyRes.status, 401);
 
-    const bad = await api("/api/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ email: "rohan@test.local", password: "WrongPassword" }),
-    });
-    assert.equal(bad.status, 401);
-  });
+    // Valid token works before password change
+    assert.equal((await api("/api/auth/me", { headers: { Authorization: `Bearer ${oldToken}` } })).status, 200);
 
-  it("runs claim submit -> review -> approve workflow and blocks terminal re-transitions", async () => {
-    // Excessive claim blocked by coverage limit
-    const tooHigh = await api("/api/claims", {
+    // Change password bumps passwordVersion and revokes oldToken
+    const ch = await api("/api/auth/change-password", {
       method: "POST",
-      headers: { Authorization: `Bearer ${customerToken}` },
+      headers: { Authorization: `Bearer ${oldToken}` },
       body: JSON.stringify({
-        policyId: 101,
-        claimAmount: 999999,
-        reason: "Exceeded policy coverage test claim",
+        currentPassword: "StrongPassword9",
+        newPassword: "NewStrongPassword99",
       }),
     });
-    assert.equal(tooHigh.status, 400);
+    assert.equal(ch.status, 200);
 
-    // Valid claim created
-    const created = await api("/api/claims", {
+    const revoked = await api("/api/auth/me", { headers: { Authorization: `Bearer ${oldToken}` } });
+    assert.equal(revoked.status, 401);
+    assert.equal((await revoked.json()).code, "TOKEN_REVOKED");
+  });
+
+  it("blocks AGENT from unassigned customers; ADMIN sees unassigned queue and assigns", async () => {
+    const agentGet = await api("/api/customers/11", {
+      headers: { Authorization: `Bearer ${agentToken}` },
+    });
+    assert.equal(agentGet.status, 403);
+
+    const agentQueue = await api("/api/customers/unassigned", {
+      headers: { Authorization: `Bearer ${agentToken}` },
+    });
+    assert.equal(agentQueue.status, 403);
+
+    const adminQueue = await api("/api/customers/unassigned", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminQueue.status, 200);
+    assert.equal((await adminQueue.json()).data.items[0].id, 11);
+
+    const assign = await api("/api/customers/11/assign-agent", {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ agentId: 2 }),
+    });
+    assert.equal(assign.status, 200);
+
+    // Now assigned agent can view customer 11
+    const agentNow = await api("/api/customers/11", {
+      headers: { Authorization: `Bearer ${agentToken}` },
+    });
+    assert.equal(agentNow.status, 200);
+  });
+
+  it("blocks AGENT from creating/updating/renewing/cancelling policies and reviewing claims", async () => {
+    assert.equal(
+      (await api("/api/policies", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${agentToken}` },
+        body: JSON.stringify({
+          customerId: 10,
+          policyType: "Health",
+          premiumAmount: 1000,
+          coverageAmount: 50000,
+          startDate: "2026-01-01",
+          endDate: "2027-01-01",
+        }),
+      })).status,
+      403
+    );
+
+    assert.equal(
+      (await api("/api/policies/101/renew", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${agentToken}` },
+        body: JSON.stringify({ durationMonths: 12 }),
+      })).status,
+      403
+    );
+
+    assert.equal(
+      (await api("/api/policies/101/cancel", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${agentToken}` },
+        body: JSON.stringify({ reason: "Unauthorized cancel attempt" }),
+      })).status,
+      403
+    );
+
+    assert.equal(
+      (await api("/api/policies/101", {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${agentToken}` },
+        body: JSON.stringify({ notes: "agent edit attempt" }),
+      })).status,
+      403
+    );
+
+    // Admin cannot reactivate expired policy or mutate money fields via PATCH
+    const badReactivate = await api("/api/policies/102", {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ endDate: "2028-01-01" }),
+    });
+    assert.equal(badReactivate.status, 400);
+
+    const badMoneyEdit = await api("/api/policies/101", {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ premiumAmount: 1 }),
+    });
+    assert.equal(badMoneyEdit.status, 400);
+
+    const okNotes = await api("/api/policies/101", {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ notes: "Verified nominee details" }),
+    });
+    assert.equal(okNotes.status, 200);
+    assert.equal((await okNotes.json()).data.notes, "Verified nominee details");
+  });
+
+  it("enforces payment hardening: no client amount/status, no PAID creation (even ADMIN), no duplicate pending, no /pay route", async () => {
+    // Reject spoofed amount / status for CUSTOMER and ADMIN
+    for (const tok of [customerToken, adminToken]) {
+      const spoofAmount = await api("/api/payments", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ policyId: 101, amount: 1 }),
+      });
+      assert.equal(spoofAmount.status, 400);
+
+      const spoofPaid = await api("/api/payments", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ policyId: 101, paymentStatus: "PAID" }),
+      });
+      assert.equal(spoofPaid.status, 400);
+    }
+
+    // Valid ADMIN payment creation is STILL PENDING with server-calculated quarterly amount (1200/4 = 300)
+    const created = await api("/api/payments", {
       method: "POST",
-      headers: { Authorization: `Bearer ${customerToken}` },
-      body: JSON.stringify({
-        policyId: 101,
-        claimAmount: 2500,
-        reason: "Outpatient MRI diagnostics and consultation",
-      }),
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q4", paymentMethod: "UPI" }),
     });
     assert.equal(created.status, 201);
-    const claimId = (await created.json()).data.id;
+    const pay = (await created.json()).data;
+    assert.equal(pay.paymentStatus, "PENDING");
+    assert.equal(pay.amount, 300);
 
-    // Customer cannot review own claim
-    const customerReview = await api(`/api/claims/${claimId}/review`, {
-      method: "PATCH",
+    // Duplicate open payment for same period blocked
+    const dup = await api("/api/payments", {
+      method: "POST",
       headers: { Authorization: `Bearer ${customerToken}` },
-      body: JSON.stringify({ status: "APPROVED" }),
+      body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q4", paymentMethod: "CARD" }),
     });
-    assert.equal(customerReview.status, 403);
+    assert.equal(dup.status, 409);
+    assert.equal((await dup.json()).code, "DUPLICATE_PENDING_PAYMENT");
 
-    // Agent approves partial amount
-    const approved = await api(`/api/claims/${claimId}/review`, {
-      method: "PATCH",
-      headers: { Authorization: `Bearer ${agentToken}` },
-      body: JSON.stringify({
-        status: "APPROVED",
-        approvedAmount: 2000,
-        reviewNotes: "Approved after $500 deductible",
-      }),
+    // Out-of-term billing period rejected
+    const outOfTerm = await api("/api/payments", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${customerToken}` },
+      body: JSON.stringify({ policyId: 101, billingPeriod: "2025-Q4", paymentMethod: "CARD" }),
     });
-    assert.equal(approved.status, 200);
-    assert.equal((await approved.json()).data.approvedAmount, 2000);
+    assert.equal(outOfTerm.status, 400);
 
-    // Terminal state cannot transition to REJECTED
-    const illegal = await api(`/api/claims/${claimId}/review`, {
-      method: "PATCH",
-      headers: { Authorization: `Bearer ${agentToken}` },
-      body: JSON.stringify({
-        status: "REJECTED",
-        reviewNotes: "Trying to reopen closed claim",
-      }),
+    // Billing period that already has a PAID record is blocked
+    state.payments.push({
+      id: state.nextPaymentId++,
+      policyId: 101,
+      receiptNumber: "RCP-PAID-Q1",
+      billingPeriod: "2026-Q1",
+      amount: 300,
+      paymentDate: new Date("2026-01-15"),
+      paymentStatus: "PAID",
+      paymentMethod: "CARD",
     });
-    assert.equal(illegal.status, 400);
+    const paidDup = await api("/api/payments", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${customerToken}` },
+      body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q1", paymentMethod: "CARD" }),
+    });
+    assert.equal(paidDup.status, 409);
+    assert.equal((await paidDup.json()).code, "PERIOD_ALREADY_PAID");
+
+    // PATCH /api/payments/:id/pay is completely removed (404)
+    const removed = await api(`/api/payments/${pay.id}/pay`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({}),
+    });
+    assert.equal(removed.status, 404);
   });
 
-  it("handles payment recording, mark paid, policy renewal, cancel, and dashboard KPIs", async () => {
-    const payRes = await api("/api/payments", {
+  it("enforces claim incident date window, once-per-claim coverage math, and ADMIN-only review", async () => {
+    // Missing incidentDate rejected
+    assert.equal(
+      (await api("/api/claims", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({ policyId: 101, claimAmount: 1000, reason: "Missing date test case" }),
+      })).status,
+      400
+    );
+
+    // Incident date outside policy period rejected
+    assert.equal(
+      (await api("/api/claims", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({
+          policyId: 101,
+          claimAmount: 1000,
+          incidentDate: "2025-12-15",
+          reason: "Incident before policy started",
+        }),
+      })).status,
+      400
+    );
+
+    // First claim: 30000
+    const c1 = await api("/api/claims", {
       method: "POST",
       headers: { Authorization: `Bearer ${customerToken}` },
       body: JSON.stringify({
         policyId: 101,
-        amount: 1000,
-        paymentStatus: "PENDING",
-        paymentMethod: "UPI",
+        claimAmount: 30000,
+        incidentDate: "2026-06-15",
+        reason: "Major inpatient surgery claim one",
       }),
     });
-    assert.equal(payRes.status, 201);
-    const paymentId = (await payRes.json()).data.id;
+    assert.equal(c1.status, 201);
+    const c1Id = (await c1.json()).data.id;
 
-    const markRes = await api(`/api/payments/${paymentId}/pay`, {
+    // AGENT cannot review claim
+    assert.equal(
+      (await api(`/api/claims/${c1Id}/review`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${agentToken}` },
+        body: JSON.stringify({ status: "APPROVED", approvedAmount: 20000 }),
+      })).status,
+      403
+    );
+
+    // ADMIN approves 20000 -> frees 10000 back into remaining coverage (remaining = 30000)
+    const app1 = await api(`/api/claims/${c1Id}/review`, {
       method: "PATCH",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ status: "APPROVED", approvedAmount: 20000, reviewNotes: "Partial approval" }),
+    });
+    assert.equal(app1.status, 200);
+
+    // Claim for 35000 exceeds remaining 30000
+    const over = await api("/api/claims", {
+      method: "POST",
       headers: { Authorization: `Bearer ${customerToken}` },
-      body: JSON.stringify({ transactionRef: "UPI-991122" }),
+      body: JSON.stringify({
+        policyId: 101,
+        claimAmount: 35000,
+        incidentDate: "2026-07-01",
+        reason: "Second claim exceeding remaining limit",
+      }),
     });
-    assert.equal(markRes.status, 200);
-    assert.equal((await markRes.json()).data.paymentStatus, "PAID");
+    assert.equal(over.status, 400);
 
-    const renewRes = await api("/api/policies/101/renew", {
+    // Claim for exact remaining 30000 succeeds
+    const c2 = await api("/api/claims", {
       method: "POST",
-      headers: { Authorization: `Bearer ${agentToken}` },
-      body: JSON.stringify({ durationMonths: 12 }),
+      headers: { Authorization: `Bearer ${customerToken}` },
+      body: JSON.stringify({
+        policyId: 101,
+        claimAmount: 30000,
+        incidentDate: "2026-07-01",
+        reason: "Second claim fitting remaining limit",
+      }),
     });
-    assert.equal(renewRes.status, 201);
-    const renewedId = (await renewRes.json()).data.id;
-    assert.notEqual(renewedId, 101);
+    assert.equal(c2.status, 201);
+    const c2Id = (await c2.json()).data.id;
 
-    const cancelRes = await api(`/api/policies/${renewedId}/cancel`, {
+    // Rejecting c2 releases 30000 back into remaining coverage
+    const rej2 = await api(`/api/claims/${c2Id}/review`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ status: "REJECTED", reviewNotes: "Not covered under policy terms" }),
+    });
+    assert.equal(rej2.status, 200);
+
+    // Third claim for 25000 now succeeds because rejected claim counts 0
+    const c3 = await api("/api/claims", {
       method: "POST",
-      headers: { Authorization: `Bearer ${agentToken}` },
-      body: JSON.stringify({ reason: "Customer requested plan upgrade instead" }),
+      headers: { Authorization: `Bearer ${customerToken}` },
+      body: JSON.stringify({
+        policyId: 101,
+        claimAmount: 25000,
+        incidentDate: "2026-08-01",
+        reason: "Third claim after rejected claim",
+      }),
     });
-    assert.equal(cancelRes.status, 200);
-    assert.equal((await cancelRes.json()).data.status, "CANCELLED");
+    assert.equal(c3.status, 201);
 
-    const dashRes = await api("/api/dashboard", {
-      headers: { Authorization: `Bearer ${agentToken}` },
-    });
-    assert.equal(dashRes.status, 200);
-    const dash = (await dashRes.json()).data;
-    assert.equal(dash.summary.collectedRevenue, 1000);
-    assert.equal(dash.summary.totalApprovedPayout, 2000);
-    assert.equal(dash.summary.lossRatio, 200);
-    assert.equal(dash.monthlySeries.length, 6);
+    // Verify dashboard KPIs work cleanly for admin & agent
+    const dash = await api("/api/dashboard", { headers: { Authorization: `Bearer ${adminToken}` } });
+    assert.equal(dash.status, 200);
+    assert.equal((await dash.json()).data.summary.totalApprovedPayout, 20000);
   });
 });

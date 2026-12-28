@@ -14,14 +14,16 @@ const listClaimsQuerySchema = paginationQuerySchema.extend({
   customerId: z.coerce.number().int().positive().optional(),
 });
 
-const createClaimSchema = z.object({
-  policyId: z.coerce.number().int().positive(),
-  claimAmount: positiveMoneySchema,
-  reason: z.string().trim().min(10, "Please describe the claim reason (min 10 characters)").max(2000),
-  incidentDate: dateInputSchema
-    .refine((d) => d <= new Date(), { message: "Incident date cannot be in the future" })
-    .optional(),
-});
+const createClaimSchema = z
+  .object({
+    policyId: z.coerce.number().int().positive(),
+    claimAmount: positiveMoneySchema,
+    reason: z.string().trim().min(10, "Please describe the claim reason (min 10 characters)").max(2000),
+    incidentDate: dateInputSchema.refine((d) => d <= new Date(), {
+      message: "Incident date cannot be in the future",
+    }),
+  })
+  .strict();
 
 const reviewClaimSchema = z
   .object({
@@ -29,9 +31,9 @@ const reviewClaimSchema = z
     approvedAmount: nonNegativeMoneySchema.optional().nullable(),
     reviewNotes: z.string().trim().max(2000).optional().nullable(),
   })
+  .strict()
   .superRefine((data, ctx) => {
     if (data.status === "APPROVED" && (data.approvedAmount === null || data.approvedAmount === undefined)) {
-      // Allowed: service defaults approvedAmount to requested claimAmount when omitted
       return;
     }
     if (data.status === "APPROVED" && data.approvedAmount <= 0) {

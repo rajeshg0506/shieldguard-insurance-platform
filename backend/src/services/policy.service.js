@@ -1,6 +1,6 @@
 const prisma = require("../config/prisma");
-const { BadRequestError, NotFoundError } = require("../utils/errors");
-const { assertCustomerAccess, canTransitionPolicy } = require("../utils/access");
+const { BadRequestError, ForbiddenError, NotFoundError } = require("../utils/errors");
+const { assertCustomerAccess, canTransitionPolicy, isAdmin } = require("../utils/access");
 const { generatePolicyNumber } = require("../utils/generators");
 const { toNumber } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
@@ -51,7 +51,7 @@ function buildPolicyWhere(user, query = {}) {
   if (user.role === "CUSTOMER") {
     where.customer = { userId: user.id };
   } else if (user.role === "AGENT") {
-    where.customer = { OR: [{ agentId: user.id }, { agentId: null }] };
+    where.customer = { agentId: user.id };
   }
 
   if (query.customerId) {
@@ -180,6 +180,10 @@ async function getPolicyById(user, id) {
 }
 
 async function createPolicy(actor, data, context = {}) {
+  if (!isAdmin(actor)) {
+    throw new ForbiddenError("Only ADMIN can issue policies");
+  }
+
   const customer = await prisma.customer.findUnique({
     where: { id: data.customerId },
     include: { user: { select: { id: true, name: true, email: true } } },
@@ -256,6 +260,10 @@ async function createPolicy(actor, data, context = {}) {
 }
 
 async function updatePolicy(actor, id, data, context = {}) {
+  if (!isAdmin(actor)) {
+    throw new ForbiddenError("Only ADMIN can update policies");
+  }
+
   const existing = await prisma.policy.findUnique({
     where: { id },
     include: { customer: true },
@@ -265,31 +273,26 @@ async function updatePolicy(actor, id, data, context = {}) {
   }
   assertCustomerAccess(actor, existing.customer);
 
-  if (existing.status === "CANCELLED") {
-    throw new BadRequestError("Cancelled policies cannot be modified");
+  if (existing.status !== "ACTIVE") {
+    throw new BadRequestError(
+      `Only ACTIVE policies can be updated (current status: ${existing.status})`
+    );
   }
 
-  const nextStart = data.startDate || existing.startDate;
-  const nextEnd = data.endDate || existing.endDate;
-  if (nextEnd <= nextStart) {
-    throw new BadRequestError("End date must be after start date");
+  // Only non-financial metadata (`notes`) may be edited via PATCH; status and amounts cannot change here.
+  const allowedUpdate = {};
+  if (Object.prototype.hasOwnProperty.call(data, "notes")) {
+    allowedUpdate.notes = data.notes;
   }
 
-  const nextCoverage =
-    data.coverageAmount !== undefined ? data.coverageAmount : toNumber(existing.coverageAmount);
-  const nextDeductible =
-    data.deductible !== undefined ? data.deductible : toNumber(existing.deductible);
-  if (nextDeductible >= nextCoverage) {
-    throw new BadRequestError("Deductible must be less than coverage amount");
+  if (Object.keys(allowedUpdate).length === 0) {
+    throw new BadRequestError("No editable policy fields were provided");
   }
 
   const updated = await prisma.$transaction(async (tx) => {
     const result = await tx.policy.update({
       where: { id },
-      data: {
-        ...data,
-        status: nextEnd < new Date() ? "EXPIRED" : "ACTIVE",
-      },
+      data: allowedUpdate,
       include: {
         customer: { include: { user: { select: { id: true, name: true, email: true } } } },
         plan: { select: { id: true, code: true, name: true, policyType: true } },
@@ -302,7 +305,7 @@ async function updatePolicy(actor, id, data, context = {}) {
         action: "POLICY_UPDATED",
         entityType: "Policy",
         entityId: id,
-        metadata: { fields: Object.keys(data), policyNumber: result.policyNumber },
+        metadata: { fields: Object.keys(allowedUpdate), policyNumber: result.policyNumber },
         ipAddress: context.ipAddress,
       },
       tx
@@ -315,6 +318,10 @@ async function updatePolicy(actor, id, data, context = {}) {
 }
 
 async function renewPolicy(actor, id, data, context = {}) {
+  if (!isAdmin(actor)) {
+    throw new ForbiddenError("Only ADMIN can renew policies");
+  }
+
   const existing = await prisma.policy.findUnique({
     where: { id },
     include: {
@@ -402,6 +409,10 @@ async function renewPolicy(actor, id, data, context = {}) {
 }
 
 async function cancelPolicy(actor, id, data, context = {}) {
+  if (!isAdmin(actor)) {
+    throw new ForbiddenError("Only ADMIN can cancel policies");
+  }
+
   const existing = await prisma.policy.findUnique({
     where: { id },
     include: {

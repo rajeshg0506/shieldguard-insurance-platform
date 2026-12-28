@@ -35,7 +35,8 @@ function assertCustomerAccess(user, customer) {
   if (!user) throw new ForbiddenError("Authentication required");
   if (user.role === "ADMIN") return;
   if (user.role === "AGENT") {
-    if (customer && (customer.agentId === null || customer.agentId === user.id)) {
+    // Agents can only access customers explicitly assigned to them.
+    if (customer && customer.agentId !== null && customer.agentId === user.id) {
       return;
     }
     throw new ForbiddenError("You can only access customers assigned to you");

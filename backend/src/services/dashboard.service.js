@@ -34,14 +34,14 @@ async function getDashboardStats(user) {
     user.role === "CUSTOMER"
       ? { userId: user.id }
       : user.role === "AGENT"
-        ? { OR: [{ agentId: user.id }, { agentId: null }] }
+        ? { agentId: user.id }
         : {};
 
   const policyWhere =
     user.role === "CUSTOMER"
       ? { customer: { userId: user.id } }
       : user.role === "AGENT"
-        ? { customer: { OR: [{ agentId: user.id }, { agentId: null }] } }
+        ? { customer: { agentId: user.id } }
         : {};
 
   const claimWhere = { policy: policyWhere };

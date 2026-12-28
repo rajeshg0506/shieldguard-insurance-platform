@@ -28,6 +28,7 @@ export default function CustomersPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
+  const [unassignedOnly, setUnassignedOnly] = useState(false);
 
   const [modalMode, setModalMode] = useState(null); // "create" | "edit"
   const [selected, setSelected] = useState(null);
@@ -46,8 +47,9 @@ export default function CustomersPage() {
 
   useEffect(() => {
     let cancelled = false;
+    const endpoint = isAdmin && unassignedOnly ? "/customers/unassigned" : "/customers";
     Promise.all([
-      api.get("/customers", { page, limit: 15, search }),
+      api.get(endpoint, { page, limit: 15, search }),
       api.get("/customers/agents"),
     ])
       .then(([res, agentRes]) => {
@@ -64,7 +66,19 @@ export default function CustomersPage() {
     return () => {
       cancelled = true;
     };
-  }, [page, reloadKey, search, showToast]);
+  }, [isAdmin, page, reloadKey, search, showToast, unassignedOnly]);
+
+  const handleAssignAgent = async (customerId, agentIdValue) => {
+    try {
+      await api.patch(`/customers/${customerId}/assign-agent`, {
+        agentId: agentIdValue ? Number(agentIdValue) : null,
+      });
+      showToast(agentIdValue ? "Agent assigned" : "Customer unassigned");
+      loadCustomers();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
 
   const openCreate = () => {
     setForm(EMPTY_FORM);
@@ -186,6 +200,19 @@ export default function CustomersPage() {
               }}
             />
           </div>
+          {isAdmin && (
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={unassignedOnly}
+                onChange={(e) => {
+                  setUnassignedOnly(e.target.checked);
+                  setPage(1);
+                }}
+              />
+              Unassigned Queue
+            </label>
+          )}
         </div>
 
         {loading ? (
@@ -217,7 +244,25 @@ export default function CustomersPage() {
                       <div className="cell-sub">{c.user?.email}</div>
                     </td>
                     <td>{c.phone}</td>
-                    <td>{c.agent?.name || <span style={{ color: "var(--text-muted)" }}>Unassigned</span>}</td>
+                    <td>
+                      {isAdmin ? (
+                        <select
+                          aria-label={`Assign agent for ${c.user?.name}`}
+                          value={c.agentId || ""}
+                          onChange={(e) => handleAssignAgent(c.id, e.target.value)}
+                          style={{ padding: "5px 8px", fontSize: 12.5 }}
+                        >
+                          <option value="">Unassigned</option>
+                          {agents.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        c.agent?.name || <span style={{ color: "var(--text-muted)" }}>Unassigned</span>
+                      )}
+                    </td>
                     <td>{c._count?.policies ?? 0}</td>
                     <td>
                       <StatusBadge status={c.user?.isActive ? "ACTIVE" : "CANCELLED"} />

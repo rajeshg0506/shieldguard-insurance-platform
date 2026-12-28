@@ -34,7 +34,7 @@ router.get(
 );
 router.post(
   "/",
-  authorize("ADMIN", "AGENT"),
+  authorize("ADMIN"),
   validate({ body: createPolicySchema }),
   policyController.create
 );
@@ -50,19 +50,19 @@ router.get(
 );
 router.patch(
   "/:id",
-  authorize("ADMIN", "AGENT"),
+  authorize("ADMIN"),
   validate({ params: idParamSchema, body: updatePolicySchema }),
   policyController.update
 );
 router.post(
   "/:id/renew",
-  authorize("ADMIN", "AGENT"),
+  authorize("ADMIN"),
   validate({ params: idParamSchema, body: renewPolicySchema }),
   policyController.renew
 );
 router.post(
   "/:id/cancel",
-  authorize("ADMIN", "AGENT"),
+  authorize("ADMIN"),
   validate({ params: idParamSchema, body: cancelPolicySchema }),
   policyController.cancel
 );

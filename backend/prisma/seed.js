@@ -1,4 +1,18 @@
 require("dotenv").config();
+
+if (process.env.NODE_ENV === "production") {
+  console.error("Refusing to run demo seed script when NODE_ENV=production.");
+  process.exit(1);
+}
+
+const DEMO_PASSWORD = process.env.SEED_DEFAULT_PASSWORD;
+if (!DEMO_PASSWORD || DEMO_PASSWORD.length < 12) {
+  console.error(
+    "SEED_DEFAULT_PASSWORD environment variable (min 12 characters) is required to run seed."
+  );
+  process.exit(1);
+}
+
 const bcrypt = require("bcrypt");
 const { Pool } = require("pg");
 const { PrismaPg } = require("@prisma/adapter-pg");
@@ -13,8 +27,6 @@ if (!connectionString) {
 const pool = new Pool({ connectionString });
 const adapter = new PrismaPg(pool);
 const prisma = new PrismaClient({ adapter });
-
-const DEMO_PASSWORD = process.env.SEED_DEFAULT_PASSWORD || "ShieldGuard123!";
 
 async function upsertPlans() {
   const plans = [
@@ -331,7 +343,7 @@ async function main() {
   }
 
   console.log("Seed completed successfully.");
-  console.log("Demo accounts (default password from SEED_DEFAULT_PASSWORD or ShieldGuard123!):");
+  console.log("Demo accounts seeded using SEED_DEFAULT_PASSWORD:");
   console.log("  ADMIN:    admin@shieldguard.demo");
   console.log("  AGENT:    agent@shieldguard.demo");
   console.log("  CUSTOMER: customer@shieldguard.demo");

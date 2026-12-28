@@ -1,7 +1,6 @@
-const jwt = require("jsonwebtoken");
 const prisma = require("../config/prisma");
-const jwtConfig = require("../config/jwt");
 const { UnauthorizedError } = require("../utils/errors");
+const { verifyAccessToken } = require("../utils/session");
 
 async function authenticate(req, _res, next) {
   try {
@@ -15,29 +14,17 @@ async function authenticate(req, _res, next) {
       throw new UnauthorizedError("Authentication token is required");
     }
 
-    let decoded;
-    try {
-      decoded = jwt.verify(token, jwtConfig.secret);
-    } catch (err) {
-      if (err.name === "TokenExpiredError") {
-        throw new UnauthorizedError("Authentication token has expired", "TOKEN_EXPIRED");
-      }
-      throw new UnauthorizedError("Invalid authentication token", "INVALID_TOKEN");
-    }
-
-    const userId = Number(decoded?.sub);
-    if (!Number.isInteger(userId) || userId <= 0) {
-      throw new UnauthorizedError("Invalid token subject", "INVALID_TOKEN");
-    }
+    const decoded = verifyAccessToken(token);
 
     const user = await prisma.user.findUnique({
-      where: { id: userId },
+      where: { id: decoded.userId },
       select: {
         id: true,
         name: true,
         email: true,
         role: true,
         isActive: true,
+        passwordVersion: true,
         customer: {
           select: {
             id: true,
@@ -49,6 +36,13 @@ async function authenticate(req, _res, next) {
 
     if (!user || !user.isActive) {
       throw new UnauthorizedError("Account is inactive or no longer exists", "ACCOUNT_INACTIVE");
+    }
+
+    if (decoded.passwordVersion !== user.passwordVersion) {
+      throw new UnauthorizedError(
+        "Session has been revoked. Please sign in again.",
+        "TOKEN_REVOKED"
+      );
     }
 
     req.user = {

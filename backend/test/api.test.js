@@ -5,7 +5,7 @@ process.env.JWT_SECRET = "test-secret-key-at-least-32-characters-long!";
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
-const jwt = require("jsonwebtoken");
+const { issueAccessToken } = require("../src/utils/session");
 
 const { createApp } = require("../src/app");
 const prisma = require("../src/config/prisma");
@@ -34,6 +34,7 @@ describe("API integration tests (mocked Prisma)", () => {
         email: "admin@test.local",
         role: "ADMIN",
         isActive: true,
+        passwordVersion: 1,
         customer: null,
       },
       2: {
@@ -42,6 +43,7 @@ describe("API integration tests (mocked Prisma)", () => {
         email: "customer@test.local",
         role: "CUSTOMER",
         isActive: true,
+        passwordVersion: 1,
         customer: { id: 10, agentId: 1 },
       },
     };
@@ -132,12 +134,8 @@ describe("API integration tests (mocked Prisma)", () => {
       },
     });
 
-    adminToken = jwt.sign({ sub: "1", role: "ADMIN" }, process.env.JWT_SECRET, {
-      expiresIn: "1h",
-    });
-    customerToken = jwt.sign({ sub: "2", role: "CUSTOMER" }, process.env.JWT_SECRET, {
-      expiresIn: "1h",
-    });
+    adminToken = issueAccessToken(mockUsers[1]);
+    customerToken = issueAccessToken(mockUsers[2]);
 
     const app = createApp();
     server = http.createServer(app);

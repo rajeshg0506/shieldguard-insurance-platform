@@ -41,7 +41,7 @@ router.get(
 );
 router.patch(
   "/:id/review",
-  authorize("ADMIN", "AGENT"),
+  authorize("ADMIN"),
   validate({ params: idParamSchema, body: reviewClaimSchema }),
   claimController.review
 );

@@ -16,7 +16,7 @@ const nextYearIso = () => {
 export default function PoliciesPage() {
   const { user } = useAuth();
   const { showToast } = useToast();
-  const isStaff = user?.role === "ADMIN" || user?.role === "AGENT";
+  const isAdmin = user?.role === "ADMIN";
 
   const [data, setData] = useState({ items: [], pagination: null });
   const [customers, setCustomers] = useState([]);
@@ -61,7 +61,7 @@ export default function PoliciesPage() {
         expiringDays: filters.expiringOnly ? 30 : undefined,
       }),
     ];
-    if (isStaff && customers.length === 0) {
+    if (isAdmin && customers.length === 0) {
       reqs.push(api.get("/customers", { limit: 100 }));
     }
     Promise.all(reqs)
@@ -79,7 +79,7 @@ export default function PoliciesPage() {
     return () => {
       cancelled = true;
     };
-  }, [customers.length, filters, isStaff, page, reloadKey, showToast]);
+  }, [customers.length, filters, isAdmin, page, reloadKey, showToast]);
 
   const handleCreate = async (e) => {
     e.preventDefault();
@@ -181,7 +181,7 @@ export default function PoliciesPage() {
           <button type="button" className="btn btn-secondary" onClick={handleExport}>
             <DownloadIcon /> Export CSV
           </button>
-          {isStaff && (
+          {isAdmin && (
             <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
               <PlusIcon /> Issue Policy
             </button>
@@ -285,7 +285,7 @@ export default function PoliciesPage() {
                         >
                           PDF
                         </button>
-                        {isStaff && p.status !== "CANCELLED" && (
+                        {isAdmin && p.status !== "CANCELLED" && (
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
@@ -298,7 +298,7 @@ export default function PoliciesPage() {
                             <RefreshIcon />
                           </button>
                         )}
-                        {isStaff && p.status === "ACTIVE" && (
+                        {isAdmin && p.status === "ACTIVE" && (
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"

@@ -4,7 +4,7 @@ import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 
 export default function SettingsPage() {
-  const { user, refreshUser } = useAuth();
+  const { user, refreshUser, logout } = useAuth();
   const { showToast } = useToast();
 
   const [profile, setProfile] = useState({
@@ -51,7 +51,8 @@ export default function SettingsPage() {
         newPassword: pw.newPassword,
       });
       setPw({ currentPassword: "", newPassword: "", confirm: "" });
-      showToast("Password changed successfully");
+      showToast("Password changed. Please sign in again.");
+      await logout(false);
     } catch (err) {
       showToast(err.message, "error");
     } finally {

@@ -8,12 +8,19 @@ const {
   listCustomersQuerySchema,
   createCustomerSchema,
   updateCustomerSchema,
+  assignAgentSchema,
 } = require("../validators/customer.validator");
 
 const router = express.Router();
 
 router.use(authenticate);
 
+router.get(
+  "/unassigned",
+  authorize("ADMIN"),
+  validate({ query: listCustomersQuerySchema }),
+  customerController.listUnassigned
+);
 router.get(
   "/agents",
   authorize("ADMIN", "AGENT"),
@@ -41,6 +48,12 @@ router.get(
   "/:id",
   validate({ params: idParamSchema }),
   customerController.getById
+);
+router.patch(
+  "/:id/assign-agent",
+  authorize("ADMIN"),
+  validate({ params: idParamSchema, body: assignAgentSchema }),
+  customerController.assignAgent
 );
 router.patch(
   "/:id",

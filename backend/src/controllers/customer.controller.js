@@ -11,6 +11,25 @@ const listAgents = async (_req, res) => {
   res.json({ success: true, data });
 };
 
+const listUnassigned = async (req, res) => {
+  const data = await customerService.listUnassignedCustomers(req.validated.query);
+  res.json({ success: true, data });
+};
+
+const assignAgent = async (req, res) => {
+  const data = await customerService.assignAgent(
+    req.user,
+    req.validated.params.id,
+    req.body.agentId,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: req.body.agentId ? "Agent assigned successfully" : "Customer returned to unassigned queue",
+    data,
+  });
+};
+
 const getById = async (req, res) => {
   const data = await customerService.getCustomerById(req.user, req.validated.params.id);
   res.json({ success: true, data });
@@ -71,7 +90,9 @@ const exportCsv = async (req, res) => {
 
 module.exports = {
   list,
+  listUnassigned,
   listAgents,
+  assignAgent,
   getById,
   create,
   update,

@@ -48,7 +48,7 @@ function buildCustomerWhere(user, query = {}) {
   const where = {};
 
   if (user.role === "AGENT") {
-    where.OR = [{ agentId: user.id }, { agentId: null }];
+    where.agentId = user.id;
   } else if (user.role === "CUSTOMER") {
     where.userId = user.id;
   } else if (query.agentId) {
@@ -338,9 +338,89 @@ async function exportCustomers(user, query = {}) {
   return rows.map(serializeCustomer);
 }
 
+async function listUnassignedCustomers(query = {}) {
+  const { page, limit, skip } = parsePagination(query, { limit: 20 });
+  const where = { agentId: null };
+
+  if (query.search) {
+    where.OR = [
+      { user: { name: { contains: query.search, mode: "insensitive" } } },
+      { user: { email: { contains: query.search, mode: "insensitive" } } },
+      { phone: { contains: query.search, mode: "insensitive" } },
+    ];
+  }
+
+  const [rows, total] = await Promise.all([
+    prisma.customer.findMany({
+      where,
+      skip,
+      take: limit,
+      orderBy: { createdAt: "asc" },
+      include: {
+        user: {
+          select: { id: true, name: true, email: true, role: true, isActive: true, lastLoginAt: true },
+        },
+        agent: { select: { id: true, name: true, email: true } },
+        _count: { select: { policies: true, documents: true } },
+      },
+    }),
+    prisma.customer.count({ where }),
+  ]);
+
+  return buildPaginatedResponse(rows.map(serializeCustomer), total, page, limit);
+}
+
+async function assignAgent(actor, id, agentId, context = {}) {
+  const existing = await prisma.customer.findUnique({ where: { id } });
+  if (!existing) {
+    throw new NotFoundError("Customer not found");
+  }
+
+  if (agentId !== null) {
+    const agent = await prisma.user.findFirst({
+      where: { id: agentId, role: { in: ["ADMIN", "AGENT"] }, isActive: true },
+      select: { id: true },
+    });
+    if (!agent) {
+      throw new BadRequestError("Assigned agent not found or inactive");
+    }
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const result = await tx.customer.update({
+      where: { id },
+      data: { agentId },
+      include: {
+        user: {
+          select: { id: true, name: true, email: true, role: true, isActive: true, lastLoginAt: true },
+        },
+        agent: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "CUSTOMER_AGENT_ASSIGNED",
+        entityType: "Customer",
+        entityId: id,
+        metadata: { previousAgentId: existing.agentId, nextAgentId: agentId },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    return result;
+  });
+
+  return serializeCustomer(updated);
+}
+
 module.exports = {
   listCustomers,
+  listUnassignedCustomers,
   listAgents,
+  assignAgent,
   getCustomerById,
   createCustomer,
   updateCustomer,

@@ -1,26 +1,17 @@
 const bcrypt = require("bcrypt");
-const jwt = require("jsonwebtoken");
 const prisma = require("../config/prisma");
-const jwtConfig = require("../config/jwt");
 const { getEnv } = require("../config/env");
 const {
   ConflictError,
   NotFoundError,
   UnauthorizedError,
 } = require("../utils/errors");
+const { issueAccessToken, bumpPasswordVersion } = require("../utils/session");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 
 function signToken(user) {
-  return jwt.sign(
-    {
-      sub: String(user.id),
-      role: user.role,
-      email: user.email,
-    },
-    jwtConfig.secret,
-    { expiresIn: jwtConfig.expiresIn }
-  );
+  return issueAccessToken(user);
 }
 
 function sanitizeUser(user) {
@@ -268,20 +259,26 @@ async function changePassword(userId, data, context = {}) {
   const saltRounds = getEnv().BCRYPT_SALT_ROUNDS;
   const hashedPassword = await bcrypt.hash(data.newPassword, saltRounds);
 
-  await prisma.user.update({
-    where: { id: userId },
-    data: { password: hashedPassword },
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: userId },
+      data: { password: hashedPassword },
+    });
+    await bumpPasswordVersion(userId, tx);
+
+    await recordAudit(
+      {
+        actorId: userId,
+        action: "AUTH_PASSWORD_CHANGED",
+        entityType: "User",
+        entityId: userId,
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
   });
 
-  await recordAudit({
-    actorId: userId,
-    action: "AUTH_PASSWORD_CHANGED",
-    entityType: "User",
-    entityId: userId,
-    ipAddress: context.ipAddress,
-  });
-
-  return { message: "Password updated successfully" };
+  return { message: "Password updated successfully. Please sign in again." };
 }
 
 async function logout(userId, context = {}) {

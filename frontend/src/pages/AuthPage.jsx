@@ -225,23 +225,6 @@ export default function AuthPage() {
               </button>
             </div>
           </form>
-
-          {mode === "login" && (
-            <div
-              style={{
-                marginTop: 20,
-                paddingTop: 16,
-                borderTop: "1px solid var(--border)",
-                fontSize: 12.5,
-                color: "var(--text-muted)",
-                lineHeight: 1.6,
-              }}
-            >
-              <strong>Demo seed accounts</strong> (after running <code>npm run seed</code>):
-              <div>admin@shieldguard.demo • agent@shieldguard.demo • customer@shieldguard.demo</div>
-              <div>Default password: <code>ShieldGuard123!</code></div>
-            </div>
-          )}
         </div>
       </section>
     </div>

@@ -9,7 +9,10 @@ const path = require("node:path");
 const { getEnv, resetEnvCache } = require("../src/config/env");
 const { canTransitionClaim, canTransitionPolicy, assertCustomerAccess } = require("../src/utils/access");
 const { sanitizeCsvCell, toCsv } = require("../src/utils/csv");
-const { roundMoney, toNumber } = require("../src/utils/money");
+const { roundMoney, toNumber, toMinorUnits, fromMinorUnits, divideMinorUnitsRoundHalfUp } = require("../src/utils/money");
+const { issueAccessToken, verifyAccessToken } = require("../src/utils/session");
+const { computeUsedCoverageUnits, assertIncidentDateInPolicyPeriod } = require("../src/services/claim.service");
+const { deriveBillingPeriod, computeInstallmentAmountString, assertBillingPeriodInPolicyTerm } = require("../src/services/payment.service");
 const {
   generatePolicyNumber,
   generateClaimNumber,
@@ -40,13 +43,29 @@ describe("Environment validation", () => {
     assert.equal(env.maxUploadBytes, 5 * 1024 * 1024);
   });
 
-  it("rejects weak JWT secret in production", () => {
+  it("rejects short or known weak JWT secrets in development and production", () => {
     const prevEnv = process.env.NODE_ENV;
     const prevSecret = process.env.JWT_SECRET;
-    process.env.NODE_ENV = "production";
-    process.env.JWT_SECRET = "too-short-secret-20";
     try {
-      assert.throws(() => getEnv(), /32 characters in production/);
+      for (const envName of ["development", "production"]) {
+        process.env.NODE_ENV = envName;
+
+        process.env.JWT_SECRET = "too-short-secret-31-characters!";
+        resetEnvCache();
+        assert.throws(() => getEnv(), /at least 32 characters/);
+
+        process.env.JWT_SECRET = "replace-with-a-strong-random-secret-key-at-least-32-chars";
+        resetEnvCache();
+        assert.throws(() => getEnv(), /too weak|placeholder/i);
+
+        process.env.JWT_SECRET = "a".repeat(64);
+        resetEnvCache();
+        assert.throws(() => getEnv(), /too weak|placeholder/i);
+
+        process.env.JWT_SECRET = "x9K!mP2$vL8@nR4#wQ7&yT1^zB5*cD3%eF6+gH0=jM";
+        resetEnvCache();
+        assert.doesNotThrow(() => getEnv());
+      }
     } finally {
       process.env.NODE_ENV = prevEnv;
       process.env.JWT_SECRET = prevSecret;
@@ -74,13 +93,68 @@ describe("State machines & access control", () => {
     assert.equal(canTransitionPolicy("EXPIRED", "CANCELLED"), false);
   });
 
-  it("enforces customer ownership access rules", () => {
+  it("enforces customer ownership access rules (agents cannot access unassigned customers)", () => {
     assert.doesNotThrow(() => assertCustomerAccess({ id: 1, role: "ADMIN" }, { userId: 99, agentId: 5 }));
+    assert.doesNotThrow(() => assertCustomerAccess({ id: 1, role: "ADMIN" }, { userId: 99, agentId: null }));
     assert.doesNotThrow(() => assertCustomerAccess({ id: 5, role: "AGENT" }, { userId: 99, agentId: 5 }));
-    assert.doesNotThrow(() => assertCustomerAccess({ id: 5, role: "AGENT" }, { userId: 99, agentId: null }));
+    assert.throws(() => assertCustomerAccess({ id: 5, role: "AGENT" }, { userId: 99, agentId: null }));
     assert.throws(() => assertCustomerAccess({ id: 5, role: "AGENT" }, { userId: 99, agentId: 8 }));
     assert.doesNotThrow(() => assertCustomerAccess({ id: 99, role: "CUSTOMER" }, { userId: 99, agentId: 5 }));
     assert.throws(() => assertCustomerAccess({ id: 100, role: "CUSTOMER" }, { userId: 99, agentId: 5 }));
+  });
+
+  it("issues versioned tokens and rejects legacy tokens lacking passwordVersion", () => {
+    const jwt = require("jsonwebtoken");
+    const token = issueAccessToken({ id: 7, role: "CUSTOMER", email: "a@b.co", passwordVersion: 2 });
+    const decoded = verifyAccessToken(token);
+    assert.equal(decoded.userId, 7);
+    assert.equal(decoded.passwordVersion, 2);
+
+    const legacyToken = jwt.sign({ sub: "7", role: "CUSTOMER" }, process.env.JWT_SECRET, { expiresIn: "1h" });
+    assert.throws(() => verifyAccessToken(legacyToken), /no longer valid/i);
+  });
+
+  it("counts each claim once using exact minor units and enforces incident date window", () => {
+    const used = computeUsedCoverageUnits([
+      { id: 1, status: "APPROVED", claimAmount: "5000.00", approvedAmount: "3200.50" },
+      { id: 2, status: "PENDING", claimAmount: "1000.25", approvedAmount: null },
+      { id: 3, status: "UNDER_REVIEW", claimAmount: "799.25", approvedAmount: null },
+      { id: 4, status: "REJECTED", claimAmount: "20000.00", approvedAmount: null },
+    ]);
+    assert.equal(used, 500000n); // 3200.50 + 1000.25 + 799.25 = 5000.00 exactly; rejected = 0
+
+    const usedExcludingPending = computeUsedCoverageUnits(
+      [
+        { id: 1, status: "APPROVED", claimAmount: "5000.00", approvedAmount: "3200.50" },
+        { id: 2, status: "PENDING", claimAmount: "1000.25", approvedAmount: null },
+      ],
+      2
+    );
+    assert.equal(usedExcludingPending, 320050n);
+
+    const policy = { startDate: new Date("2026-01-01"), endDate: new Date("2026-12-31") };
+    assert.doesNotThrow(() => assertIncidentDateInPolicyPeriod(new Date("2026-06-15"), policy));
+    assert.throws(() => assertIncidentDateInPolicyPeriod(new Date("2025-12-31"), policy));
+    assert.throws(() => assertIncidentDateInPolicyPeriod(new Date("2027-01-01"), policy));
+  });
+
+  it("derives exact server-side billing periods and installment amounts", () => {
+    assert.equal(deriveBillingPeriod("ANNUAL", new Date("2026-11-15")), "2026");
+    assert.equal(deriveBillingPeriod("QUARTERLY", new Date("2026-11-15")), "2026-Q4");
+    assert.equal(deriveBillingPeriod("MONTHLY", new Date("2026-03-15")), "2026-03");
+    assert.equal(computeInstallmentAmountString({ premiumAmount: "1000.00", billingCycle: "QUARTERLY" }), "250.00");
+    assert.equal(computeInstallmentAmountString({ premiumAmount: "100.00", billingCycle: "MONTHLY" }), "8.33");
+    assert.equal(fromMinorUnits(divideMinorUnitsRoundHalfUp(toMinorUnits("100.00"), 3)), 33.33);
+
+    const termPolicy = {
+      billingCycle: "QUARTERLY",
+      startDate: new Date("2026-04-01"),
+      endDate: new Date("2027-03-31"),
+    };
+    assert.doesNotThrow(() => assertBillingPeriodInPolicyTerm("2026-Q2", termPolicy));
+    assert.doesNotThrow(() => assertBillingPeriodInPolicyTerm("2027-Q1", termPolicy));
+    assert.throws(() => assertBillingPeriodInPolicyTerm("2026-Q1", termPolicy));
+    assert.throws(() => assertBillingPeriodInPolicyTerm("2027-Q2", termPolicy));
   });
 });
 

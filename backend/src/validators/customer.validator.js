@@ -45,8 +45,15 @@ const updateCustomerSchema = z
     message: "At least one field must be provided",
   });
 
+const assignAgentSchema = z
+  .object({
+    agentId: z.coerce.number().int().positive().nullable(),
+  })
+  .strict();
+
 module.exports = {
   listCustomersQuerySchema,
   createCustomerSchema,
   updateCustomerSchema,
+  assignAgentSchema,
 };

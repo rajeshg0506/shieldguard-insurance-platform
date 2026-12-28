@@ -30,7 +30,7 @@ async function listDocuments(user, query = {}) {
   if (user.role === "CUSTOMER") {
     where.customer = { userId: user.id };
   } else if (user.role === "AGENT") {
-    where.customer = { OR: [{ agentId: user.id }, { agentId: null }] };
+    where.customer = { agentId: user.id };
   }
 
   if (query.customerId) where.customerId = Number(query.customerId);

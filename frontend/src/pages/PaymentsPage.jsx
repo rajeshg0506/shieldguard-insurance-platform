@@ -2,8 +2,15 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import { useToast } from "../context/ToastContext";
 import { formatCurrency, formatDate } from "../utils/format";
-import { CheckIcon, CreditCardIcon, DownloadIcon, PlusIcon, SearchIcon } from "../components/Icons";
+import { CreditCardIcon, DownloadIcon, PlusIcon, SearchIcon } from "../components/Icons";
 import { EmptyState, LoadingState, Modal, Pagination, StatusBadge } from "../components/UI";
+
+function computeInstallmentPreview(policy) {
+  if (!policy) return 0;
+  const divisor =
+    policy.billingCycle === "MONTHLY" ? 12 : policy.billingCycle === "QUARTERLY" ? 4 : 1;
+  return Number(policy.premiumAmount || 0) / divisor;
+}
 
 export default function PaymentsPage() {
   const { showToast } = useToast();
@@ -17,16 +24,10 @@ export default function PaymentsPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [form, setForm] = useState({
     policyId: "",
-    amount: "",
-    paymentStatus: "PAID",
-    paymentMethod: "CARD",
-    dueDate: "",
-    transactionRef: "",
+    billingPeriod: "",
+    paymentMethod: "BANK_TRANSFER",
     notes: "",
   });
-
-  const [payTarget, setPayTarget] = useState(null);
-  const [payForm, setPayForm] = useState({ paymentMethod: "CARD", transactionRef: "" });
   const [saving, setSaving] = useState(false);
 
   const [reloadKey, setReloadKey] = useState(0);
@@ -44,7 +45,7 @@ export default function PaymentsPage() {
         search: filters.search,
         paymentStatus: filters.paymentStatus,
       }),
-      api.get("/policies", { limit: 100 }),
+      api.get("/policies", { status: "ACTIVE", limit: 100 }),
     ])
       .then(([res, pRes]) => {
         if (cancelled) return;
@@ -62,40 +63,23 @@ export default function PaymentsPage() {
     };
   }, [filters, page, reloadKey, showToast]);
 
+  const selectedPolicy = policies.find((p) => String(p.id) === String(form.policyId)) || null;
+
   const handleCreate = async (e) => {
     e.preventDefault();
     setSaving(true);
     try {
-      await api.post("/payments", {
+      const payload = {
         policyId: Number(form.policyId),
-        amount: Number(form.amount),
-        paymentStatus: form.paymentStatus,
         paymentMethod: form.paymentMethod,
-        dueDate: form.dueDate || null,
-        transactionRef: form.transactionRef || null,
-        notes: form.notes || null,
-      });
-      showToast("Payment recorded");
-      setCreateOpen(false);
-      loadPayments();
-    } catch (err) {
-      showToast(err.message, "error");
-    } finally {
-      setSaving(false);
-    }
-  };
+      };
+      if (form.billingPeriod.trim()) payload.billingPeriod = form.billingPeriod.trim();
+      if (form.notes.trim()) payload.notes = form.notes.trim();
 
-  const handleMarkPaid = async (e) => {
-    e.preventDefault();
-    if (!payTarget) return;
-    setSaving(true);
-    try {
-      await api.patch(`/payments/${payTarget.id}/pay`, {
-        paymentMethod: payForm.paymentMethod,
-        transactionRef: payForm.transactionRef || null,
-      });
-      showToast("Payment marked as PAID");
-      setPayTarget(null);
+      await api.post("/payments", payload);
+      showToast("Pending payment request created. Online payment coming soon.");
+      setCreateOpen(false);
+      setForm({ policyId: "", billingPeriod: "", paymentMethod: "BANK_TRANSFER", notes: "" });
       loadPayments();
     } catch (err) {
       showToast(err.message, "error");
@@ -133,16 +117,26 @@ export default function PaymentsPage() {
       <div className="page-header">
         <div>
           <h2>Premium Payments</h2>
-          <p className="page-subtitle">Record premium payments, track overdue balances, and issue PDF receipts.</p>
+          <p className="page-subtitle">
+            View premium requests, due periods, and verified payment receipts.
+          </p>
         </div>
         <div className="page-actions">
           <button type="button" className="btn btn-secondary" onClick={handleExport}>
             <DownloadIcon /> Export CSV
           </button>
           <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-            <PlusIcon /> Record Payment
+            <PlusIcon /> Request Payment
           </button>
         </div>
+      </div>
+
+      <div className="alert-banner">
+        <span>
+          <strong>Online payment coming soon.</strong> New payment requests are always created as{" "}
+          <strong>PENDING</strong> using the server-calculated installment amount. Manual marking
+          as paid is disabled.
+        </span>
       </div>
 
       <div className="card">
@@ -150,7 +144,7 @@ export default function PaymentsPage() {
           <div className="search-box">
             <SearchIcon />
             <input
-              placeholder="Search receipt #, policy #, txn ref..."
+              placeholder="Search receipt #, policy #, period..."
               value={filters.search}
               onChange={(e) => {
                 setFilters((p) => ({ ...p, search: e.target.value }));
@@ -178,7 +172,7 @@ export default function PaymentsPage() {
           <EmptyState
             icon={<CreditCardIcon size={32} />}
             title="No payments found"
-            description="Record a premium payment or adjust your filters."
+            description="Create a pending payment request or adjust your filters."
           />
         ) : (
           <div className="table-wrap">
@@ -187,6 +181,7 @@ export default function PaymentsPage() {
                 <tr>
                   <th>Receipt #</th>
                   <th>Policy / Customer</th>
+                  <th>Period</th>
                   <th>Amount</th>
                   <th>Method</th>
                   <th>Date / Due</th>
@@ -205,6 +200,7 @@ export default function PaymentsPage() {
                       <div className="cell-primary">{pay.policy?.customer?.user?.name}</div>
                       <div className="cell-sub mono">{pay.policy?.policyNumber}</div>
                     </td>
+                    <td className="mono">{pay.billingPeriod || "—"}</td>
                     <td style={{ fontWeight: 700 }}>{formatCurrency(pay.amount)}</td>
                     <td>{String(pay.paymentMethod).replace(/_/g, " ")}</td>
                     <td>
@@ -214,24 +210,12 @@ export default function PaymentsPage() {
                     <td><StatusBadge status={pay.paymentStatus} /></td>
                     <td>
                       <div className="row-actions">
-                        {pay.paymentStatus !== "PAID" && (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            onClick={() => {
-                              setPayTarget(pay);
-                              setPayForm({ paymentMethod: pay.paymentMethod || "CARD", transactionRef: "" });
-                            }}
-                          >
-                            <CheckIcon size={13} /> Mark Paid
-                          </button>
-                        )}
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
                           onClick={() => handleDownloadPdf(pay)}
                         >
-                          Receipt
+                          Summary PDF
                         </button>
                       </div>
                     </td>
@@ -247,7 +231,7 @@ export default function PaymentsPage() {
 
       {createOpen && (
         <Modal
-          title="Record Premium Payment"
+          title="Create Pending Payment Request"
           onClose={() => setCreateOpen(false)}
           footer={
             <>
@@ -255,123 +239,66 @@ export default function PaymentsPage() {
                 Cancel
               </button>
               <button type="submit" form="payment-form" className="btn btn-primary" disabled={saving}>
-                {saving ? "Saving..." : "Record Payment"}
+                {saving ? "Creating..." : "Create Pending Request"}
               </button>
             </>
           }
         >
+          <div className="alert-banner" style={{ marginBottom: 14 }}>
+            <span>
+              Online payment coming soon. Status is locked to <strong>PENDING</strong> and the
+              amount is calculated on the server from the selected policy.
+            </span>
+          </div>
           <form id="payment-form" onSubmit={handleCreate} className="form-grid">
             <div className="form-field full">
-              <label>Policy</label>
+              <label>Active Policy</label>
               <select
                 required
                 value={form.policyId}
-                onChange={(e) => {
-                  const chosen = policies.find((p) => String(p.id) === e.target.value);
-                  setForm((prev) => ({
-                    ...prev,
-                    policyId: e.target.value,
-                    amount: chosen ? chosen.premiumAmount : prev.amount,
-                  }));
-                }}
+                onChange={(e) => setForm((prev) => ({ ...prev, policyId: e.target.value }))}
               >
-                <option value="">Select policy...</option>
+                <option value="">Select active policy...</option>
                 {policies.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.policyNumber} — {p.customer?.user?.name} ({formatCurrency(p.premiumAmount)})
+                    {p.policyNumber} — {p.customer?.user?.name} ({p.billingCycle})
                   </option>
                 ))}
               </select>
             </div>
+            {selectedPolicy && (
+              <div className="form-field full" style={{ fontSize: 13.5, color: "var(--text-secondary)" }}>
+                Estimated server installment:{" "}
+                <strong>{formatCurrency(computeInstallmentPreview(selectedPolicy))}</strong> (
+                {selectedPolicy.billingCycle})
+              </div>
+            )}
             <div className="form-field">
-              <label>Amount ($)</label>
-              <input
-                type="number"
-                required
-                min="0.01"
-                step="0.01"
-                value={form.amount}
-                onChange={(e) => setForm((p) => ({ ...p, amount: e.target.value }))}
-              />
-            </div>
-            <div className="form-field">
-              <label>Status</label>
-              <select
-                value={form.paymentStatus}
-                onChange={(e) => setForm((p) => ({ ...p, paymentStatus: e.target.value }))}
-              >
-                <option value="PAID">Paid</option>
-                <option value="PENDING">Pending</option>
-              </select>
-            </div>
-            <div className="form-field">
-              <label>Method</label>
+              <label>Preferred Method</label>
               <select
                 value={form.paymentMethod}
                 onChange={(e) => setForm((p) => ({ ...p, paymentMethod: e.target.value }))}
               >
-                <option value="CARD">Card</option>
                 <option value="BANK_TRANSFER">Bank Transfer</option>
+                <option value="CARD">Card</option>
                 <option value="UPI">UPI</option>
-                <option value="CASH">Cash</option>
                 <option value="CHECK">Check</option>
               </select>
             </div>
             <div className="form-field">
-              <label>Due Date (optional)</label>
+              <label>Billing Period (optional)</label>
               <input
-                type="date"
-                value={form.dueDate}
-                onChange={(e) => setForm((p) => ({ ...p, dueDate: e.target.value }))}
+                value={form.billingPeriod}
+                onChange={(e) => setForm((p) => ({ ...p, billingPeriod: e.target.value }))}
+                placeholder="YYYY, YYYY-MM, or YYYY-Q1"
               />
             </div>
             <div className="form-field full">
-              <label>Transaction Reference (optional)</label>
-              <input
-                value={form.transactionRef}
-                onChange={(e) => setForm((p) => ({ ...p, transactionRef: e.target.value }))}
-                placeholder="TXN-..."
-              />
-            </div>
-          </form>
-        </Modal>
-      )}
-
-      {payTarget && (
-        <Modal
-          title={`Mark Payment Paid — ${payTarget.receiptNumber}`}
-          onClose={() => setPayTarget(null)}
-          footer={
-            <>
-              <button type="button" className="btn btn-secondary" onClick={() => setPayTarget(null)}>
-                Cancel
-              </button>
-              <button type="submit" form="mark-paid-form" className="btn btn-primary" disabled={saving}>
-                {saving ? "Confirming..." : "Confirm Payment"}
-              </button>
-            </>
-          }
-        >
-          <form id="mark-paid-form" onSubmit={handleMarkPaid} className="form-grid">
-            <div className="form-field">
-              <label>Payment Method</label>
-              <select
-                value={payForm.paymentMethod}
-                onChange={(e) => setPayForm((p) => ({ ...p, paymentMethod: e.target.value }))}
-              >
-                <option value="CARD">Card</option>
-                <option value="BANK_TRANSFER">Bank Transfer</option>
-                <option value="UPI">UPI</option>
-                <option value="CASH">Cash</option>
-                <option value="CHECK">Check</option>
-              </select>
-            </div>
-            <div className="form-field">
-              <label>Transaction Ref</label>
-              <input
-                value={payForm.transactionRef}
-                onChange={(e) => setPayForm((p) => ({ ...p, transactionRef: e.target.value }))}
-                placeholder="Reference ID"
+              <label>Notes (optional)</label>
+              <textarea
+                value={form.notes}
+                onChange={(e) => setForm((p) => ({ ...p, notes: e.target.value }))}
+                placeholder="Optional reference note..."
               />
             </div>
           </form>
