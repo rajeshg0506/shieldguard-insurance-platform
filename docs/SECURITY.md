@@ -1,0 +1,32 @@
+# Security & OWASP ASVS Level 2 Checklist
+
+Status legend: **Done** | **Partial** | **Planned (Phase X)**
+
+| Area | Control | Status | Notes |
+| --- | --- | --- | --- |
+| Auth & Passwords | bcrypt default cost 12, enforce >= 12 outside test | **Done (Step 0)** | `backend/src/config/env.js` |
+| Auth & Passwords | 72-byte UTF-8 password cap | **Done (Step 0)** | `auth.validator.js`, `auth.service.js`, `customer.service.js` |
+| Auth & Passwords | Min 12 chars + breached-password check | Planned (Phase 5) | Currently min 8 chars + letter & number |
+| Auth & Enumeration | Dummy bcrypt compare on unknown email, generic login error | **Done (Step 0)** | Unknown/wrong/deactivated all return `401 Invalid email or password` |
+| Auth & Enumeration | Anti-enumeration registration (`202` generic response) | **Done (Step 0)** | No email-existence oracle on `POST /api/auth/register` |
+| Sessions | `passwordVersion` revocation on password change, logout, deactivation | **Done (Phase 1 / Step 0)** | `utils/session.js`; legacy unversioned tokens rejected |
+| Sessions | 15m access token default (`JWT_EXPIRES_IN=15m`) | **Done (Step 0)** | Still in `localStorage` until Phase 5 cookie migration |
+| Sessions | Rotating refresh cookie (HttpOnly/Secure/SameSite), Session table, CSRF | Planned (Phase 5) |  |
+| Secrets | Reject `JWT_SECRET < 32` or weak/placeholder outside `test` | **Done (Step 0)** | Verified against `backend/.env` |
+| MFA | Mandatory TOTP + recovery codes for staff roles | Planned (Phase 5) |  |
+| Lockout / Rate Limit | IP rate limits on API & auth routes | **Partial** | In-memory; PG-backed shared store + per-account lockout in Phase 5 |
+| Authorization | Agent scoped strictly to assigned customers | **Done (Phase 1)** | Verified on real PostgreSQL |
+| Authorization | Central 6-role matrix + maker-checker (`actor != creator`) | Planned (Phase 2) | Currently `ADMIN`/`AGENT`/`CUSTOMER` |
+| Data Integrity | Server-priced `PENDING` payments, no `/pay`, DB unique `(policyId, billingPeriod)` | **Done (Phase 1)** | Verified under parallel load on real PostgreSQL |
+| Data Integrity | Fail-closed row lock helper (`lockPolicyRow`) | **Done (Step 0)** | Throws outside `test` if `$queryRaw` missing |
+| Data Retention | `ON DELETE RESTRICT` on financial/document FKs, soft deactivation | **Done (Step 0)** | Migration `20261228120000_step0_restrict_deletes` |
+| Input Validation | `.strict()` on auth, policy, claim, payment writes | **Partial** | Complete all remaining write schemas in Phase 5 |
+| Uploads | MIME/ext allowlist, UUID names, traversal check | **Partial** | Magic bytes, malware hook, private storage outside `src/`, count limits in Phase 5 |
+| Encryption | AES-256-GCM for national ID & bank details + masking | Planned (Phase 5) |  |
+| Headers / CORS | Helmet, body limit `1mb`, explicit CORS check | **Partial** | Strict CSP, HSTS, reject `*` with credentials in Phase 5 |
+| Audit Log | Structured logging with secret redaction, DB audit rows | **Partial** | Append-only DB trigger & sensitive-view logging in Phase 5 |
+| CSV Safety | Formula-injection neutralization | **Done (Phase 1)** | `utils/csv.js` |
+
+## Required Manual Secret Rotation
+- Rotate the weak PostgreSQL password and 31-character `JWT_SECRET` in `backend/.env`.
+- Never commit `.env`, `backups/`, or `src/uploads/`.

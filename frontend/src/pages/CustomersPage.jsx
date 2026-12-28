@@ -3,7 +3,7 @@ import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { formatCurrency, formatDate, formatDateInput } from "../utils/format";
-import { DownloadIcon, PlusIcon, SearchIcon, TrashIcon, UsersIcon } from "../components/Icons";
+import { DownloadIcon, PlusIcon, SearchIcon, UsersIcon } from "../components/Icons";
 import { ConfirmDialog, EmptyState, LoadingState, Modal, Pagination, StatusBadge } from "../components/UI";
 
 const EMPTY_FORM = {
@@ -150,8 +150,8 @@ export default function CustomersPage() {
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      await api.del(`/customers/${deleteTarget.id}`);
-      showToast("Customer deleted");
+      await api.post(`/customers/${deleteTarget.id}/deactivate`);
+      showToast("Customer deactivated and active sessions revoked");
       setDeleteTarget(null);
       loadCustomers();
     } catch (err) {
@@ -275,15 +275,15 @@ export default function CustomersPage() {
                         <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEdit(c)}>
                           Edit
                         </button>
-                        {isAdmin && (
+                        {isAdmin && c.user?.isActive && (
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
                             style={{ color: "var(--danger)" }}
                             onClick={() => setDeleteTarget(c)}
-                            aria-label="Delete customer"
+                            aria-label="Deactivate customer"
                           >
-                            <TrashIcon />
+                            Deactivate
                           </button>
                         )}
                       </div>
@@ -451,9 +451,9 @@ export default function CustomersPage() {
 
       {deleteTarget && (
         <ConfirmDialog
-          title="Delete Customer"
-          message={`Deleting ${deleteTarget.user?.name} will permanently remove their login account, policies, claims, payments, and documents. Continue?`}
-          confirmLabel="Delete Permanently"
+          title="Deactivate Customer"
+          message={`Deactivating ${deleteTarget.user?.name} disables their login and immediately revokes active sessions. Policies, claims, payments, documents, and audit logs are preserved. Continue?`}
+          confirmLabel="Deactivate Account"
           loading={deleting}
           onConfirm={handleDelete}
           onCancel={() => setDeleteTarget(null)}

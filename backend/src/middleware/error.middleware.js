@@ -75,6 +75,13 @@ function errorHandler(err, req, res, _next) {
     statusCode = 400;
     code = "INVALID_JSON";
     message = "Malformed JSON request body";
+  } else if (
+    err?.meta?.driverAdapterError?.cause?.code === "23001" ||
+    err?.message?.includes("violates RESTRICT setting")
+  ) {
+    statusCode = 409;
+    code = "RESTRICT_VIOLATION";
+    message = "Record cannot be deleted because linked records must be retained";
   } else if (err?.code && typeof err.code === "string" && err.code.startsWith("P2")) {
     const mapped = mapPrismaError(err);
     if (mapped) {

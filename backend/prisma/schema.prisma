@@ -98,7 +98,7 @@ model Customer {
   emergencyContact String?
   nationalId       String?
 
-  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User       @relation(fields: [userId], references: [id], onDelete: Restrict)
   agent     User?      @relation("AgentCustomers", fields: [agentId], references: [id], onDelete: SetNull)
   policies  Policy[]
   documents Document[]
@@ -150,7 +150,7 @@ model Policy {
   cancellationReason String?
   cancelledAt        DateTime?
 
-  customer        Customer         @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customer        Customer         @relation(fields: [customerId], references: [id], onDelete: Restrict)
   plan            PolicyPlan?      @relation(fields: [planId], references: [id], onDelete: SetNull)
   renewedFrom     Policy?          @relation("PolicyRenewals", fields: [renewedFromId], references: [id], onDelete: SetNull)
   renewals        Policy[]         @relation("PolicyRenewals")
@@ -182,7 +182,7 @@ model Claim {
   reviewedById   Int?
   reviewedAt     DateTime?
 
-  policy     Policy     @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  policy     Policy     @relation(fields: [policyId], references: [id], onDelete: Restrict)
   reviewedBy User?      @relation("ClaimReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
   documents  Document[]
 
@@ -208,7 +208,7 @@ model PremiumPayment {
   transactionRef String?
   notes          String?
 
-  policy Policy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  policy Policy @relation(fields: [policyId], references: [id], onDelete: Restrict)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -235,7 +235,7 @@ model Document {
   category   DocumentCategory @default(OTHER)
   uploadedAt DateTime         @default(now())
 
-  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
   policy     Policy?  @relation(fields: [policyId], references: [id], onDelete: SetNull)
   claim      Claim?   @relation(fields: [claimId], references: [id], onDelete: SetNull)
   uploadedBy User?    @relation("DocumentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)

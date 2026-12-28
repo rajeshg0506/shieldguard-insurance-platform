@@ -9,6 +9,7 @@
     "test": "node --test",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate deploy",
+    "job:status-sync": "node src/jobs/statusSync.js",
     "seed": "node prisma/seed.js"
   },
   "keywords": [],

@@ -295,31 +295,69 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
     await prisma.disconnectPrisma();
   });
 
-  it("forces CUSTOMER role on public registration and revokes old tokens after password change", async () => {
+  it("forces CUSTOMER role on anti-enumeration register, revokes on password change/logout, and hides login failure reasons", async () => {
+    const payload = {
+      name: "Revoke Test",
+      email: "revoke@test.local",
+      password: "StrongPassword9",
+      phone: "555-9999",
+      dob: "1995-05-05",
+      address: "99 Oak Street, Austin",
+    };
+
     const reg = await api("/api/auth/register", {
       method: "POST",
-      body: JSON.stringify({
-        name: "Revoke Test",
-        email: "revoke@test.local",
-        password: "StrongPassword9",
-        role: "ADMIN",
-        phone: "555-9999",
-        dob: "1995-05-05",
-        address: "99 Oak Street, Austin",
-      }),
+      body: JSON.stringify(payload),
     });
-    assert.equal(reg.status, 201);
+    assert.equal(reg.status, 202);
     const regBody = await reg.json();
-    assert.equal(regBody.data.user.role, "CUSTOMER");
-    const oldToken = regBody.data.token;
+    assert.equal(regBody.data.token, undefined);
+    assert.equal(regBody.data.user, undefined);
+
+    // Duplicate registration returns the EXACT same status and message (no email enumeration)
+    const dupReg = await api("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    assert.equal(dupReg.status, 202);
+    assert.equal((await dupReg.json()).message, regBody.message);
+
+    // Role injection field is rejected by strict schema
+    const roleInject = await api("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, email: "evil@test.local", role: "ADMIN" }),
+    });
+    assert.equal(roleInject.status, 400);
+
+    // Unknown email vs wrong password return identical error message
+    const unknownLogin = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email: "nobody@test.local", password: "WrongPassword1" }),
+    });
+    assert.equal(unknownLogin.status, 401);
+    const unknownMsg = (await unknownLogin.json()).message;
+
+    const badPassLogin = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email: "revoke@test.local", password: "WrongPassword1" }),
+    });
+    assert.equal(badPassLogin.status, 401);
+    assert.equal((await badPassLogin.json()).message, unknownMsg);
+
+    // Sign in to obtain token
+    const loginRes = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email: "revoke@test.local", password: "StrongPassword9" }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginBody = await loginRes.json();
+    assert.equal(loginBody.data.user.role, "CUSTOMER");
+    const oldToken = loginBody.data.token;
 
     // Legacy token without pv is rejected immediately
     const legacy = jwt.sign({ sub: "1", role: "ADMIN" }, process.env.JWT_SECRET, { expiresIn: "1h" });
     const legacyRes = await api("/api/auth/me", { headers: { Authorization: `Bearer ${legacy}` } });
     assert.equal(legacyRes.status, 401);
-
-    // Valid token works before password change
-    assert.equal((await api("/api/auth/me", { headers: { Authorization: `Bearer ${oldToken}` } })).status, 200);
 
     // Change password bumps passwordVersion and revokes oldToken
     const ch = await api("/api/auth/change-password", {
@@ -331,10 +369,18 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
       }),
     });
     assert.equal(ch.status, 200);
+    assert.equal((await api("/api/auth/me", { headers: { Authorization: `Bearer ${oldToken}` } })).status, 401);
 
-    const revoked = await api("/api/auth/me", { headers: { Authorization: `Bearer ${oldToken}` } });
-    assert.equal(revoked.status, 401);
-    assert.equal((await revoked.json()).code, "TOKEN_REVOKED");
+    // Re-login and logout -> logout also bumps passwordVersion and revokes the token
+    const relogin = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email: "revoke@test.local", password: "NewStrongPassword99" }),
+    });
+    const newToken = (await relogin.json()).data.token;
+    assert.equal((await api("/api/auth/logout", { method: "POST", headers: { Authorization: `Bearer ${newToken}` } })).status, 200);
+    const afterLogout = await api("/api/auth/me", { headers: { Authorization: `Bearer ${newToken}` } });
+    assert.equal(afterLogout.status, 401);
+    assert.equal((await afterLogout.json()).code, "TOKEN_REVOKED");
   });
 
   it("blocks AGENT from unassigned customers; ADMIN sees unassigned queue and assigns", async () => {

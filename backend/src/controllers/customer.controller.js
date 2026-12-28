@@ -61,14 +61,14 @@ const update = async (req, res) => {
 };
 
 const remove = async (req, res) => {
-  const data = await customerService.deleteCustomer(
+  const data = await customerService.deactivateCustomer(
     req.user,
     req.validated.params.id,
     { ipAddress: req.ip }
   );
   res.json({
     success: true,
-    message: "Customer deleted successfully",
+    message: "Customer deactivated successfully. Active sessions have been revoked.",
     data,
   });
 };

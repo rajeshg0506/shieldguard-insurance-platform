@@ -4,6 +4,7 @@ const { assertCustomerAccess, canTransitionClaim, isAdmin } = require("../utils/
 const { generateClaimNumber } = require("../utils/generators");
 const { formatMinorUnits, toMinorUnits, toNumber } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
+const { lockPolicyRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification, notifyStaff } = require("./notification.service");
 const { syncExpiredPolicies } = require("./policy.service");
@@ -165,9 +166,7 @@ async function createClaim(actor, data, context = {}) {
   await syncExpiredPolicies();
 
   const { claim, policy } = await prisma.$transaction(async (tx) => {
-    if (typeof tx.$queryRaw === "function") {
-      await tx.$queryRaw`SELECT id FROM "Policy" WHERE id = ${data.policyId} FOR UPDATE`;
-    }
+    await lockPolicyRow(tx, data.policyId);
 
     const foundPolicy = await tx.policy.findUnique({
       where: { id: data.policyId },
@@ -298,9 +297,7 @@ async function reviewClaim(actor, id, data, context = {}) {
       throw new NotFoundError("Claim not found");
     }
 
-    if (typeof tx.$queryRaw === "function") {
-      await tx.$queryRaw`SELECT id FROM "Policy" WHERE id = ${existing.policyId} FOR UPDATE`;
-    }
+    await lockPolicyRow(tx, existing.policyId);
 
     assertCustomerAccess(actor, existing.policy.customer);
 

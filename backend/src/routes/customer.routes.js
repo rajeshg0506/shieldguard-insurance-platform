@@ -60,6 +60,12 @@ router.patch(
   validate({ params: idParamSchema, body: updateCustomerSchema }),
   customerController.update
 );
+router.post(
+  "/:id/deactivate",
+  authorize("ADMIN"),
+  validate({ params: idParamSchema }),
+  customerController.remove
+);
 router.delete(
   "/:id",
   authorize("ADMIN"),

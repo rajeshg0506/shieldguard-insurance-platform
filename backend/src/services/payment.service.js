@@ -9,12 +9,18 @@ const {
   toNumber,
 } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
+const { lockPolicyRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 
 function serializePayment(payment) {
+  const isPastDue =
+    payment.paymentStatus === "PENDING" &&
+    payment.dueDate &&
+    new Date(payment.dueDate) < new Date();
   return {
     ...payment,
+    isPastDue: Boolean(isPastDue),
     amount: toNumber(payment.amount),
     policy: payment.policy
       ? {
@@ -169,7 +175,6 @@ function buildPaymentWhere(user, query = {}) {
 }
 
 async function listPayments(user, query = {}) {
-  await syncOverduePayments();
   const { page, limit, skip } = parsePagination(query, { limit: 20 });
   const where = buildPaymentWhere(user, query);
 
@@ -196,7 +201,6 @@ async function listPayments(user, query = {}) {
 }
 
 async function getPaymentById(user, id) {
-  await syncOverduePayments();
   const payment = await prisma.premiumPayment.findUnique({
     where: { id },
     include: {
@@ -222,9 +226,7 @@ async function createPayment(actor, data, context = {}) {
   const now = new Date();
 
   const payment = await prisma.$transaction(async (tx) => {
-    if (typeof tx.$queryRaw === "function") {
-      await tx.$queryRaw`SELECT id FROM "Policy" WHERE id = ${data.policyId} FOR UPDATE`;
-    }
+    await lockPolicyRow(tx, data.policyId);
 
     const policy = await tx.policy.findUnique({
       where: { id: data.policyId },
@@ -342,7 +344,6 @@ async function createPayment(actor, data, context = {}) {
 }
 
 async function exportPayments(user, query = {}) {
-  await syncOverduePayments();
   const where = buildPaymentWhere(user, query);
   const rows = await prisma.premiumPayment.findMany({
     where,

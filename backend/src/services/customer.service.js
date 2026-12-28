@@ -10,6 +10,8 @@ const { assertCustomerAccess } = require("../utils/access");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { toNumber } = require("../utils/money");
 const { recordAudit } = require("./audit.service");
+const { bumpPasswordVersion } = require("../utils/session");
+const { MAX_PASSWORD_BYTES } = require("../validators/auth.validator");
 
 function serializeCustomer(customer) {
   return {
@@ -173,6 +175,9 @@ async function createCustomer(actor, data, context = {}) {
     }
   }
 
+  if (Buffer.byteLength(String(data.password || ""), "utf8") > MAX_PASSWORD_BYTES) {
+    throw new BadRequestError(`Password must not exceed ${MAX_PASSWORD_BYTES} bytes in UTF-8`);
+  }
   const hashedPassword = await bcrypt.hash(data.password, getEnv().BCRYPT_SALT_ROUNDS);
 
   const customer = await prisma.$transaction(async (tx) => {
@@ -250,15 +255,22 @@ async function updateCustomer(actor, id, data, context = {}) {
 
   const updated = await prisma.$transaction(async (tx) => {
     const userUpdate = {};
+    let shouldRevokeSessions = false;
     if (data.name !== undefined) userUpdate.name = data.name;
     if (data.isActive !== undefined && actor.role === "ADMIN") {
       userUpdate.isActive = data.isActive;
+      if (data.isActive === false && existing.user.isActive) {
+        shouldRevokeSessions = true;
+      }
     }
     if (Object.keys(userUpdate).length > 0) {
       await tx.user.update({
         where: { id: existing.userId },
         data: userUpdate,
       });
+    }
+    if (shouldRevokeSessions) {
+      await bumpPasswordVersion(existing.userId, tx);
     }
 
     const customerUpdate = {};
@@ -295,33 +307,37 @@ async function updateCustomer(actor, id, data, context = {}) {
   return serializeCustomer(updated);
 }
 
-async function deleteCustomer(actor, id, context = {}) {
+async function deactivateCustomer(actor, id, context = {}) {
   const existing = await prisma.customer.findUnique({
     where: { id },
-    include: { user: { select: { id: true, email: true } } },
+    include: { user: { select: { id: true, email: true, isActive: true } } },
   });
   if (!existing) {
     throw new NotFoundError("Customer not found");
   }
 
   await prisma.$transaction(async (tx) => {
-    // Deleting the linked User cascades cleanly to Customer, Policies, Claims, Payments, Documents.
-    await tx.user.delete({ where: { id: existing.userId } });
+    // Soft deactivation only: never hard-delete customers or cascade-delete financial/audit records.
+    await tx.user.update({
+      where: { id: existing.userId },
+      data: { isActive: false },
+    });
+    await bumpPasswordVersion(existing.userId, tx);
 
     await recordAudit(
       {
         actorId: actor.id,
-        action: "CUSTOMER_DELETED",
+        action: "CUSTOMER_DEACTIVATED",
         entityType: "Customer",
         entityId: id,
-        metadata: { email: existing.user.email },
+        metadata: { userId: existing.userId, wasActive: existing.user.isActive },
         ipAddress: context.ipAddress,
       },
       tx
     );
   });
 
-  return { deleted: true, id };
+  return { deactivated: true, id };
 }
 
 async function exportCustomers(user, query = {}) {
@@ -424,7 +440,7 @@ module.exports = {
   getCustomerById,
   createCustomer,
   updateCustomer,
-  deleteCustomer,
+  deactivateCustomer,
   exportCustomers,
   serializeCustomer,
 };

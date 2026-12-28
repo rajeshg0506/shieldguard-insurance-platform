@@ -2,10 +2,10 @@ const authService = require("../services/auth.service");
 
 const register = async (req, res) => {
   const data = await authService.register(req.body, { ipAddress: req.ip });
-  res.status(201).json({
+  res.status(202).json({
     success: true,
-    message: "Account registered successfully",
-    data,
+    message: data.message,
+    data: { accepted: data.accepted },
   });
 };
 

@@ -8,8 +8,10 @@ const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 
 function serializePolicy(policy) {
+  const isPastTerm = policy.endDate ? new Date(policy.endDate) < new Date() : false;
   return {
     ...policy,
+    isPastTerm,
     premiumAmount: toNumber(policy.premiumAmount),
     coverageAmount: toNumber(policy.coverageAmount),
     deductible: toNumber(policy.deductible),
@@ -82,7 +84,6 @@ function buildPolicyWhere(user, query = {}) {
 }
 
 async function listPolicies(user, query = {}) {
-  await syncExpiredPolicies();
   const { page, limit, skip } = parsePagination(query, { limit: 20 });
   const where = buildPolicyWhere(user, query);
 
@@ -109,7 +110,6 @@ async function listPolicies(user, query = {}) {
 }
 
 async function getExpiringPolicies(user, days = 30) {
-  await syncExpiredPolicies();
   const now = new Date();
   const cutoff = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
 
@@ -140,7 +140,6 @@ async function getExpiringPolicies(user, days = 30) {
 }
 
 async function getPolicyById(user, id) {
-  await syncExpiredPolicies();
   const policy = await prisma.policy.findUnique({
     where: { id },
     include: {
@@ -473,7 +472,6 @@ async function cancelPolicy(actor, id, data, context = {}) {
 }
 
 async function exportPolicies(user, query = {}) {
-  await syncExpiredPolicies();
   const where = buildPolicyWhere(user, query);
   const rows = await prisma.policy.findMany({
     where,

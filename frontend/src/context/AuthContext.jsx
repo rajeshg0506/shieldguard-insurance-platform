@@ -78,9 +78,7 @@ export function AuthProvider({ children }) {
 
   const register = useCallback(async (payload) => {
     const res = await api.post("/auth/register", payload, { skipAuthRedirect: true });
-    setToken(res.data.token);
-    setUser(res.data.user);
-    return res.data.user;
+    return res;
   }, []);
 
   return (

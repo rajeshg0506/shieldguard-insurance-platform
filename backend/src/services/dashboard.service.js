@@ -1,7 +1,5 @@
 const prisma = require("../config/prisma");
 const { roundMoney, toNumber } = require("../utils/money");
-const { syncExpiredPolicies } = require("./policy.service");
-const { syncOverduePayments } = require("./payment.service");
 
 function getMonthKey(date) {
   const d = new Date(date);
@@ -24,8 +22,6 @@ function getLastNMonthKeys(count = 6) {
 }
 
 async function getDashboardStats(user) {
-  await Promise.all([syncExpiredPolicies(), syncOverduePayments()]);
-
   const now = new Date();
   const in30Days = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
   const sixMonthsAgo = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));

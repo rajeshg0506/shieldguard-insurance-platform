@@ -1,14 +1,39 @@
 const bcrypt = require("bcrypt");
+const crypto = require("crypto");
 const prisma = require("../config/prisma");
 const { getEnv } = require("../config/env");
 const {
-  ConflictError,
+  BadRequestError,
   NotFoundError,
   UnauthorizedError,
 } = require("../utils/errors");
 const { issueAccessToken, bumpPasswordVersion } = require("../utils/session");
+const { MAX_PASSWORD_BYTES } = require("../validators/auth.validator");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
+
+const GENERIC_LOGIN_ERROR = "Invalid email or password";
+const GENERIC_REGISTER_MESSAGE =
+  "If this email can be registered, your account is now ready. Please sign in to continue.";
+
+let cachedDummyHash = null;
+let cachedDummyRounds = null;
+
+async function getDummyPasswordHash(saltRounds) {
+  if (cachedDummyHash && cachedDummyRounds === saltRounds) {
+    return cachedDummyHash;
+  }
+  const randomSecret = crypto.randomBytes(24).toString("hex");
+  cachedDummyHash = await bcrypt.hash(randomSecret, saltRounds);
+  cachedDummyRounds = saltRounds;
+  return cachedDummyHash;
+}
+
+function assertPasswordByteLimit(password) {
+  if (Buffer.byteLength(String(password || ""), "utf8") > MAX_PASSWORD_BYTES) {
+    throw new BadRequestError(`Password must not exceed ${MAX_PASSWORD_BYTES} bytes in UTF-8`);
+  }
+}
 
 function signToken(user) {
   return issueAccessToken(user);
@@ -38,19 +63,33 @@ function sanitizeUser(user) {
 }
 
 async function register(data, context = {}) {
+  assertPasswordByteLimit(data.password);
+  const saltRounds = getEnv().BCRYPT_SALT_ROUNDS;
+
   const existing = await prisma.user.findUnique({
     where: { email: data.email },
     select: { id: true },
   });
-  if (existing) {
-    throw new ConflictError("An account with this email already exists");
-  }
 
-  const saltRounds = getEnv().BCRYPT_SALT_ROUNDS;
+  // Always hash to equalize response timing and never reveal whether an email already exists.
   const hashedPassword = await bcrypt.hash(data.password, saltRounds);
 
+  if (existing) {
+    await recordAudit({
+      actorId: existing.id,
+      action: "AUTH_REGISTER_DUPLICATE_IGNORED",
+      entityType: "User",
+      entityId: existing.id,
+      ipAddress: context.ipAddress,
+    });
+    return {
+      accepted: true,
+      message: GENERIC_REGISTER_MESSAGE,
+    };
+  }
+
   // Public registration always creates a CUSTOMER role to prevent privilege escalation.
-  const user = await prisma.$transaction(async (tx) => {
+  await prisma.$transaction(async (tx) => {
     const createdUser = await tx.user.create({
       data: {
         name: data.name,
@@ -75,7 +114,7 @@ async function register(data, context = {}) {
         action: "AUTH_REGISTER",
         entityType: "User",
         entityId: createdUser.id,
-        metadata: { email: createdUser.email, role: createdUser.role },
+        metadata: { role: createdUser.role },
         ipAddress: context.ipAddress,
       },
       tx
@@ -95,39 +134,48 @@ async function register(data, context = {}) {
     return createdUser;
   });
 
-  const token = signToken(user);
-
   return {
-    token,
-    user: sanitizeUser(user),
+    accepted: true,
+    message: GENERIC_REGISTER_MESSAGE,
   };
 }
 
 async function login(data, context = {}) {
+  assertPasswordByteLimit(data.password);
+  const saltRounds = getEnv().BCRYPT_SALT_ROUNDS;
+
   const user = await prisma.user.findUnique({
     where: { email: data.email },
     include: { customer: true },
   });
 
   if (!user) {
-    throw new UnauthorizedError("Invalid email or password", "INVALID_CREDENTIALS");
-  }
-
-  if (!user.isActive) {
-    throw new UnauthorizedError("This account has been deactivated", "ACCOUNT_INACTIVE");
+    // Perform a dummy bcrypt comparison so response timing does not disclose unknown emails.
+    const dummyHash = await getDummyPasswordHash(saltRounds);
+    await bcrypt.compare(data.password, dummyHash);
+    await recordAudit({
+      actorId: null,
+      action: "AUTH_LOGIN_FAILED",
+      entityType: "User",
+      metadata: { reason: "UNKNOWN_EMAIL" },
+      ipAddress: context.ipAddress,
+    });
+    throw new UnauthorizedError(GENERIC_LOGIN_ERROR, "INVALID_CREDENTIALS");
   }
 
   const valid = await bcrypt.compare(data.password, user.password);
-  if (!valid) {
+
+  if (!valid || !user.isActive) {
     await recordAudit({
       actorId: user.id,
       action: "AUTH_LOGIN_FAILED",
       entityType: "User",
       entityId: user.id,
-      metadata: { email: data.email },
+      metadata: { reason: !user.isActive ? "ACCOUNT_INACTIVE" : "BAD_PASSWORD" },
       ipAddress: context.ipAddress,
     });
-    throw new UnauthorizedError("Invalid email or password", "INVALID_CREDENTIALS");
+    // Return identical error message for unknown email, wrong password, and deactivated accounts.
+    throw new UnauthorizedError(GENERIC_LOGIN_ERROR, "INVALID_CREDENTIALS");
   }
 
   const updated = await prisma.user.update({
@@ -141,7 +189,6 @@ async function login(data, context = {}) {
     action: "AUTH_LOGIN",
     entityType: "User",
     entityId: updated.id,
-    metadata: { email: updated.email },
     ipAddress: context.ipAddress,
   });
 
@@ -243,6 +290,9 @@ async function updateProfile(userId, data, context = {}) {
 }
 
 async function changePassword(userId, data, context = {}) {
+  assertPasswordByteLimit(data.currentPassword);
+  assertPasswordByteLimit(data.newPassword);
+
   const user = await prisma.user.findUnique({
     where: { id: userId },
     select: { id: true, password: true },
@@ -282,12 +332,18 @@ async function changePassword(userId, data, context = {}) {
 }
 
 async function logout(userId, context = {}) {
-  await recordAudit({
-    actorId: userId,
-    action: "AUTH_LOGOUT",
-    entityType: "User",
-    entityId: userId,
-    ipAddress: context.ipAddress,
+  await prisma.$transaction(async (tx) => {
+    await bumpPasswordVersion(userId, tx);
+    await recordAudit(
+      {
+        actorId: userId,
+        action: "AUTH_LOGOUT",
+        entityType: "User",
+        entityId: userId,
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
   });
   return { message: "Logged out successfully" };
 }
@@ -301,4 +357,6 @@ module.exports = {
   logout,
   sanitizeUser,
   signToken,
+  GENERIC_LOGIN_ERROR,
+  GENERIC_REGISTER_MESSAGE,
 };

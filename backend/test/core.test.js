@@ -11,6 +11,8 @@ const { canTransitionClaim, canTransitionPolicy, assertCustomerAccess } = requir
 const { sanitizeCsvCell, toCsv } = require("../src/utils/csv");
 const { roundMoney, toNumber, toMinorUnits, fromMinorUnits, divideMinorUnitsRoundHalfUp } = require("../src/utils/money");
 const { issueAccessToken, verifyAccessToken } = require("../src/utils/session");
+const { lockPolicyRow } = require("../src/utils/lock");
+const { strongPasswordSchema, loginSchema } = require("../src/validators/auth.validator");
 const { computeUsedCoverageUnits, assertIncidentDateInPolicyPeriod } = require("../src/services/claim.service");
 const { deriveBillingPeriod, computeInstallmentAmountString, assertBillingPeriodInPolicyTerm } = require("../src/services/payment.service");
 const {
@@ -35,12 +37,51 @@ describe("Environment validation", () => {
     resetEnvCache();
   });
 
-  it("parses valid env configuration", () => {
-    const env = getEnv();
-    assert.equal(env.NODE_ENV, "test");
-    assert.equal(env.PORT, 5000);
-    assert.ok(env.corsOrigins.includes("http://localhost:5173"));
-    assert.equal(env.maxUploadBytes, 5 * 1024 * 1024);
+  it("parses valid env configuration with secure defaults", () => {
+    const prevRounds = process.env.BCRYPT_SALT_ROUNDS;
+    const prevExp = process.env.JWT_EXPIRES_IN;
+    delete process.env.BCRYPT_SALT_ROUNDS;
+    delete process.env.JWT_EXPIRES_IN;
+    resetEnvCache();
+    try {
+      const env = getEnv();
+      assert.equal(env.NODE_ENV, "test");
+      assert.equal(env.PORT, 5000);
+      assert.equal(env.JWT_EXPIRES_IN, "15m");
+      assert.equal(env.BCRYPT_SALT_ROUNDS, 12);
+      assert.ok(env.corsOrigins.includes("http://localhost:5173"));
+      assert.equal(env.maxUploadBytes, 5 * 1024 * 1024);
+    } finally {
+      if (prevRounds !== undefined) process.env.BCRYPT_SALT_ROUNDS = prevRounds;
+      if (prevExp !== undefined) process.env.JWT_EXPIRES_IN = prevExp;
+      resetEnvCache();
+    }
+  });
+
+  it("enforces bcrypt cost >= 12 outside test mode and 72-byte password cap", async () => {
+    const prevEnv = process.env.NODE_ENV;
+    const prevRounds = process.env.BCRYPT_SALT_ROUNDS;
+    const prevSecret = process.env.JWT_SECRET;
+    try {
+      process.env.NODE_ENV = "development";
+      process.env.BCRYPT_SALT_ROUNDS = "10";
+      process.env.JWT_SECRET = "x9K!mP2$vL8@nR4#wQ7&yT1^zB5*cD3%eF6+gH0=jM";
+      resetEnvCache();
+      assert.throws(() => getEnv(), /at least 12/);
+
+      assert.equal(strongPasswordSchema.safeParse("A1" + "a".repeat(71)).success, false);
+      assert.equal(strongPasswordSchema.safeParse("A1" + "🔑".repeat(18)).success, false); // 74 UTF-8 bytes
+      assert.equal(loginSchema.safeParse({ email: "u@example.com", password: "a".repeat(73) }).success, false);
+
+      // lockPolicyRow fails closed outside test mode when $queryRaw is unavailable
+      await assert.rejects(() => lockPolicyRow({}, 1), /row locking/i);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      if (prevRounds !== undefined) process.env.BCRYPT_SALT_ROUNDS = prevRounds;
+      else delete process.env.BCRYPT_SALT_ROUNDS;
+      process.env.JWT_SECRET = prevSecret;
+      resetEnvCache();
+    }
   });
 
   it("rejects short or known weak JWT secrets in development and production", () => {

@@ -42,8 +42,8 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(5000),
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
   JWT_SECRET: z.string().min(1, "JWT_SECRET is required"),
-  JWT_EXPIRES_IN: z.string().min(1).default("7d"),
-  BCRYPT_SALT_ROUNDS: z.coerce.number().int().min(4).max(14).default(10),
+  JWT_EXPIRES_IN: z.string().min(1).default("15m"),
+  BCRYPT_SALT_ROUNDS: z.coerce.number().int().min(4).max(14).default(12),
   CORS_ORIGIN: z.string().default("http://localhost:5173"),
   MAX_UPLOAD_SIZE_MB: z.coerce.number().positive().max(25).default(5),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(15 * 60 * 1000),
@@ -74,6 +74,11 @@ function getEnv() {
     if (isWeakJwtSecret(parsed.data.JWT_SECRET)) {
       throw new Error(
         "Invalid environment configuration: JWT_SECRET is too weak or uses a known placeholder value"
+      );
+    }
+    if (parsed.data.BCRYPT_SALT_ROUNDS < 12) {
+      throw new Error(
+        "Invalid environment configuration: BCRYPT_SALT_ROUNDS must be at least 12 outside test mode"
       );
     }
   }

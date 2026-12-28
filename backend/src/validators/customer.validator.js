@@ -1,5 +1,6 @@
 const { z } = require("zod");
 const { dateInputSchema, paginationQuerySchema } = require("./common.validator");
+const { strongPasswordSchema } = require("./auth.validator");
 
 const listCustomersQuerySchema = paginationQuerySchema.extend({
   agentId: z.coerce.number().int().positive().optional(),
@@ -12,12 +13,7 @@ const listCustomersQuerySchema = paginationQuerySchema.extend({
 const createCustomerSchema = z.object({
   name: z.string().trim().min(2).max(120),
   email: z.string().trim().toLowerCase().email().max(180),
-  password: z
-    .string()
-    .min(8)
-    .max(128)
-    .regex(/[A-Za-z]/, "Password must contain at least one letter")
-    .regex(/[0-9]/, "Password must contain at least one number"),
+  password: strongPasswordSchema,
   phone: z.string().trim().min(7).max(30),
   dob: dateInputSchema.refine((d) => d < new Date(), {
     message: "Date of birth must be in the past",

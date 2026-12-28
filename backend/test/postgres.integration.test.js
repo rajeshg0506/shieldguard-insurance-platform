@@ -410,6 +410,97 @@ describe(
         body: JSON.stringify({ email: "pg-cust1@test.local", password: "NewTestPass9876!" }),
       });
       assert.equal(loginAfter.status, 200);
+      const token2 = (await loginAfter.json()).data.token;
+
+      // Logout revokes token2 immediately via passwordVersion bump
+      const out = await api("/api/auth/logout", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token2}` },
+      });
+      assert.equal(out.status, 200);
+      assert.equal(
+        (await api("/api/auth/me", { headers: { Authorization: `Bearer ${token2}` } })).status,
+        401
+      );
+    });
+
+    it("prevents cascade deletion (ON DELETE RESTRICT), enforces anti-enumeration, and keeps GET read-only", async () => {
+      // Hard delete of customer with policies must fail at DB level (ON DELETE RESTRICT)
+      await assert.rejects(
+        () => prisma.customer.delete({ where: { id: assignedCustomerId } }),
+        (err) => err?.code === "P2003" || /23001|RESTRICT/i.test(String(err?.message || ""))
+      );
+
+      // Hard delete of policy with claims/payments must fail at DB level (ON DELETE RESTRICT)
+      await assert.rejects(
+        () => prisma.policy.delete({ where: { id: activePolicyId } }),
+        (err) => err?.code === "P2003" || /23001|RESTRICT/i.test(String(err?.message || ""))
+      );
+
+      // Insert a past-due PENDING payment and an expired-date ACTIVE policy, then call GET endpoints
+      const pastDuePayment = await prisma.premiumPayment.create({
+        data: {
+          policyId: activePolicyId,
+          receiptNumber: "RCP-PG-GET-RO",
+          billingPeriod: "2026-Q2",
+          amount: "300.00",
+          paymentDate: new Date("2026-04-01"),
+          dueDate: new Date("2026-04-15"),
+          paymentStatus: "PENDING",
+          paymentMethod: "CARD",
+        },
+      });
+      await api("/api/payments", { headers: { Authorization: `Bearer ${adminToken}` } });
+      await api("/api/policies", { headers: { Authorization: `Bearer ${adminToken}` } });
+      await api("/api/dashboard", { headers: { Authorization: `Bearer ${adminToken}` } });
+
+      // Stored status MUST remain PENDING (GETs never write to DB)
+      const reloaded = await prisma.premiumPayment.findUnique({ where: { id: pastDuePayment.id } });
+      assert.equal(reloaded.paymentStatus, "PENDING");
+
+      // Deactivating unassigned customer preserves record and revokes token
+      const unassignedLogin = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email: "pg-cust2@test.local", password: "TestPass1234!" }),
+      });
+      const unassignedTok = (await unassignedLogin.json()).data.token;
+
+      const deact = await api(`/api/customers/${unassignedCustomerId}/deactivate`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(deact.status, 200);
+      assert.equal(
+        (await api("/api/auth/me", { headers: { Authorization: `Bearer ${unassignedTok}` } })).status,
+        401
+      );
+
+      // Deactivated account returns identical login error as unknown email
+      const unknownRes = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email: "does-not-exist@test.local", password: "TestPass1234!" }),
+      });
+      const deactRes = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email: "pg-cust2@test.local", password: "TestPass1234!" }),
+      });
+      assert.equal(unknownRes.status, 401);
+      assert.equal(deactRes.status, 401);
+      assert.equal((await deactRes.json()).message, (await unknownRes.json()).message);
+
+      // Duplicate register returns same 202 response
+      const dupReg = await api("/api/auth/register", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Duplicate User",
+          email: "pg-cust1@test.local",
+          password: "AnotherStrongPassword1",
+          phone: "555-3030",
+          dob: "1994-04-04",
+          address: "30 Test Road",
+        }),
+      });
+      assert.equal(dupReg.status, 202);
     });
   }
 );

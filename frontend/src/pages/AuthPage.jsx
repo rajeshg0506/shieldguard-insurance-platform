@@ -34,7 +34,7 @@ export default function AuthPage() {
         await login(form.email, form.password);
         showToast("Welcome back!");
       } else {
-        await register({
+        const res = await register({
           name: form.name,
           email: form.email,
           password: form.password,
@@ -43,7 +43,12 @@ export default function AuthPage() {
           address: form.address,
           emergencyContact: form.emergencyContact || null,
         });
-        showToast("Account created successfully!");
+        showToast(
+          res?.message || "If this email can be registered, your account is ready. Please sign in.",
+          "info"
+        );
+        setMode("login");
+        setForm((prev) => ({ ...prev, password: "" }));
       }
     } catch (err) {
       setError(err.message || "Authentication failed");
