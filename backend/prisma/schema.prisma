@@ -9,6 +9,9 @@ datasource db {
 enum UserRole {
   ADMIN
   AGENT
+  UNDERWRITER
+  CLAIMS_OFFICER
+  FINANCE
   CUSTOMER
 }
 
@@ -16,6 +19,13 @@ enum PolicyStatus {
   ACTIVE
   EXPIRED
   CANCELLED
+}
+
+enum ProposalStatus {
+  PENDING
+  INFO_REQUESTED
+  APPROVED
+  REJECTED
 }
 
 enum BillingCycle {
@@ -27,6 +37,7 @@ enum BillingCycle {
 enum ClaimStatus {
   PENDING
   UNDER_REVIEW
+  SECOND_APPROVAL_REQUIRED
   APPROVED
   REJECTED
 }
@@ -58,6 +69,8 @@ enum NotificationType {
   POLICY_RENEWED
   POLICY_EXPIRING
   POLICY_CANCELLED
+  PROPOSAL_SUBMITTED
+  PROPOSAL_UPDATED
   CLAIM_SUBMITTED
   CLAIM_UPDATED
   PAYMENT_RECEIVED
@@ -66,26 +79,75 @@ enum NotificationType {
 }
 
 model User {
-  id          Int       @id @default(autoincrement())
-  name        String
-  email       String    @unique
-  password    String
-  role        UserRole  @default(CUSTOMER)
+  id              Int       @id @default(autoincrement())
+  name            String
+  email           String    @unique
+  password        String
+  role            UserRole  @default(CUSTOMER)
   isActive        Boolean   @default(true)
   passwordVersion Int       @default(1)
   lastLoginAt     DateTime?
 
-  customer          Customer?
-  assignedCustomers Customer[]     @relation("AgentCustomers")
-  reviewedClaims    Claim[]        @relation("ClaimReviewer")
-  uploadedDocuments Document[]     @relation("DocumentUploader")
-  notifications     Notification[]
-  auditLogs         AuditLog[]
+  customer             Customer?
+  assignedCustomers    Customer[]        @relation("AgentCustomers")
+  createdPolicies      Policy[]          @relation("PolicyCreator")
+  approvedPolicies     Policy[]          @relation("PolicyApprover")
+  createdProposals     Proposal[]        @relation("ProposalCreator")
+  reviewedProposals    Proposal[]        @relation("ProposalReviewer")
+  createdClaims        Claim[]           @relation("ClaimCreator")
+  reviewedClaims       Claim[]           @relation("ClaimReviewer")
+  firstApprovedClaims  Claim[]           @relation("ClaimFirstApprover")
+  secondApprovedClaims Claim[]           @relation("ClaimSecondApprover")
+  paidClaims           Claim[]           @relation("ClaimPayer")
+  createdPayments      PremiumPayment[]  @relation("PaymentCreator")
+  recordedPayments     PremiumPayment[]  @relation("PaymentRecorder")
+  verifiedPayments     PremiumPayment[]  @relation("PaymentVerifier")
+  refundedPayments     PremiumPayment[]  @relation("PaymentRefunder")
+  reconciledPayments   PremiumPayment[]  @relation("PaymentReconciler")
+  uploadedDocuments    Document[]        @relation("DocumentUploader")
+  createdInvitations   StaffInvitation[] @relation("InvitationCreator")
+  acceptedInvitation   StaffInvitation?  @relation("InvitationAcceptedUser")
+  commissions          Commission[]      @relation("AgentCommissions")
+  updatedConfigs       SystemConfig[]    @relation("ConfigUpdater")
+  notifications        Notification[]
+  auditLogs            AuditLog[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([role])
+}
+
+model StaffInvitation {
+  id             Int       @id @default(autoincrement())
+  email          String
+  name           String
+  role           UserRole
+  tokenHash      String    @unique
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  revokedAt      DateTime?
+  createdById    Int
+  acceptedUserId Int?      @unique
+  createdAt      DateTime  @default(now())
+
+  createdBy    User  @relation("InvitationCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  acceptedUser User? @relation("InvitationAcceptedUser", fields: [acceptedUserId], references: [id], onDelete: SetNull)
+
+  @@index([email])
+  @@index([expiresAt])
+}
+
+model SystemConfig {
+  key         String   @id
+  value       String
+  valueType   String   @default("string")
+  description String
+  updatedById Int?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  updatedBy User? @relation("ConfigUpdater", fields: [updatedById], references: [id], onDelete: SetNull)
 }
 
 model Customer {
@@ -101,6 +163,7 @@ model Customer {
   user      User       @relation(fields: [userId], references: [id], onDelete: Restrict)
   agent     User?      @relation("AgentCustomers", fields: [agentId], references: [id], onDelete: SetNull)
   policies  Policy[]
+  proposals Proposal[]
   documents Document[]
 
   createdAt DateTime @default(now())
@@ -123,7 +186,8 @@ model PolicyPlan {
   features          String[] @default([])
   isActive          Boolean  @default(true)
 
-  policies Policy[]
+  policies  Policy[]
+  proposals Proposal[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -131,11 +195,42 @@ model PolicyPlan {
   @@index([policyType, isActive])
 }
 
+model Proposal {
+  id                Int            @id @default(autoincrement())
+  proposalNumber    String         @unique
+  customerId        Int
+  planId            Int?
+  policyType        String
+  requestedCoverage Decimal        @db.Decimal(12, 2)
+  estimatedPremium  Decimal        @db.Decimal(12, 2)
+  billingCycle      BillingCycle   @default(ANNUAL)
+  notes             String?
+  status            ProposalStatus @default(PENDING)
+  createdById       Int
+  reviewedById      Int?
+  reviewedAt        DateTime?
+  reviewNotes       String?
+
+  customer   Customer    @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  plan       PolicyPlan? @relation(fields: [planId], references: [id], onDelete: SetNull)
+  createdBy  User        @relation("ProposalCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  reviewedBy User?       @relation("ProposalReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([customerId])
+  @@index([status])
+  @@index([createdById])
+}
+
 model Policy {
   id            Int  @id @default(autoincrement())
   customerId    Int
   planId        Int?
   renewedFromId Int?
+  createdById   Int?
+  approvedById  Int?
 
   policyNumber       String       @unique
   policyType         String
@@ -149,13 +244,17 @@ model Policy {
   notes              String?
   cancellationReason String?
   cancelledAt        DateTime?
+  approvedAt         DateTime?
 
   customer        Customer         @relation(fields: [customerId], references: [id], onDelete: Restrict)
   plan            PolicyPlan?      @relation(fields: [planId], references: [id], onDelete: SetNull)
   renewedFrom     Policy?          @relation("PolicyRenewals", fields: [renewedFromId], references: [id], onDelete: SetNull)
   renewals        Policy[]         @relation("PolicyRenewals")
+  createdBy       User?            @relation("PolicyCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  approvedBy      User?            @relation("PolicyApprover", fields: [approvedById], references: [id], onDelete: SetNull)
   claims          Claim[]
   premiumPayments PremiumPayment[]
+  commissions     Commission[]
   documents       Document[]
 
   createdAt DateTime @default(now())
@@ -171,20 +270,32 @@ model Claim {
   id       Int @id @default(autoincrement())
   policyId Int
 
-  claimNumber    String      @unique
-  claimAmount    Decimal     @db.Decimal(12, 2)
-  approvedAmount Decimal?    @db.Decimal(12, 2)
-  reason         String
-  status         ClaimStatus @default(PENDING)
-  incidentDate   DateTime?
-  submissionDate DateTime    @default(now())
-  reviewNotes    String?
-  reviewedById   Int?
-  reviewedAt     DateTime?
+  claimNumber      String      @unique
+  claimAmount      Decimal     @db.Decimal(12, 2)
+  approvedAmount   Decimal?    @db.Decimal(12, 2)
+  reason           String
+  status           ClaimStatus @default(PENDING)
+  incidentDate     DateTime?
+  submissionDate   DateTime    @default(now())
+  createdById      Int?
+  reviewNotes      String?
+  reviewedById     Int?
+  reviewedAt       DateTime?
+  firstApproverId  Int?
+  firstApprovedAt  DateTime?
+  secondApproverId Int?
+  secondApprovedAt DateTime?
+  paidById         Int?
+  paidAt           DateTime?
+  payoutRef        String?
 
-  policy     Policy     @relation(fields: [policyId], references: [id], onDelete: Restrict)
-  reviewedBy User?      @relation("ClaimReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
-  documents  Document[]
+  policy         Policy     @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  createdBy      User?      @relation("ClaimCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  reviewedBy     User?      @relation("ClaimReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  firstApprover  User?      @relation("ClaimFirstApprover", fields: [firstApproverId], references: [id], onDelete: SetNull)
+  secondApprover User?      @relation("ClaimSecondApprover", fields: [secondApproverId], references: [id], onDelete: SetNull)
+  paidBy         User?      @relation("ClaimPayer", fields: [paidById], references: [id], onDelete: SetNull)
+  documents      Document[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -198,17 +309,36 @@ model PremiumPayment {
   id       Int @id @default(autoincrement())
   policyId Int
 
-  receiptNumber  String        @unique
-  billingPeriod  String?
-  amount         Decimal       @db.Decimal(12, 2)
-  dueDate        DateTime?
-  paymentDate    DateTime
-  paymentStatus  PaymentStatus @default(PENDING)
-  paymentMethod  PaymentMethod @default(BANK_TRANSFER)
-  transactionRef String?
-  notes          String?
+  receiptNumber   String        @unique
+  billingPeriod   String?
+  amount          Decimal       @db.Decimal(12, 2)
+  dueDate         DateTime?
+  paymentDate     DateTime
+  paymentStatus   PaymentStatus @default(PENDING)
+  paymentMethod   PaymentMethod @default(BANK_TRANSFER)
+  transactionRef  String?
+  notes           String?
+  isOffline       Boolean       @default(false)
+  createdById     Int?
+  recordedById    Int?
+  verifiedById    Int?
+  verifiedAt      DateTime?
+  proofDocumentId Int?
+  refundedAmount  Decimal?      @db.Decimal(12, 2)
+  refundRef       String?
+  refundedById    Int?
+  refundedAt      DateTime?
+  reconciledById  Int?
+  reconciledAt    DateTime?
 
-  policy Policy @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  policy       Policy       @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  createdBy    User?        @relation("PaymentCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  recordedBy   User?        @relation("PaymentRecorder", fields: [recordedById], references: [id], onDelete: SetNull)
+  verifiedBy   User?        @relation("PaymentVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
+  refundedBy   User?        @relation("PaymentRefunder", fields: [refundedById], references: [id], onDelete: SetNull)
+  reconciledBy User?        @relation("PaymentReconciler", fields: [reconciledById], references: [id], onDelete: SetNull)
+  proofDoc     Document?    @relation("PaymentProofDoc", fields: [proofDocumentId], references: [id], onDelete: SetNull)
+  commissions  Commission[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -218,6 +348,25 @@ model PremiumPayment {
   @@index([paymentStatus])
   @@index([dueDate])
   @@index([paymentDate])
+  @@index([isOffline, paymentStatus])
+}
+
+model Commission {
+  id        Int      @id @default(autoincrement())
+  agentId   Int
+  policyId  Int
+  paymentId Int?
+  rateBps   Int
+  amount    Decimal  @db.Decimal(12, 2)
+  status    String   @default("EARNED")
+  createdAt DateTime @default(now())
+
+  agent   User            @relation("AgentCommissions", fields: [agentId], references: [id], onDelete: Restrict)
+  policy  Policy          @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  payment PremiumPayment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+
+  @@unique([policyId, paymentId])
+  @@index([agentId])
 }
 
 model Document {
@@ -235,10 +384,11 @@ model Document {
   category   DocumentCategory @default(OTHER)
   uploadedAt DateTime         @default(now())
 
-  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  policy     Policy?  @relation(fields: [policyId], references: [id], onDelete: SetNull)
-  claim      Claim?   @relation(fields: [claimId], references: [id], onDelete: SetNull)
-  uploadedBy User?    @relation("DocumentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  customer          Customer         @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  policy            Policy?          @relation(fields: [policyId], references: [id], onDelete: SetNull)
+  claim             Claim?           @relation(fields: [claimId], references: [id], onDelete: SetNull)
+  uploadedBy        User?            @relation("DocumentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  paymentProofLinks PremiumPayment[] @relation("PaymentProofDoc")
 
   @@index([customerId])
   @@index([policyId])

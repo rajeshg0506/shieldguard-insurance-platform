@@ -1,5 +1,5 @@
 const { z } = require("zod");
-const { paginationQuerySchema } = require("./common.validator");
+const { paginationQuerySchema, positiveMoneySchema } = require("./common.validator");
 
 const paymentStatusEnum = z.enum(["PAID", "PENDING", "OVERDUE"]);
 const paymentMethodEnum = z.enum(["CARD", "BANK_TRANSFER", "UPI", "CASH", "CHECK"]);
@@ -29,8 +29,37 @@ const createPaymentSchema = z
   })
   .strict();
 
+// FINANCE maker step: record offline payment (cheque / bank transfer) with mandatory reference & proof document.
+const recordOfflinePaymentSchema = z
+  .object({
+    policyId: z.coerce.number().int().positive(),
+    billingPeriod: billingPeriodSchema.optional(),
+    paymentMethod: z.enum(["BANK_TRANSFER", "CHECK"]),
+    transactionRef: z.string().trim().min(4, "Reference number is required").max(120),
+    proofDocumentId: z.coerce.number().int().positive("Proof document is required"),
+    notes: z.string().trim().max(500).optional().nullable(),
+  })
+  .strict();
+
+const verifyOfflinePaymentSchema = z
+  .object({
+    notes: z.string().trim().max(500).optional().nullable(),
+  })
+  .strict();
+
+const refundPaymentSchema = z
+  .object({
+    amount: positiveMoneySchema,
+    refundRef: z.string().trim().min(4, "Refund reference is required").max(120),
+    notes: z.string().trim().max(500).optional().nullable(),
+  })
+  .strict();
+
 module.exports = {
   listPaymentsQuerySchema,
   createPaymentSchema,
+  recordOfflinePaymentSchema,
+  verifyOfflinePaymentSchema,
+  refundPaymentSchema,
   billingPeriodSchema,
 };

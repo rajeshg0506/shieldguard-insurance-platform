@@ -34,7 +34,7 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
   before(async () => {
     const hash = await bcrypt.hash("Pass1234!", 4);
     state = {
-      nextUserId: 5,
+      nextUserId: 7,
       nextCustomerId: 13,
       nextPolicyId: 103,
       nextClaimId: 201,
@@ -44,6 +44,8 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
         { id: 2, name: "Agent Maya", email: "agent@test.local", password: hash, role: "AGENT", isActive: true, passwordVersion: 1, customer: null },
         { id: 3, name: "Rohan", email: "rohan@test.local", password: hash, role: "CUSTOMER", isActive: true, passwordVersion: 1, customer: { id: 10, userId: 3, agentId: 2, phone: "555-0100", dob: new Date("1991-01-01"), address: "1 Main St" } },
         { id: 4, name: "Unassigned Priya", email: "priya@test.local", password: hash, role: "CUSTOMER", isActive: true, passwordVersion: 1, customer: { id: 11, userId: 4, agentId: null, phone: "555-0101", dob: new Date("1993-01-01"), address: "2 Main St" } },
+        { id: 5, name: "Underwriter Uma", email: "uw@test.local", password: hash, role: "UNDERWRITER", isActive: true, passwordVersion: 1, customer: null },
+        { id: 6, name: "Officer Omar", email: "co@test.local", password: hash, role: "CLAIMS_OFFICER", isActive: true, passwordVersion: 1, customer: null },
       ],
       policies: [
         {
@@ -284,6 +286,8 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
     adminToken = issueAccessToken(state.users[0]);
     agentToken = issueAccessToken(state.users[1]);
     customerToken = issueAccessToken(state.users[2]);
+    state.uwToken = issueAccessToken(state.users[4]);
+    state.coToken = issueAccessToken(state.users[5]);
 
     server = http.createServer(createApp());
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -458,33 +462,41 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
       403
     );
 
-    // Admin cannot reactivate expired policy or mutate money fields via PATCH
+    // Underwriter cannot reactivate expired policy or mutate money fields via PATCH
     const badReactivate = await api("/api/policies/102", {
       method: "PATCH",
-      headers: { Authorization: `Bearer ${adminToken}` },
+      headers: { Authorization: `Bearer ${state.uwToken}` },
       body: JSON.stringify({ endDate: "2028-01-01" }),
     });
     assert.equal(badReactivate.status, 400);
 
     const badMoneyEdit = await api("/api/policies/101", {
       method: "PATCH",
-      headers: { Authorization: `Bearer ${adminToken}` },
+      headers: { Authorization: `Bearer ${state.uwToken}` },
       body: JSON.stringify({ premiumAmount: 1 }),
     });
     assert.equal(badMoneyEdit.status, 400);
 
     const okNotes = await api("/api/policies/101", {
       method: "PATCH",
-      headers: { Authorization: `Bearer ${adminToken}` },
+      headers: { Authorization: `Bearer ${state.uwToken}` },
       body: JSON.stringify({ notes: "Verified nominee details" }),
     });
     assert.equal(okNotes.status, 200);
     assert.equal((await okNotes.json()).data.notes, "Verified nominee details");
   });
 
-  it("enforces payment hardening: no client amount/status, no PAID creation (even ADMIN), no duplicate pending, no /pay route", async () => {
-    // Reject spoofed amount / status for CUSTOMER and ADMIN
-    for (const tok of [customerToken, adminToken]) {
+  it("enforces payment hardening: no client amount/status, no PAID creation, ADMIN excluded, no duplicate pending, no /pay route", async () => {
+    // ADMIN is out of day-to-day payment creation
+    const adminCreate = await api("/api/payments", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q4", paymentMethod: "UPI" }),
+    });
+    assert.equal(adminCreate.status, 403);
+
+    // Reject spoofed amount / status for CUSTOMER and AGENT
+    for (const tok of [customerToken, agentToken]) {
       const spoofAmount = await api("/api/payments", {
         method: "POST",
         headers: { Authorization: `Bearer ${tok}` },
@@ -500,10 +512,10 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
       assert.equal(spoofPaid.status, 400);
     }
 
-    // Valid ADMIN payment creation is STILL PENDING with server-calculated quarterly amount (1200/4 = 300)
+    // Valid AGENT payment creation is STILL PENDING with server-calculated quarterly amount (1200/4 = 300)
     const created = await api("/api/payments", {
       method: "POST",
-      headers: { Authorization: `Bearer ${adminToken}` },
+      headers: { Authorization: `Bearer ${agentToken}` },
       body: JSON.stringify({ policyId: 101, billingPeriod: "2026-Q4", paymentMethod: "UPI" }),
     });
     assert.equal(created.status, 201);
@@ -606,10 +618,10 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
       403
     );
 
-    // ADMIN approves 20000 -> frees 10000 back into remaining coverage (remaining = 30000)
+    // CLAIMS_OFFICER approves 20000 -> frees 10000 back into remaining coverage (remaining = 30000)
     const app1 = await api(`/api/claims/${c1Id}/review`, {
       method: "PATCH",
-      headers: { Authorization: `Bearer ${adminToken}` },
+      headers: { Authorization: `Bearer ${state.coToken}` },
       body: JSON.stringify({ status: "APPROVED", approvedAmount: 20000, reviewNotes: "Partial approval" }),
     });
     assert.equal(app1.status, 200);
@@ -644,7 +656,7 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
     // Rejecting c2 releases 30000 back into remaining coverage
     const rej2 = await api(`/api/claims/${c2Id}/review`, {
       method: "PATCH",
-      headers: { Authorization: `Bearer ${adminToken}` },
+      headers: { Authorization: `Bearer ${state.coToken}` },
       body: JSON.stringify({ status: "REJECTED", reviewNotes: "Not covered under policy terms" }),
     });
     assert.equal(rej2.status, 200);

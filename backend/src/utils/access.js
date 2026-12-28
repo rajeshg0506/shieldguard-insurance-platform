@@ -1,8 +1,9 @@
 const { ForbiddenError } = require("./errors");
 
 const ALLOWED_CLAIM_TRANSITIONS = {
-  PENDING: new Set(["UNDER_REVIEW", "APPROVED", "REJECTED"]),
-  UNDER_REVIEW: new Set(["APPROVED", "REJECTED"]),
+  PENDING: new Set(["UNDER_REVIEW", "SECOND_APPROVAL_REQUIRED", "APPROVED", "REJECTED"]),
+  UNDER_REVIEW: new Set(["SECOND_APPROVAL_REQUIRED", "APPROVED", "REJECTED"]),
+  SECOND_APPROVAL_REQUIRED: new Set(["APPROVED", "REJECTED"]),
   APPROVED: new Set([]),
   REJECTED: new Set([]),
 };
@@ -12,6 +13,15 @@ const ALLOWED_POLICY_TRANSITIONS = {
   EXPIRED: new Set([]),
   CANCELLED: new Set([]),
 };
+
+const ALLOWED_PROPOSAL_TRANSITIONS = {
+  PENDING: new Set(["INFO_REQUESTED", "APPROVED", "REJECTED"]),
+  INFO_REQUESTED: new Set(["APPROVED", "REJECTED"]),
+  APPROVED: new Set([]),
+  REJECTED: new Set([]),
+};
+
+const READ_ALL_ROLES = new Set(["ADMIN", "UNDERWRITER", "CLAIMS_OFFICER", "FINANCE"]);
 
 function canTransitionClaim(fromStatus, toStatus) {
   if (fromStatus === toStatus) return false;
@@ -23,8 +33,13 @@ function canTransitionPolicy(fromStatus, toStatus) {
   return ALLOWED_POLICY_TRANSITIONS[fromStatus]?.has(toStatus) ?? false;
 }
 
+function canTransitionProposal(fromStatus, toStatus) {
+  if (fromStatus === toStatus) return false;
+  return ALLOWED_PROPOSAL_TRANSITIONS[fromStatus]?.has(toStatus) ?? false;
+}
+
 function isStaff(user) {
-  return user?.role === "ADMIN" || user?.role === "AGENT";
+  return Boolean(user && user.role !== "CUSTOMER");
 }
 
 function isAdmin(user) {
@@ -33,9 +48,8 @@ function isAdmin(user) {
 
 function assertCustomerAccess(user, customer) {
   if (!user) throw new ForbiddenError("Authentication required");
-  if (user.role === "ADMIN") return;
+  if (READ_ALL_ROLES.has(user.role)) return;
   if (user.role === "AGENT") {
-    // Agents can only access customers explicitly assigned to them.
     if (customer && customer.agentId !== null && customer.agentId === user.id) {
       return;
     }
@@ -50,8 +64,11 @@ function assertCustomerAccess(user, customer) {
 module.exports = {
   ALLOWED_CLAIM_TRANSITIONS,
   ALLOWED_POLICY_TRANSITIONS,
+  ALLOWED_PROPOSAL_TRANSITIONS,
+  READ_ALL_ROLES,
   canTransitionClaim,
   canTransitionPolicy,
+  canTransitionProposal,
   isStaff,
   isAdmin,
   assertCustomerAccess,

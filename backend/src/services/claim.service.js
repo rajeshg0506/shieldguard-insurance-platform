@@ -1,13 +1,14 @@
 const prisma = require("../config/prisma");
 const { BadRequestError, ForbiddenError, NotFoundError } = require("../utils/errors");
-const { assertCustomerAccess, canTransitionClaim, isAdmin } = require("../utils/access");
+const { assertCustomerAccess, canTransitionClaim } = require("../utils/access");
+const { assertNotSelfApproval, hasPermission } = require("../auth/permissions");
 const { generateClaimNumber } = require("../utils/generators");
 const { formatMinorUnits, toMinorUnits, toNumber } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { lockPolicyRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification, notifyStaff } = require("./notification.service");
-const { syncExpiredPolicies } = require("./policy.service");
+const { getConfigNumber } = require("./config.service");
 
 function serializeClaim(claim) {
   return {
@@ -42,13 +43,18 @@ function toUtcDateOnlyMs(date) {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
 }
 
-// Count each claim once: approved amount for APPROVED, claimed amount for open, 0 for REJECTED.
+// Count each claim once: approved amount for APPROVED / SECOND_APPROVAL_REQUIRED,
+// claimed amount for open (PENDING / UNDER_REVIEW), 0 for REJECTED.
 function computeUsedCoverageUnits(claims, excludeClaimId = null) {
   let total = 0n;
   for (const c of claims) {
     if (excludeClaimId !== null && c.id === excludeClaimId) continue;
-    if (c.status === "APPROVED") {
-      total += toMinorUnits(c.approvedAmount !== null && c.approvedAmount !== undefined ? c.approvedAmount : c.claimAmount);
+    if (c.status === "APPROVED" || c.status === "SECOND_APPROVAL_REQUIRED") {
+      total += toMinorUnits(
+        c.approvedAmount !== null && c.approvedAmount !== undefined
+          ? c.approvedAmount
+          : c.claimAmount
+      );
     } else if (c.status === "PENDING" || c.status === "UNDER_REVIEW") {
       total += toMinorUnits(c.claimAmount);
     }
@@ -163,8 +169,6 @@ async function getClaimById(user, id) {
 }
 
 async function createClaim(actor, data, context = {}) {
-  await syncExpiredPolicies();
-
   const { claim, policy } = await prisma.$transaction(async (tx) => {
     await lockPolicyRow(tx, data.policyId);
 
@@ -183,9 +187,13 @@ async function createClaim(actor, data, context = {}) {
 
     assertCustomerAccess(actor, foundPolicy.customer);
 
-    if (foundPolicy.status !== "ACTIVE") {
+    // Check policy status AND dates directly without relying on statusSync job having run.
+    const todayMs = toUtcDateOnlyMs(new Date());
+    const policyStartMs = toUtcDateOnlyMs(foundPolicy.startDate);
+    const policyEndMs = toUtcDateOnlyMs(foundPolicy.endDate);
+    if (foundPolicy.status !== "ACTIVE" || todayMs < policyStartMs || todayMs > policyEndMs) {
       throw new BadRequestError(
-        `Claims can only be submitted on ACTIVE policies (current status: ${foundPolicy.status})`
+        `Claims can only be submitted during an active policy term (status: ${foundPolicy.status}, term: ${new Date(policyStartMs).toISOString().slice(0, 10)} to ${new Date(policyEndMs).toISOString().slice(0, 10)})`
       );
     }
 
@@ -219,6 +227,7 @@ async function createClaim(actor, data, context = {}) {
         reason: data.reason,
         incidentDate: data.incidentDate,
         status: "PENDING",
+        createdById: actor.id,
       },
       include: {
         policy: {
@@ -275,8 +284,8 @@ async function createClaim(actor, data, context = {}) {
 }
 
 async function reviewClaim(actor, id, data, context = {}) {
-  if (!isAdmin(actor)) {
-    throw new ForbiddenError("Only ADMIN can review or decide claims");
+  if (!hasPermission(actor.role, "claim:review")) {
+    throw new ForbiddenError("Only CLAIMS_OFFICER can review or decide claims");
   }
 
   const updated = await prisma.$transaction(async (tx) => {
@@ -299,7 +308,8 @@ async function reviewClaim(actor, id, data, context = {}) {
 
     await lockPolicyRow(tx, existing.policyId);
 
-    assertCustomerAccess(actor, existing.policy.customer);
+    // Nobody (including ADMIN or officers) may approve their own claim.
+    assertNotSelfApproval(actor.id, existing.createdById, "this claim");
 
     if (!canTransitionClaim(existing.status, data.status)) {
       throw new BadRequestError(
@@ -308,13 +318,24 @@ async function reviewClaim(actor, id, data, context = {}) {
     }
 
     const requestedUnits = toMinorUnits(existing.claimAmount);
-    let approvedAmount = null;
+    const now = new Date();
+    let targetStatus = data.status;
+    let approvedAmount = existing.approvedAmount !== null ? formatMinorUnits(toMinorUnits(existing.approvedAmount)) : null;
+    const updateData = {
+      reviewNotes: data.reviewNotes || existing.reviewNotes || null,
+      reviewedById: actor.id,
+      reviewedAt: now,
+    };
 
     if (data.status === "APPROVED") {
+      const limitInr = await getConfigNumber("claims.single_approval_limit_inr", 50000, tx);
+      const limitUnits = toMinorUnits(limitInr);
       const approvedUnits =
         data.approvedAmount !== null && data.approvedAmount !== undefined
           ? toMinorUnits(data.approvedAmount)
-          : requestedUnits;
+          : existing.status === "SECOND_APPROVAL_REQUIRED" && existing.approvedAmount !== null
+            ? toMinorUnits(existing.approvedAmount)
+            : requestedUnits;
 
       if (approvedUnits <= 0n) {
         throw new BadRequestError("Approved amount must be greater than zero");
@@ -341,17 +362,44 @@ async function reviewClaim(actor, id, data, context = {}) {
       }
 
       approvedAmount = formatMinorUnits(approvedUnits);
+      updateData.approvedAmount = approvedAmount;
+
+      if (existing.status === "SECOND_APPROVAL_REQUIRED") {
+        // Above-limit claims require a second, DIFFERENT CLAIMS_OFFICER.
+        assertNotSelfApproval(
+          actor.id,
+          existing.firstApproverId,
+          "a second-level claim approval you already gave"
+        );
+        targetStatus = "APPROVED";
+        updateData.secondApproverId = actor.id;
+        updateData.secondApprovedAt = now;
+      } else if (approvedUnits > limitUnits) {
+        targetStatus = "SECOND_APPROVAL_REQUIRED";
+        updateData.firstApproverId = actor.id;
+        updateData.firstApprovedAt = now;
+      } else {
+        targetStatus = "APPROVED";
+        updateData.firstApproverId = actor.id;
+        updateData.firstApprovedAt = now;
+      }
+    } else if (data.status === "REJECTED") {
+      approvedAmount = null;
+      updateData.approvedAmount = null;
+      if (existing.status === "SECOND_APPROVAL_REQUIRED") {
+        assertNotSelfApproval(
+          actor.id,
+          existing.firstApproverId,
+          "a second-level claim decision on a claim you first approved"
+        );
+      }
     }
+
+    updateData.status = targetStatus;
 
     const result = await tx.claim.update({
       where: { id },
-      data: {
-        status: data.status,
-        approvedAmount,
-        reviewNotes: data.reviewNotes || existing.reviewNotes || null,
-        reviewedById: actor.id,
-        reviewedAt: new Date(),
-      },
+      data: updateData,
       include: {
         policy: {
           include: {
@@ -361,19 +409,21 @@ async function reviewClaim(actor, id, data, context = {}) {
           },
         },
         reviewedBy: { select: { id: true, name: true, email: true } },
+        firstApprover: { select: { id: true, name: true, email: true } },
+        secondApprover: { select: { id: true, name: true, email: true } },
       },
     });
 
     await recordAudit(
       {
         actorId: actor.id,
-        action: `CLAIM_${data.status}`,
+        action: `CLAIM_${targetStatus}`,
         entityType: "Claim",
         entityId: id,
         metadata: {
           claimNumber: existing.claimNumber,
           fromStatus: existing.status,
-          toStatus: data.status,
+          toStatus: targetStatus,
           approvedAmount,
         },
         ipAddress: context.ipAddress,
@@ -385,10 +435,81 @@ async function reviewClaim(actor, id, data, context = {}) {
       {
         userId: existing.policy.customer.userId,
         type: "CLAIM_UPDATED",
-        title: `Claim ${data.status.replace("_", " ")}`,
-        message: `Your claim ${existing.claimNumber} status is now ${data.status.replace("_", " ")}.`,
+        title: `Claim ${targetStatus.replace(/_/g, " ")}`,
+        message: `Your claim ${existing.claimNumber} status is now ${targetStatus.replace(/_/g, " ")}.`,
         entityType: "Claim",
         entityId: id,
+      },
+      tx
+    );
+
+    return result;
+  });
+
+  return serializeClaim(updated);
+}
+
+async function payoutClaim(actor, id, data, context = {}) {
+  if (!hasPermission(actor.role, "claim:payout")) {
+    throw new ForbiddenError("Only FINANCE can execute claim payouts");
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const existing = await tx.claim.findUnique({
+      where: { id },
+      include: {
+        policy: {
+          include: {
+            customer: { include: { user: { select: { id: true, name: true } } } },
+          },
+        },
+      },
+    });
+    if (!existing) throw new NotFoundError("Claim not found");
+
+    await lockPolicyRow(tx, existing.policyId);
+
+    if (existing.status !== "APPROVED") {
+      throw new BadRequestError(`Only APPROVED claims can be paid out (current status: ${existing.status})`);
+    }
+    if (existing.paidAt) {
+      throw new BadRequestError("This claim has already been paid out");
+    }
+
+    assertNotSelfApproval(actor.id, existing.createdById, "payout for your own claim");
+    assertNotSelfApproval(actor.id, existing.firstApproverId, "payout for a claim you approved");
+    assertNotSelfApproval(actor.id, existing.secondApproverId, "payout for a claim you approved");
+
+    const result = await tx.claim.update({
+      where: { id },
+      data: {
+        paidById: actor.id,
+        paidAt: new Date(),
+        payoutRef: data.payoutRef,
+        reviewNotes: data.notes ? `${existing.reviewNotes || ""}\nPayout: ${data.notes}`.trim() : existing.reviewNotes,
+      },
+      include: {
+        policy: {
+          include: {
+            customer: { include: { user: { select: { id: true, name: true, email: true } } } },
+          },
+        },
+        paidBy: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "CLAIM_PAID_OUT",
+        entityType: "Claim",
+        entityId: id,
+        metadata: {
+          claimNumber: existing.claimNumber,
+          payoutRef: data.payoutRef,
+          amount: existing.approvedAmount ?? existing.claimAmount,
+        },
+        ipAddress: context.ipAddress,
       },
       tx
     );
@@ -421,6 +542,7 @@ module.exports = {
   getClaimById,
   createClaim,
   reviewClaim,
+  payoutClaim,
   exportClaims,
   serializeClaim,
   computeUsedCoverageUnits,

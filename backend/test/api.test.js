@@ -222,8 +222,14 @@ describe("API integration tests (mocked Prisma)", () => {
     assert.equal(listBody.data.items.length, 1);
     assert.equal(listBody.data.items[0].policyNumber, "POL-TEST-101");
 
-    const csvRes = await request("/api/policies/export", {
+    // CUSTOMER cannot bulk-export CSV (staff-only permission); ADMIN can
+    const custCsvRes = await request("/api/policies/export", {
       headers: { Authorization: `Bearer ${customerToken}` },
+    });
+    assert.equal(custCsvRes.status, 403);
+
+    const csvRes = await request("/api/policies/export", {
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(csvRes.status, 200);
     assert.match(csvRes.headers.get("content-type"), /text\/csv/);

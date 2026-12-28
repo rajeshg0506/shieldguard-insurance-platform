@@ -1,0 +1,292 @@
+const crypto = require("crypto");
+const bcrypt = require("bcrypt");
+const prisma = require("../config/prisma");
+const { getEnv } = require("../config/env");
+const {
+  BadRequestError,
+  ConflictError,
+  NotFoundError,
+} = require("../utils/errors");
+const { bumpPasswordVersion } = require("../utils/session");
+const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
+const { MAX_PASSWORD_BYTES } = require("../validators/auth.validator");
+const { recordAudit } = require("./audit.service");
+
+function hashInviteToken(rawToken) {
+  return crypto.createHash("sha256").update(String(rawToken)).digest("hex");
+}
+
+async function listUsers(query = {}) {
+  const { page, limit, skip } = parsePagination(query, { limit: 25 });
+  const where = {};
+  if (query.role) where.role = query.role;
+  if (query.isActive !== undefined) where.isActive = query.isActive;
+  if (query.search) {
+    where.OR = [
+      { name: { contains: query.search, mode: "insensitive" } },
+      { email: { contains: query.search, mode: "insensitive" } },
+    ];
+  }
+
+  const [items, total] = await Promise.all([
+    prisma.user.findMany({
+      where,
+      skip,
+      take: limit,
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        isActive: true,
+        lastLoginAt: true,
+        createdAt: true,
+      },
+    }),
+    prisma.user.count({ where }),
+  ]);
+
+  return buildPaginatedResponse(items, total, page, limit);
+}
+
+async function setUserStatus(actor, userId, isActive, context = {}) {
+  if (actor.id === userId && !isActive) {
+    throw new BadRequestError("You cannot deactivate your own admin account");
+  }
+
+  const existing = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, email: true, role: true, isActive: true },
+  });
+  if (!existing) {
+    throw new NotFoundError("User not found");
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const user = await tx.user.update({
+      where: { id: userId },
+      data: { isActive },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        isActive: true,
+        lastLoginAt: true,
+      },
+    });
+    if (!isActive && existing.isActive) {
+      await bumpPasswordVersion(userId, tx);
+    }
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: isActive ? "USER_ACTIVATED" : "USER_DEACTIVATED",
+        entityType: "User",
+        entityId: userId,
+        metadata: { role: existing.role, previousIsActive: existing.isActive },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    return user;
+  });
+
+  return updated;
+}
+
+async function createInvitation(actor, data, context = {}) {
+  if (data.role === "CUSTOMER") {
+    throw new BadRequestError("Invitations are for staff roles only");
+  }
+
+  const existingUser = await prisma.user.findUnique({
+    where: { email: data.email },
+    select: { id: true },
+  });
+  if (existingUser) {
+    throw new ConflictError("A user with this email already exists");
+  }
+
+  const rawToken = crypto.randomBytes(32).toString("hex");
+  const tokenHash = hashInviteToken(rawToken);
+  const expiresAt = new Date(Date.now() + data.expiresInHours * 60 * 60 * 1000);
+
+  const invitation = await prisma.$transaction(async (tx) => {
+    // Revoke any older pending invitations for the same email.
+    await tx.staffInvitation.updateMany({
+      where: { email: data.email, acceptedAt: null, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+
+    const created = await tx.staffInvitation.create({
+      data: {
+        email: data.email,
+        name: data.name,
+        role: data.role,
+        tokenHash,
+        expiresAt,
+        createdById: actor.id,
+      },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        expiresAt: true,
+        createdAt: true,
+      },
+    });
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "STAFF_INVITATION_CREATED",
+        entityType: "StaffInvitation",
+        entityId: created.id,
+        metadata: { role: created.role, expiresAt: created.expiresAt.toISOString() },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    return created;
+  });
+
+  // Raw token is returned ONCE on creation; only SHA-256 hash is persisted in PostgreSQL.
+  return {
+    invitation,
+    inviteToken: rawToken,
+  };
+}
+
+async function listInvitations() {
+  return prisma.staffInvitation.findMany({
+    orderBy: { createdAt: "desc" },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      role: true,
+      expiresAt: true,
+      acceptedAt: true,
+      revokedAt: true,
+      createdAt: true,
+      createdBy: { select: { id: true, name: true, email: true } },
+    },
+  });
+}
+
+async function revokeInvitation(actor, id, context = {}) {
+  const existing = await prisma.staffInvitation.findUnique({ where: { id } });
+  if (!existing) throw new NotFoundError("Invitation not found");
+  if (existing.acceptedAt) {
+    throw new BadRequestError("Accepted invitations cannot be revoked");
+  }
+  if (existing.revokedAt) {
+    return { revoked: true, id };
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.staffInvitation.update({
+      where: { id },
+      data: { revokedAt: new Date() },
+    });
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "STAFF_INVITATION_REVOKED",
+        entityType: "StaffInvitation",
+        entityId: id,
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+  });
+
+  return { revoked: true, id };
+}
+
+async function acceptInvitation(data, context = {}) {
+  if (Buffer.byteLength(String(data.password || ""), "utf8") > MAX_PASSWORD_BYTES) {
+    throw new BadRequestError(`Password must not exceed ${MAX_PASSWORD_BYTES} bytes in UTF-8`);
+  }
+
+  const tokenHash = hashInviteToken(data.token);
+  const now = new Date();
+  const hashedPassword = await bcrypt.hash(data.password, getEnv().BCRYPT_SALT_ROUNDS);
+
+  const user = await prisma.$transaction(async (tx) => {
+    const invite = await tx.staffInvitation.findUnique({ where: { tokenHash } });
+    if (!invite || invite.acceptedAt || invite.revokedAt || invite.expiresAt <= now) {
+      throw new BadRequestError("Invitation token is invalid, expired, or already used", "INVALID_INVITATION");
+    }
+
+    // Atomic single-use claim prevents concurrent acceptance of the same invitation.
+    const claimed = await tx.staffInvitation.updateMany({
+      where: {
+        id: invite.id,
+        acceptedAt: null,
+        revokedAt: null,
+        expiresAt: { gt: now },
+      },
+      data: { acceptedAt: now },
+    });
+    if (claimed.count !== 1) {
+      throw new ConflictError("Invitation has already been used", "INVALID_INVITATION");
+    }
+
+    const createdUser = await tx.user.create({
+      data: {
+        name: data.name || invite.name,
+        email: invite.email,
+        password: hashedPassword,
+        role: invite.role,
+        isActive: true,
+        passwordVersion: 1,
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        isActive: true,
+        createdAt: true,
+      },
+    });
+
+    await tx.staffInvitation.update({
+      where: { id: invite.id },
+      data: { acceptedUserId: createdUser.id },
+    });
+
+    await recordAudit(
+      {
+        actorId: createdUser.id,
+        action: "STAFF_INVITATION_ACCEPTED",
+        entityType: "StaffInvitation",
+        entityId: invite.id,
+        metadata: { role: createdUser.role, invitedById: invite.createdById },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    return createdUser;
+  });
+
+  return user;
+}
+
+module.exports = {
+  hashInviteToken,
+  listUsers,
+  setUserStatus,
+  createInvitation,
+  listInvitations,
+  revokeInvitation,
+  acceptInvitation,
+};

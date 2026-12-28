@@ -1,7 +1,7 @@
 const express = require("express");
 const policyController = require("../controllers/policy.controller");
 const { authenticate } = require("../middleware/auth.middleware");
-const { authorize } = require("../middleware/role.middleware");
+const { requirePermission } = require("../auth/permissions");
 const { validate } = require("../middleware/validate.middleware");
 const { idParamSchema } = require("../validators/common.validator");
 const {
@@ -19,50 +19,55 @@ router.use(authenticate);
 
 router.get(
   "/expiring",
+  requirePermission("policy:read"),
   validate({ query: expiringQuerySchema }),
   policyController.expiring
 );
 router.get(
   "/export",
+  requirePermission("policy:export"),
   validate({ query: listPoliciesQuerySchema }),
   policyController.exportCsv
 );
 router.get(
   "/",
+  requirePermission("policy:read"),
   validate({ query: listPoliciesQuerySchema }),
   policyController.list
 );
 router.post(
   "/",
-  authorize("ADMIN"),
+  requirePermission("policy:create"),
   validate({ body: createPolicySchema }),
   policyController.create
 );
 router.get(
   "/:id",
+  requirePermission("policy:read"),
   validate({ params: idParamSchema }),
   policyController.getById
 );
 router.get(
   "/:id/certificate",
+  requirePermission("policy:read"),
   validate({ params: idParamSchema }),
   policyController.downloadCertificate
 );
 router.patch(
   "/:id",
-  authorize("ADMIN"),
+  requirePermission("policy:update"),
   validate({ params: idParamSchema, body: updatePolicySchema }),
   policyController.update
 );
 router.post(
   "/:id/renew",
-  authorize("ADMIN"),
+  requirePermission("policy:renew"),
   validate({ params: idParamSchema, body: renewPolicySchema }),
   policyController.renew
 );
 router.post(
   "/:id/cancel",
-  authorize("ADMIN"),
+  requirePermission("policy:cancel"),
   validate({ params: idParamSchema, body: cancelPolicySchema }),
   policyController.cancel
 );

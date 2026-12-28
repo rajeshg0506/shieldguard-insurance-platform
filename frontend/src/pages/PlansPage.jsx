@@ -9,7 +9,7 @@ import { EmptyState, LoadingState, Modal } from "../components/UI";
 export default function PlansPage({ onNavigate }) {
   const { user } = useAuth();
   const { showToast } = useToast();
-  const isAdmin = user?.role === "ADMIN";
+  const isUnderwriter = user?.role === "UNDERWRITER";
 
   const [plans, setPlans] = useState([]);
   const [customers, setCustomers] = useState([]);
@@ -32,7 +32,7 @@ export default function PlansPage({ onNavigate }) {
   useEffect(() => {
     let cancelled = false;
     const reqs = [api.get("/plans")];
-    if (isAdmin) reqs.push(api.get("/customers", { limit: 100 }));
+    if (isUnderwriter) reqs.push(api.get("/customers", { limit: 100 }));
     Promise.all(reqs)
       .then(([res, cRes]) => {
         if (cancelled) return;
@@ -60,7 +60,7 @@ export default function PlansPage({ onNavigate }) {
     return () => {
       cancelled = true;
     };
-  }, [isAdmin, showToast]);
+  }, [isUnderwriter, showToast]);
 
   const selectPlan = (plan) => {
     setSelectedPlan(plan);
@@ -317,7 +317,7 @@ export default function PlansPage({ onNavigate }) {
                     <span>Total Term Premium</span>
                     <strong>{formatCurrency(quoteResult.totalTermPremium)}</strong>
                   </div>
-                  {isAdmin && (
+                  {isUnderwriter && (
                     <button
                       type="button"
                       className="btn btn-primary"

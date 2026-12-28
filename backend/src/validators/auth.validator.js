@@ -73,6 +73,14 @@ const changePasswordSchema = z
     path: ["newPassword"],
   });
 
+const acceptInvitationSchema = z
+  .object({
+    token: z.string().trim().min(32, "Valid invitation token is required").max(256),
+    name: z.string().trim().min(2).max(120).optional(),
+    password: strongPasswordSchema,
+  })
+  .strict();
+
 module.exports = {
   MAX_PASSWORD_BYTES,
   strongPasswordSchema,
@@ -80,4 +88,5 @@ module.exports = {
   loginSchema,
   updateProfileSchema,
   changePasswordSchema,
+  acceptInvitationSchema,
 };

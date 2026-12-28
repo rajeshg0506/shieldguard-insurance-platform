@@ -6,7 +6,13 @@ const {
   positiveMoneySchema,
 } = require("./common.validator");
 
-const claimStatusEnum = z.enum(["PENDING", "UNDER_REVIEW", "APPROVED", "REJECTED"]);
+const claimStatusEnum = z.enum([
+  "PENDING",
+  "UNDER_REVIEW",
+  "SECOND_APPROVAL_REQUIRED",
+  "APPROVED",
+  "REJECTED",
+]);
 
 const listClaimsQuerySchema = paginationQuerySchema.extend({
   status: claimStatusEnum.optional(),
@@ -52,8 +58,16 @@ const reviewClaimSchema = z
     }
   });
 
+const payoutClaimSchema = z
+  .object({
+    payoutRef: z.string().trim().min(4, "Payout reference is required (min 4 characters)").max(120),
+    notes: z.string().trim().max(500).optional().nullable(),
+  })
+  .strict();
+
 module.exports = {
   listClaimsQuerySchema,
   createClaimSchema,
   reviewClaimSchema,
+  payoutClaimSchema,
 };

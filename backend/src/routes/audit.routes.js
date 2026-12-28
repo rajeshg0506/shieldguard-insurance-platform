@@ -1,11 +1,11 @@
 const express = require("express");
 const auditController = require("../controllers/audit.controller");
 const { authenticate } = require("../middleware/auth.middleware");
-const { authorize } = require("../middleware/role.middleware");
+const { requirePermission } = require("../auth/permissions");
 
 const router = express.Router();
 
-router.use(authenticate, authorize("ADMIN"));
+router.use(authenticate, requirePermission("audit:read"));
 
 router.get("/", auditController.list);
 

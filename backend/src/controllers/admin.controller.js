@@ -1,0 +1,67 @@
+const adminService = require("../services/admin.service");
+const configService = require("../services/config.service");
+
+const listUsers = async (req, res) => {
+  const data = await adminService.listUsers(req.validated.query);
+  res.json({ success: true, data });
+};
+
+const setUserStatus = async (req, res) => {
+  const data = await adminService.setUserStatus(
+    req.user,
+    req.validated.params.id,
+    req.body.isActive,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: req.body.isActive ? "User activated" : "User deactivated and sessions revoked",
+    data,
+  });
+};
+
+const listInvitations = async (_req, res) => {
+  const data = await adminService.listInvitations();
+  res.json({ success: true, data });
+};
+
+const createInvitation = async (req, res) => {
+  const data = await adminService.createInvitation(req.user, req.body, { ipAddress: req.ip });
+  res.status(201).json({
+    success: true,
+    message: "Staff invitation created. Share the token securely; it is shown only once.",
+    data,
+  });
+};
+
+const revokeInvitation = async (req, res) => {
+  const data = await adminService.revokeInvitation(req.user, req.validated.params.id, {
+    ipAddress: req.ip,
+  });
+  res.json({ success: true, message: "Invitation revoked", data });
+};
+
+const listConfigs = async (_req, res) => {
+  const data = await configService.listConfigs();
+  res.json({ success: true, data });
+};
+
+const updateConfig = async (req, res) => {
+  const data = await configService.updateConfig(
+    req.user,
+    req.validated.params.key,
+    req.body.value,
+    { ipAddress: req.ip }
+  );
+  res.json({ success: true, message: "Configuration updated", data });
+};
+
+module.exports = {
+  listUsers,
+  setUserStatus,
+  listInvitations,
+  createInvitation,
+  revokeInvitation,
+  listConfigs,
+  updateConfig,
+};

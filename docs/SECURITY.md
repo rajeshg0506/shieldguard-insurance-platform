@@ -16,7 +16,10 @@ Status legend: **Done** | **Partial** | **Planned (Phase X)**
 | MFA | Mandatory TOTP + recovery codes for staff roles | Planned (Phase 5) |  |
 | Lockout / Rate Limit | IP rate limits on API & auth routes | **Partial** | In-memory; PG-backed shared store + per-account lockout in Phase 5 |
 | Authorization | Agent scoped strictly to assigned customers | **Done (Phase 1)** | Verified on real PostgreSQL |
-| Authorization | Central 6-role matrix + maker-checker (`actor != creator`) | Planned (Phase 2) | Currently `ADMIN`/`AGENT`/`CUSTOMER` |
+| Authorization | Central 6-role matrix + maker-checker (`actor != creator`) | **Done (Phase 2)** | `backend/src/auth/permissions.js`; ADMIN excluded from daily approvals |
+| Authorization | Staff invitations (SHA-256 single-use expiring token) | **Done (Phase 2)** | Atomic claim prevents concurrent acceptance |
+| Authorization | Dual claim approval above configurable limit | **Done (Phase 2)** | `claims.single_approval_limit_inr` in `SystemConfig` |
+| Authorization | Two-person FINANCE offline payment verification | **Done (Phase 2)** | Mandatory reference & proof doc; recorder != verifier |
 | Data Integrity | Server-priced `PENDING` payments, no `/pay`, DB unique `(policyId, billingPeriod)` | **Done (Phase 1)** | Verified under parallel load on real PostgreSQL |
 | Data Integrity | Fail-closed row lock helper (`lockPolicyRow`) | **Done (Step 0)** | Throws outside `test` if `$queryRaw` missing |
 | Data Retention | `ON DELETE RESTRICT` on financial/document FKs, soft deactivation | **Done (Step 0)** | Migration `20261228120000_step0_restrict_deletes` |

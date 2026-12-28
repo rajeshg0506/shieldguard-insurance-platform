@@ -11,6 +11,9 @@ const dashboardRoutes = require("./dashboard.routes");
 const planRoutes = require("./plan.routes");
 const notificationRoutes = require("./notification.routes");
 const auditRoutes = require("./audit.routes");
+const adminRoutes = require("./admin.routes");
+const proposalRoutes = require("./proposal.routes");
+const commissionRoutes = require("./commission.routes");
 
 const router = express.Router();
 
@@ -72,5 +75,8 @@ router.use("/documents", documentRoutes);
 router.use("/dashboard", dashboardRoutes);
 router.use("/notifications", notificationRoutes);
 router.use("/audit-logs", auditRoutes);
+router.use("/admin", adminRoutes);
+router.use("/proposals", proposalRoutes);
+router.use("/commissions", commissionRoutes);
 
 module.exports = router;

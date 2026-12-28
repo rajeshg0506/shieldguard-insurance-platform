@@ -1,4 +1,5 @@
 const authService = require("../services/auth.service");
+const adminService = require("../services/admin.service");
 
 const register = async (req, res) => {
   const data = await authService.register(req.body, { ipAddress: req.ip });
@@ -55,9 +56,19 @@ const logout = async (req, res) => {
   });
 };
 
+const acceptInvitation = async (req, res) => {
+  const user = await adminService.acceptInvitation(req.body, { ipAddress: req.ip });
+  res.status(201).json({
+    success: true,
+    message: "Invitation accepted. You can now sign in.",
+    data: { user },
+  });
+};
+
 module.exports = {
   register,
   login,
+  acceptInvitation,
   getMe,
   updateProfile,
   changePassword,

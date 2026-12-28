@@ -44,7 +44,7 @@ export default function AuthPage() {
           emergencyContact: form.emergencyContact || null,
         });
         showToast(
-          res?.message || "If this email can be registered, your account is ready. Please sign in.",
+          res?.message || "If this email can be registered, you can now sign in.",
           "info"
         );
         setMode("login");

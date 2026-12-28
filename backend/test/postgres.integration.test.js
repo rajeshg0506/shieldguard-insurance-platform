@@ -30,6 +30,8 @@ describe(
     let server;
     let baseUrl;
     let prisma;
+    let issueAccessToken;
+    let hash;
     let adminToken;
     let agentToken;
     let customerToken;
@@ -51,10 +53,10 @@ describe(
 
     before(async () => {
       prisma = require("../src/config/prisma");
-      const { issueAccessToken } = require("../src/utils/session");
+      ({ issueAccessToken } = require("../src/utils/session"));
       const { createApp } = require("../src/app");
 
-      const hash = await bcrypt.hash("TestPass1234!", 4);
+      hash = await bcrypt.hash("TestPass1234!", 4);
 
       const admin = await prisma.user.create({
         data: {
@@ -357,9 +359,18 @@ describe(
       assert.equal(adminQueue.status, 200);
       assert.equal((await adminQueue.json()).data.items[0].id, unassignedCustomerId);
 
+      const uw = await prisma.user.create({
+        data: {
+          name: "PG Underwriter",
+          email: "pg-uw@test.local",
+          password: hash,
+          role: "UNDERWRITER",
+        },
+      });
+      const uwToken = issueAccessToken(uw);
       const reactivate = await api(`/api/policies/${expiredPolicyId}`, {
         method: "PATCH",
-        headers: { Authorization: `Bearer ${adminToken}` },
+        headers: { Authorization: `Bearer ${uwToken}` },
         body: JSON.stringify({ endDate: "2028-01-01" }),
       });
       assert.equal(reactivate.status, 400);

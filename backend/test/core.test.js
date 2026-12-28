@@ -7,7 +7,8 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 
 const { getEnv, resetEnvCache } = require("../src/config/env");
-const { canTransitionClaim, canTransitionPolicy, assertCustomerAccess } = require("../src/utils/access");
+const { canTransitionClaim, canTransitionPolicy, canTransitionProposal, assertCustomerAccess } = require("../src/utils/access");
+const { hasPermission, assertNotSelfApproval } = require("../src/auth/permissions");
 const { sanitizeCsvCell, toCsv } = require("../src/utils/csv");
 const { roundMoney, toNumber, toMinorUnits, fromMinorUnits, divideMinorUnitsRoundHalfUp } = require("../src/utils/money");
 const { issueAccessToken, verifyAccessToken } = require("../src/utils/session");
@@ -118,6 +119,22 @@ describe("Environment validation", () => {
 describe("State machines & access control", () => {
   it("enforces claim status transitions", () => {
     assert.equal(canTransitionClaim("PENDING", "UNDER_REVIEW"), true);
+    assert.equal(canTransitionClaim("PENDING", "SECOND_APPROVAL_REQUIRED"), true);
+    assert.equal(canTransitionClaim("SECOND_APPROVAL_REQUIRED", "APPROVED"), true);
+    assert.equal(canTransitionClaim("SECOND_APPROVAL_REQUIRED", "REJECTED"), true);
+    assert.equal(canTransitionProposal("PENDING", "INFO_REQUESTED"), true);
+    assert.equal(canTransitionProposal("INFO_REQUESTED", "APPROVED"), true);
+    assert.equal(canTransitionProposal("APPROVED", "REJECTED"), false);
+    assert.equal(hasPermission("AGENT", "claim:review"), false);
+    assert.equal(hasPermission("AGENT", "policy:create"), false);
+    assert.equal(hasPermission("ADMIN", "claim:review"), false);
+    assert.equal(hasPermission("ADMIN", "proposal:review"), false);
+    assert.equal(hasPermission("ADMIN", "payment:verify_offline"), false);
+    assert.equal(hasPermission("UNDERWRITER", "proposal:review"), true);
+    assert.equal(hasPermission("CLAIMS_OFFICER", "claim:review"), true);
+    assert.equal(hasPermission("FINANCE", "payment:verify_offline"), true);
+    assert.throws(() => assertNotSelfApproval(5, 5, "test"), /self-approval/i);
+    assert.doesNotThrow(() => assertNotSelfApproval(5, 6, "test"));
     assert.equal(canTransitionClaim("PENDING", "APPROVED"), true);
     assert.equal(canTransitionClaim("PENDING", "REJECTED"), true);
     assert.equal(canTransitionClaim("UNDER_REVIEW", "APPROVED"), true);

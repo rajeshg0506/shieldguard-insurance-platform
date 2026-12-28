@@ -1,6 +1,7 @@
 const prisma = require("../config/prisma");
 const { BadRequestError, ForbiddenError, NotFoundError } = require("../utils/errors");
-const { assertCustomerAccess, canTransitionPolicy, isAdmin } = require("../utils/access");
+const { assertCustomerAccess, canTransitionPolicy } = require("../utils/access");
+const { hasPermission } = require("../auth/permissions");
 const { generatePolicyNumber } = require("../utils/generators");
 const { toNumber } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
@@ -179,8 +180,8 @@ async function getPolicyById(user, id) {
 }
 
 async function createPolicy(actor, data, context = {}) {
-  if (!isAdmin(actor)) {
-    throw new ForbiddenError("Only ADMIN can issue policies");
+  if (!hasPermission(actor.role, "policy:create")) {
+    throw new ForbiddenError("You do not have permission to issue policies");
   }
 
   const customer = await prisma.customer.findUnique({
@@ -217,6 +218,7 @@ async function createPolicy(actor, data, context = {}) {
         endDate: data.endDate,
         status,
         notes: data.notes || null,
+        createdById: actor.id,
       },
       include: {
         customer: { include: { user: { select: { id: true, name: true, email: true } } } },
@@ -259,8 +261,8 @@ async function createPolicy(actor, data, context = {}) {
 }
 
 async function updatePolicy(actor, id, data, context = {}) {
-  if (!isAdmin(actor)) {
-    throw new ForbiddenError("Only ADMIN can update policies");
+  if (!hasPermission(actor.role, "policy:update")) {
+    throw new ForbiddenError("You do not have permission to update policies");
   }
 
   const existing = await prisma.policy.findUnique({
@@ -317,8 +319,8 @@ async function updatePolicy(actor, id, data, context = {}) {
 }
 
 async function renewPolicy(actor, id, data, context = {}) {
-  if (!isAdmin(actor)) {
-    throw new ForbiddenError("Only ADMIN can renew policies");
+  if (!hasPermission(actor.role, "policy:renew")) {
+    throw new ForbiddenError("You do not have permission to renew policies");
   }
 
   const existing = await prisma.policy.findUnique({
@@ -366,6 +368,7 @@ async function renewPolicy(actor, id, data, context = {}) {
         endDate: newEnd,
         status: "ACTIVE",
         notes: data.notes || `Renewed from policy ${existing.policyNumber}`,
+        createdById: actor.id,
       },
       include: {
         customer: { include: { user: { select: { id: true, name: true, email: true } } } },
@@ -408,8 +411,8 @@ async function renewPolicy(actor, id, data, context = {}) {
 }
 
 async function cancelPolicy(actor, id, data, context = {}) {
-  if (!isAdmin(actor)) {
-    throw new ForbiddenError("Only ADMIN can cancel policies");
+  if (!hasPermission(actor.role, "policy:cancel")) {
+    throw new ForbiddenError("You do not have permission to cancel policies");
   }
 
   const existing = await prisma.policy.findUnique({

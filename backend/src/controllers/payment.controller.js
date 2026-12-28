@@ -23,6 +23,58 @@ const create = async (req, res) => {
   });
 };
 
+const recordOffline = async (req, res) => {
+  const data = await paymentService.recordOfflinePayment(req.user, req.body, {
+    ipAddress: req.ip,
+  });
+  res.status(201).json({
+    success: true,
+    message: "Offline payment recorded. A second FINANCE officer must verify it.",
+    data,
+  });
+};
+
+const verifyOffline = async (req, res) => {
+  const data = await paymentService.verifyOfflinePayment(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Offline payment verified and marked PAID.",
+    data,
+  });
+};
+
+const refund = async (req, res) => {
+  const data = await paymentService.refundPayment(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Refund recorded.",
+    data,
+  });
+};
+
+const reconcile = async (req, res) => {
+  const data = await paymentService.reconcilePayment(
+    req.user,
+    req.validated.params.id,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Payment reconciled.",
+    data,
+  });
+};
+
 const downloadReceipt = async (req, res) => {
   const payment = await paymentService.getPaymentById(req.user, req.validated.params.id);
   const buffer = await generatePaymentReceiptPdf(payment);
@@ -39,6 +91,7 @@ const exportCsv = async (req, res) => {
     { label: "Amount", key: "amount" },
     { label: "Status", key: "paymentStatus" },
     { label: "Method", key: "paymentMethod" },
+    { label: "Offline", value: (r) => (r.isOffline ? "Yes" : "No") },
     { label: "Payment Date", key: "paymentDate" },
     { label: "Due Date", key: "dueDate" },
     { label: "Transaction Ref", key: "transactionRef" },
@@ -49,6 +102,10 @@ module.exports = {
   list,
   getById,
   create,
+  recordOffline,
+  verifyOffline,
+  refund,
+  reconcile,
   downloadReceipt,
   exportCsv,
 };

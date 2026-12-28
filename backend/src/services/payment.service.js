@@ -1,6 +1,7 @@
 const prisma = require("../config/prisma");
-const { BadRequestError, ConflictError, NotFoundError } = require("../utils/errors");
+const { BadRequestError, ConflictError, ForbiddenError, NotFoundError } = require("../utils/errors");
 const { assertCustomerAccess } = require("../utils/access");
+const { assertNotSelfApproval, hasPermission } = require("../auth/permissions");
 const { generateReceiptNumber } = require("../utils/generators");
 const {
   divideMinorUnitsRoundHalfUp,
@@ -12,6 +13,7 @@ const { parsePagination, buildPaginatedResponse } = require("../utils/pagination
 const { lockPolicyRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
+const { getConfigNumber } = require("./config.service");
 
 function serializePayment(payment) {
   const isPastDue =
@@ -222,6 +224,17 @@ async function getPaymentById(user, id) {
   return serializePayment(payment);
 }
 
+function assertPolicyActiveByDate(policy, now = new Date()) {
+  const todayMs = toUtcDateOnlyMs(now);
+  const startMs = toUtcDateOnlyMs(policy.startDate);
+  const endMs = toUtcDateOnlyMs(policy.endDate);
+  if (policy.status !== "ACTIVE" || todayMs < startMs || todayMs > endMs) {
+    throw new BadRequestError(
+      `Payments can only be created during an active policy term (status: ${policy.status}, term: ${new Date(startMs).toISOString().slice(0, 10)} to ${new Date(endMs).toISOString().slice(0, 10)})`
+    );
+  }
+}
+
 async function createPayment(actor, data, context = {}) {
   const now = new Date();
 
@@ -242,12 +255,7 @@ async function createPayment(actor, data, context = {}) {
     }
 
     assertCustomerAccess(actor, policy.customer);
-
-    if (policy.status !== "ACTIVE") {
-      throw new BadRequestError(
-        `Payments can only be initiated for ACTIVE policies (current status: ${policy.status})`
-      );
-    }
+    assertPolicyActiveByDate(policy, now);
 
     const billingPeriod = data.billingPeriod || deriveBillingPeriod(policy.billingCycle, now);
     if (!isValidPeriodForCycle(billingPeriod, policy.billingCycle)) {
@@ -278,8 +286,6 @@ async function createPayment(actor, data, context = {}) {
       );
     }
 
-    // No role (including ADMIN) can create a payment as PAID.
-    // Amount is derived strictly from the policy on the server.
     const serverAmount = computeInstallmentAmountString(policy);
     const dueDate = computeDefaultDueDate(now);
 
@@ -295,6 +301,8 @@ async function createPayment(actor, data, context = {}) {
         paymentMethod: data.paymentMethod || "BANK_TRANSFER",
         transactionRef: null,
         notes: data.notes || null,
+        isOffline: false,
+        createdById: actor.id,
       },
       include: {
         policy: {
@@ -359,10 +367,290 @@ async function exportPayments(user, query = {}) {
   return rows.map(serializePayment);
 }
 
+async function recordOfflinePayment(actor, data, context = {}) {
+  if (!hasPermission(actor.role, "payment:record_offline")) {
+    throw new ForbiddenError("Only FINANCE can record offline payments");
+  }
+
+  const now = new Date();
+  const payment = await prisma.$transaction(async (tx) => {
+    await lockPolicyRow(tx, data.policyId);
+
+    const policy = await tx.policy.findUnique({
+      where: { id: data.policyId },
+      include: { customer: { include: { user: { select: { id: true, name: true, email: true } } } } },
+    });
+    if (!policy) throw new NotFoundError("Policy not found");
+    assertPolicyActiveByDate(policy, now);
+
+    const proofDoc = await tx.document.findUnique({
+      where: { id: data.proofDocumentId },
+      select: { id: true, customerId: true, policyId: true },
+    });
+    if (!proofDoc || proofDoc.customerId !== policy.customerId) {
+      throw new BadRequestError("Proof document must exist and belong to this policyholder");
+    }
+
+    const billingPeriod = data.billingPeriod || deriveBillingPeriod(policy.billingCycle, now);
+    assertBillingPeriodInPolicyTerm(billingPeriod, policy);
+
+    const existingForPeriod = await tx.premiumPayment.findFirst({
+      where: { policyId: policy.id, billingPeriod },
+      select: { id: true, receiptNumber: true, paymentStatus: true },
+    });
+    if (existingForPeriod) {
+      throw new ConflictError(
+        existingForPeriod.paymentStatus === "PAID"
+          ? `Billing period ${billingPeriod} is already paid (${existingForPeriod.receiptNumber})`
+          : `An open payment (${existingForPeriod.receiptNumber}) already exists for billing period ${billingPeriod}`,
+        existingForPeriod.paymentStatus === "PAID" ? "PERIOD_ALREADY_PAID" : "DUPLICATE_PENDING_PAYMENT"
+      );
+    }
+
+    const serverAmount = computeInstallmentAmountString(policy);
+    const created = await tx.premiumPayment.create({
+      data: {
+        policyId: policy.id,
+        receiptNumber: generateReceiptNumber(),
+        billingPeriod,
+        amount: serverAmount,
+        dueDate: computeDefaultDueDate(now),
+        paymentDate: now,
+        paymentStatus: "PENDING",
+        paymentMethod: data.paymentMethod,
+        transactionRef: data.transactionRef,
+        proofDocumentId: proofDoc.id,
+        isOffline: true,
+        createdById: actor.id,
+        recordedById: actor.id,
+        notes: data.notes || null,
+      },
+      include: {
+        policy: { include: { customer: { include: { user: { select: { id: true, name: true, email: true } } } } } },
+      },
+    });
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "PAYMENT_OFFLINE_RECORDED",
+        entityType: "PremiumPayment",
+        entityId: created.id,
+        metadata: {
+          receiptNumber: created.receiptNumber,
+          billingPeriod,
+          amount: serverAmount,
+          transactionRef: data.transactionRef,
+          proofDocumentId: proofDoc.id,
+        },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    return created;
+  });
+
+  return serializePayment(payment);
+}
+
+async function verifyOfflinePayment(actor, id, data = {}, context = {}) {
+  if (!hasPermission(actor.role, "payment:verify_offline")) {
+    throw new ForbiddenError("Only FINANCE can verify offline payments");
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const existing = await tx.premiumPayment.findUnique({
+      where: { id },
+      include: {
+        policy: { include: { customer: { include: { user: { select: { id: true, name: true, email: true } } } } } },
+      },
+    });
+    if (!existing) throw new NotFoundError("Payment record not found");
+
+    await lockPolicyRow(tx, existing.policyId);
+
+    if (!existing.isOffline) {
+      throw new BadRequestError("Only offline recorded payments can be verified via this endpoint");
+    }
+    if (existing.paymentStatus === "PAID") {
+      throw new ConflictError("Payment is already verified as PAID");
+    }
+    if (!existing.transactionRef || !existing.proofDocumentId) {
+      throw new BadRequestError("Reference number and proof document are required before verification");
+    }
+
+    // Strict two-person rule: verifier must be different from recorder and creator.
+    assertNotSelfApproval(actor.id, existing.recordedById, "an offline payment you recorded");
+    assertNotSelfApproval(actor.id, existing.createdById, "a payment you created");
+
+    const now = new Date();
+    const result = await tx.premiumPayment.update({
+      where: { id },
+      data: {
+        paymentStatus: "PAID",
+        verifiedById: actor.id,
+        verifiedAt: now,
+        notes: data.notes ? `${existing.notes || ""}\nVerified: ${data.notes}`.trim() : existing.notes,
+      },
+      include: {
+        policy: { include: { customer: { include: { user: { select: { id: true, name: true, email: true } } } } } },
+      },
+    });
+
+    // Record agent commission if policyholder has an assigned agent.
+    if (existing.policy.customer.agentId && tx.commission?.create) {
+      const rateBps = await getConfigNumber("agent.commission_rate_bps", 1000, tx);
+      const commissionUnits = divideMinorUnitsRoundHalfUp(
+        toMinorUnits(existing.amount) * BigInt(Math.round(rateBps)),
+        10000
+      );
+      if (commissionUnits > 0n) {
+        await tx.commission.create({
+          data: {
+            agentId: existing.policy.customer.agentId,
+            policyId: existing.policyId,
+            paymentId: existing.id,
+            rateBps: Math.round(rateBps),
+            amount: formatMinorUnits(commissionUnits),
+            status: "EARNED",
+          },
+        });
+      }
+    }
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "PAYMENT_OFFLINE_VERIFIED",
+        entityType: "PremiumPayment",
+        entityId: id,
+        metadata: {
+          receiptNumber: existing.receiptNumber,
+          recordedById: existing.recordedById,
+          transactionRef: existing.transactionRef,
+        },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    await createNotification(
+      {
+        userId: existing.policy.customer.userId,
+        type: "PAYMENT_RECEIVED",
+        title: "Payment Verified",
+        message: `Offline payment ${existing.receiptNumber} for policy ${existing.policy.policyNumber} has been verified.`,
+        entityType: "PremiumPayment",
+        entityId: id,
+      },
+      tx
+    );
+
+    return result;
+  });
+
+  return serializePayment(updated);
+}
+
+async function refundPayment(actor, id, data, context = {}) {
+  if (!hasPermission(actor.role, "payment:refund")) {
+    throw new ForbiddenError("Only FINANCE can issue refunds");
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const existing = await tx.premiumPayment.findUnique({
+      where: { id },
+      include: {
+        policy: { include: { customer: { include: { user: { select: { id: true, name: true, email: true } } } } } },
+      },
+    });
+    if (!existing) throw new NotFoundError("Payment record not found");
+    await lockPolicyRow(tx, existing.policyId);
+
+    if (existing.paymentStatus !== "PAID") {
+      throw new BadRequestError("Only PAID payments can be refunded");
+    }
+    assertNotSelfApproval(actor.id, existing.verifiedById, "a refund on a payment you verified");
+
+    const paidUnits = toMinorUnits(existing.amount);
+    const prevRefundUnits = toMinorUnits(existing.refundedAmount || 0);
+    const reqRefundUnits = toMinorUnits(data.amount);
+    if (prevRefundUnits + reqRefundUnits > paidUnits) {
+      throw new BadRequestError("Refund amount exceeds remaining refundable balance");
+    }
+
+    const totalRefund = formatMinorUnits(prevRefundUnits + reqRefundUnits);
+    const result = await tx.premiumPayment.update({
+      where: { id },
+      data: {
+        refundedAmount: totalRefund,
+        refundRef: data.refundRef,
+        refundedById: actor.id,
+        refundedAt: new Date(),
+      },
+      include: {
+        policy: { include: { customer: { include: { user: { select: { id: true, name: true, email: true } } } } } },
+      },
+    });
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "PAYMENT_REFUNDED",
+        entityType: "PremiumPayment",
+        entityId: id,
+        metadata: { receiptNumber: existing.receiptNumber, refundAmount: data.amount, refundRef: data.refundRef },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    return result;
+  });
+
+  return serializePayment(updated);
+}
+
+async function reconcilePayment(actor, id, context = {}) {
+  if (!hasPermission(actor.role, "payment:reconcile")) {
+    throw new ForbiddenError("Only FINANCE can reconcile payments");
+  }
+
+  const existing = await prisma.premiumPayment.findUnique({ where: { id } });
+  if (!existing) throw new NotFoundError("Payment record not found");
+  if (existing.paymentStatus !== "PAID") {
+    throw new BadRequestError("Only PAID payments can be reconciled");
+  }
+
+  const updated = await prisma.premiumPayment.update({
+    where: { id },
+    data: { reconciledAt: new Date(), reconciledById: actor.id },
+    include: {
+      policy: { include: { customer: { include: { user: { select: { id: true, name: true, email: true } } } } } },
+    },
+  });
+
+  await recordAudit({
+    actorId: actor.id,
+    action: "PAYMENT_RECONCILED",
+    entityType: "PremiumPayment",
+    entityId: id,
+    metadata: { receiptNumber: existing.receiptNumber },
+    ipAddress: context.ipAddress,
+  });
+
+  return serializePayment(updated);
+}
+
 module.exports = {
   listPayments,
   getPaymentById,
   createPayment,
+  recordOfflinePayment,
+  verifyOfflinePayment,
+  refundPayment,
+  reconcilePayment,
   exportPayments,
   syncOverduePayments,
   serializePayment,

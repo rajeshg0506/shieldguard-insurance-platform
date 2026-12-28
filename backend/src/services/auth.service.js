@@ -14,7 +14,7 @@ const { createNotification } = require("./notification.service");
 
 const GENERIC_LOGIN_ERROR = "Invalid email or password";
 const GENERIC_REGISTER_MESSAGE =
-  "If this email can be registered, your account is now ready. Please sign in to continue.";
+  "If this email can be registered, you can now sign in.";
 
 let cachedDummyHash = null;
 let cachedDummyRounds = null;

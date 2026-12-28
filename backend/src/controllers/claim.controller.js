@@ -37,6 +37,20 @@ const review = async (req, res) => {
   });
 };
 
+const payout = async (req, res) => {
+  const data = await claimService.payoutClaim(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Claim payout recorded",
+    data,
+  });
+};
+
 const downloadSummary = async (req, res) => {
   const claim = await claimService.getClaimById(req.user, req.validated.params.id);
   const buffer = await generateClaimSummaryPdf(claim);
@@ -64,6 +78,7 @@ module.exports = {
   getById,
   create,
   review,
+  payout,
   downloadSummary,
   exportCsv,
 };

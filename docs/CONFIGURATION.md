@@ -19,12 +19,22 @@
 | `AUTH_RATE_LIMIT_MAX` | `20` | Auth requests per window per IP |
 | `TRUST_PROXY` | `0` | Express `trust proxy` hop count |
 
-## Business Rule Configuration (Planned DB Table in Phase 2)
-The following configurable settings will move into a database `SystemConfig` table (editable by `ADMIN` with audit logging) in Phase 2 and Phase 4:
-- Claim single-officer approval limit (INR)
-- Policy grace period days (e.g. monthly vs non-monthly)
-- Free-look cancellation window (default 30 days for individual life & health)
-- Product-level GST rate (individual life & health: **0%** exempt since 22 September 2025; other products configurable — never defaulted globally to 18%)
-- No-claim bonus (NCB) tiers
-- Account lockout threshold & backoff duration
-- Refresh session lifetime & idle timeout
+## Business Rule Configuration (`SystemConfig` DB Table — Phase 2)
+Seeded in PostgreSQL by migration `20261228130000_phase2_roles_permissions` and editable by `ADMIN` via `PATCH /api/admin/config/:key` (audit-logged as `CONFIG_UPDATED`):
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `claims.single_approval_limit_inr` | `50000` | Max INR approval by one `CLAIMS_OFFICER` before a second officer is required |
+| `policy.grace_days_monthly` | `15` | Grace days for monthly premium policies |
+| `policy.grace_days_other` | `30` | Grace days for quarterly/annual premium policies |
+| `policy.freelook_days_life_health` | `30` | Free-look cancellation window for individual life & health |
+| `agent.commission_rate_bps` | `1000` | Agent commission rate (`1000` bps = `10.00%`) |
+| `auth.lockout_threshold` | `5` | Failed login attempts before temporary lockout |
+| `auth.lockout_minutes` | `15` | Lockout duration in minutes |
+| `auth.access_token_ttl` | `15m` | Access token lifetime |
+| `auth.refresh_session_days` | `7` | Refresh session lifetime in days |
+| `gst.health_individual_bps` | `0` | GST for individual Health (0% exempt since 22 Sep 2025) |
+| `gst.life_individual_bps` | `0` | GST for individual Life (0% exempt since 22 Sep 2025) |
+| `gst.auto_bps` | `1800` | GST for Auto (18.00%) |
+| `gst.home_bps` | `1800` | GST for Home (18.00%) |
+| `gst.travel_bps` | `1800` | GST for Travel (18.00%) |

@@ -9,7 +9,7 @@ import { EmptyState, LoadingState, Modal, Pagination, StatusBadge } from "../com
 export default function ClaimsPage() {
   const { user } = useAuth();
   const { showToast } = useToast();
-  const isAdmin = user?.role === "ADMIN";
+  const isClaimsOfficer = user?.role === "CLAIMS_OFFICER";
 
   const [data, setData] = useState({ items: [], pagination: null });
   const [policies, setPolicies] = useState([]);
@@ -205,7 +205,11 @@ export default function ClaimsPage() {
               </thead>
               <tbody>
                 {data.items.map((c) => {
-                  const canReview = isAdmin && (c.status === "PENDING" || c.status === "UNDER_REVIEW");
+                  const canReview =
+                    isClaimsOfficer &&
+                    (c.status === "PENDING" ||
+                      c.status === "UNDER_REVIEW" ||
+                      c.status === "SECOND_APPROVAL_REQUIRED");
                   return (
                     <tr key={c.id}>
                       <td>
