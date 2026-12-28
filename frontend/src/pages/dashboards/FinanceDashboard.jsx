@@ -10,6 +10,8 @@ export default function FinanceDashboard({ onNavigate, onUnreadChange }) {
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [runningRecon, setRunningRecon] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -32,7 +34,20 @@ export default function FinanceDashboard({ onNavigate, onUnreadChange }) {
     return () => {
       cancelled = true;
     };
-  }, [onUnreadChange, showToast]);
+  }, [onUnreadChange, reloadKey, showToast]);
+
+  const handleRunReconciliation = async () => {
+    setRunningRecon(true);
+    try {
+      const res = await api.post("/reconciliation/run", {});
+      showToast(res.message || "Reconciliation completed");
+      setReloadKey((k) => k + 1);
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setRunningRecon(false);
+    }
+  };
 
   if (loading) return <LoadingState label="Loading finance overview..." />;
   if (error || !stats) {
@@ -51,6 +66,9 @@ export default function FinanceDashboard({ onNavigate, onUnreadChange }) {
           <p className="page-subtitle">Verified collections, two-person offline payment verifications, payouts, refunds, and mismatches.</p>
         </div>
         <div className="page-actions">
+          <button type="button" className="btn btn-secondary" disabled={runningRecon} onClick={handleRunReconciliation}>
+            {runningRecon ? "Running..." : "Run Reconciliation"}
+          </button>
           <button type="button" className="btn btn-secondary" onClick={() => onNavigate("claims")}>
             Claim Payouts
           </button>

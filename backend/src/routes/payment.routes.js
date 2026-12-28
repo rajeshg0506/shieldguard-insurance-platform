@@ -7,6 +7,8 @@ const { idParamSchema } = require("../validators/common.validator");
 const {
   listPaymentsQuerySchema,
   createPaymentSchema,
+  createRazorpayOrderSchema,
+  verifyRazorpayPaymentSchema,
   recordOfflinePaymentSchema,
   verifyOfflinePaymentSchema,
   refundPaymentSchema,
@@ -16,6 +18,20 @@ const router = express.Router();
 
 router.use(authenticate);
 
+router.get("/gateway-status", requirePermission("payment:read"), paymentController.gatewayStatus);
+router.get("/attempts", requirePermission("payment:read"), paymentController.listAttempts);
+router.post(
+  "/razorpay/order",
+  requirePermission("payment:create"),
+  validate({ body: createRazorpayOrderSchema }),
+  paymentController.createRazorpayOrder
+);
+router.post(
+  "/razorpay/verify",
+  requirePermission("payment:create"),
+  validate({ body: verifyRazorpayPaymentSchema }),
+  paymentController.verifyRazorpay
+);
 router.get(
   "/export",
   requirePermission("payment:export"),

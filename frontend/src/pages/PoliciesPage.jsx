@@ -22,6 +22,7 @@ export default function PoliciesPage() {
   const [detail, setDetail] = useState(null);
   const [scheduleTarget, setScheduleTarget] = useState(null);
   const [scheduleRows, setScheduleRows] = useState([]);
+  const [gatewayStatus, setGatewayStatus] = useState(null);
   const [nomineesTarget, setNomineesTarget] = useState(null);
   const [nomineeRows, setNomineeRows] = useState([]);
 
@@ -65,11 +66,27 @@ export default function PoliciesPage() {
 
   const openSchedule = async (policy) => {
     try {
-      const res = await api.get(`/policies/${policy.id}/schedule`);
+      const [res, gwRes] = await Promise.all([
+        api.get(`/policies/${policy.id}/schedule`),
+        api.get("/payments/gateway-status"),
+      ]);
       setScheduleRows(res.data || []);
+      setGatewayStatus(gwRes.data || null);
       setScheduleTarget(policy);
     } catch (err) {
       showToast(err.message, "error");
+    }
+  };
+
+  const handlePaySchedule = async (row) => {
+    setSaving(true);
+    try {
+      const res = await api.post("/payments/razorpay/order", { scheduleId: row.id });
+      showToast(`Razorpay TEST order ${res.data?.razorpayOrderId} created (awaiting checkout/webhook verification)`);
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -433,6 +450,11 @@ export default function PoliciesPage() {
           size="lg"
           onClose={() => setScheduleTarget(null)}
         >
+          {gatewayStatus && !gatewayStatus.onlinePaymentsEnabled && (
+            <div className="alert-banner" style={{ marginBottom: 12 }}>
+              <span>{gatewayStatus.message}</span>
+            </div>
+          )}
           {scheduleRows.length === 0 ? (
             <EmptyState title="No schedule rows" description="Legacy policies created before Phase 4A do not have generated schedule rows." />
           ) : (
@@ -447,20 +469,47 @@ export default function PoliciesPage() {
                     <th>Amount</th>
                     <th>GST</th>
                     <th>Status</th>
+                    <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {scheduleRows.map((row) => (
-                    <tr key={row.id}>
-                      <td>{row.installmentNo}</td>
-                      <td className="mono">{row.billingPeriod}</td>
-                      <td>{formatDate(row.dueDate)}</td>
-                      <td>{formatDate(row.graceUntil)}</td>
-                      <td>{formatCurrency(row.amount)}</td>
-                      <td>{formatCurrency(row.gstAmount)}</td>
-                      <td><StatusBadge status={row.status} /></td>
-                    </tr>
-                  ))}
+                  {scheduleRows.map((row) => {
+                    const isPayable =
+                      (row.status === "DUE" || row.status === "GRACE") &&
+                      (user?.role === "CUSTOMER" || user?.role === "AGENT") &&
+                      scheduleTarget.status !== "LAPSED" &&
+                      scheduleTarget.status !== "CANCELLED";
+                    return (
+                      <tr key={row.id}>
+                        <td>{row.installmentNo}</td>
+                        <td className="mono">{row.billingPeriod}</td>
+                        <td>{formatDate(row.dueDate)}</td>
+                        <td>{formatDate(row.graceUntil)}</td>
+                        <td>{formatCurrency(row.amount)}</td>
+                        <td>{formatCurrency(row.gstAmount)}</td>
+                        <td><StatusBadge status={row.status} /></td>
+                        <td>
+                          {isPayable ? (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={!gatewayStatus?.onlinePaymentsEnabled || saving}
+                              title={
+                                gatewayStatus?.onlinePaymentsEnabled
+                                  ? "Create Razorpay TEST order"
+                                  : gatewayStatus?.message || "Online payments disabled"
+                              }
+                              onClick={() => handlePaySchedule(row)}
+                            >
+                              Pay Now
+                            </button>
+                          ) : (
+                            <span className="cell-sub">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

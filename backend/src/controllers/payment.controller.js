@@ -1,6 +1,31 @@
 const paymentService = require("../services/payment.service");
+const razorpayService = require("../services/razorpay.service");
+const { BadRequestError } = require("../utils/errors");
 const { generatePaymentReceiptPdf, sendPdf } = require("../utils/pdf");
 const { sendCsv } = require("../utils/csv");
+
+const gatewayStatus = async (_req, res) => {
+  res.json({ success: true, data: razorpayService.getPublicGatewayStatus() });
+};
+
+const listAttempts = async (req, res) => {
+  const data = await paymentService.listPaymentAttempts(req.user, req.query);
+  res.json({ success: true, data });
+};
+
+const createRazorpayOrder = async (req, res) => {
+  const data = await paymentService.createRazorpayOrder(req.user, req.body, {
+    ipAddress: req.ip,
+  });
+  res.status(201).json({ success: true, message: "Razorpay TEST order created", data });
+};
+
+const verifyRazorpay = async (req, res) => {
+  const data = await paymentService.verifyRazorpayCallback(req.user, req.body, {
+    ipAddress: req.ip,
+  });
+  res.json({ success: true, message: "Payment verified and settled", data });
+};
 
 const list = async (req, res) => {
   const data = await paymentService.listPayments(req.user, req.validated.query);
@@ -77,6 +102,13 @@ const reconcile = async (req, res) => {
 
 const downloadReceipt = async (req, res) => {
   const payment = await paymentService.getPaymentById(req.user, req.validated.params.id);
+  if (payment.paymentStatus !== "PAID") {
+    throw new BadRequestError(
+      `Receipts are only issued for PAID payments (current status: ${payment.paymentStatus})`,
+      null,
+      "RECEIPT_NOT_AVAILABLE"
+    );
+  }
   const buffer = await generatePaymentReceiptPdf(payment);
   sendPdf(res, `receipt-${payment.receiptNumber}.pdf`, buffer);
 };
@@ -99,6 +131,10 @@ const exportCsv = async (req, res) => {
 };
 
 module.exports = {
+  gatewayStatus,
+  listAttempts,
+  createRazorpayOrder,
+  verifyRazorpay,
   list,
   getById,
   create,

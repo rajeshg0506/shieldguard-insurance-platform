@@ -12,7 +12,8 @@ Always point `TEST_DATABASE_URL` at a **separate** `*_test` database (the test f
 - `backend/test/postgres.integration.test.js` (Phase 1 concurrency, unique index, out-of-term period, token revocation, `ON DELETE RESTRICT`, read-only GETs)
 - `backend/test/phase2.postgres.test.js` (6-role matrix, invitations, dual approval, two-person offline payment, commission, refund, IDOR)
 - `backend/test/phase3.postgres.test.js` (all 6 dashboard endpoints exact field isolation & cross-role `403`, last active `ADMIN` guard, `SystemConfig` bounds & claim limit snapshot, dual-approval restart on amount change, offline payment cross-customer proof doc rejection)
-- `backend/test/phase4a.postgres.test.js` (Check #1 proposal approver cannot issue policy, server-side `BigInt` pricing + 0% Health vs 18% Auto GST, quote expiry/single conversion, KYC masking/verification gate, nominee 100%/minor-guardian rules, `PremiumSchedule` exact sum, grace→lapse→revival, reminder job)
+- `backend/test/phase4a.postgres.test.js` (Check #1 proposal approver cannot issue policy, server-side `BigInt` pricing + GST per product type & unknown type fail-closed, expired/cross-customer quote, KYC masking + keyed HMAC absent from DB/logs & duplicate block, nominee 100%/minor-guardian rules, `PremiumSchedule` exact sum, grace→lapse→revival + past-window block, reminder job)
+- `backend/test/phase4b.postgres.test.js` (gateway disabled without keys, live key rejected, IDOR/future/lapsed guards, outage retry, expired order retry, forged checkout/webhook signatures, wrong currency, tampered amount, parallel double payment, replayed webhook, out-of-order failure, offline unified activation, receipts only for `PAID`, daily reconciliation & dashboard alerts)
 
 ```powershell
 $env:TEST_DATABASE_URL = "postgresql://USER:PASSWORD@localhost:5433/insurance_management_p3_test"

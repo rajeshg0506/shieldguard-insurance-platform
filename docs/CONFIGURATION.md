@@ -18,6 +18,10 @@
 | `RATE_LIMIT_MAX` | `300` | General API requests per window per IP |
 | `AUTH_RATE_LIMIT_MAX` | `20` | Auth requests per window per IP |
 | `TRUST_PROXY` | `0` | Express `trust proxy` hop count |
+| `KYC_HMAC_KEY` | *(optional)* | Dedicated HMAC-SHA256 key for KYC duplicate detection (falls back to domain-separated `JWT_SECRET` subkey) |
+| `RAZORPAY_KEY_ID` | *(blank = disabled)* | Razorpay **TEST** key ID (`rzp_test_...`; `rzp_live_` rejected) |
+| `RAZORPAY_KEY_SECRET` | *(blank = disabled)* | Razorpay **TEST** key secret |
+| `RAZORPAY_WEBHOOK_SECRET` | *(blank = disabled)* | Razorpay webhook signing secret |
 
 ## Business Rule Configuration (`SystemConfig` DB Table)
 Seeded in PostgreSQL by migrations `20261228130000_phase2_roles_permissions` and `20261228150000_phase4a_workflows`, validated by `CONFIG_RULES` (`type`, `integer`, `min`, `max`, `ttl`), and editable by `ADMIN` via `PATCH /api/admin/config/:key` (audit-logged as `CONFIG_UPDATED`):
@@ -31,6 +35,7 @@ Seeded in PostgreSQL by migrations `20261228130000_phase2_roles_permissions` and
 | `policy.reminder_days_before_due` | `7` | `1 – 30` | Days before installment due date to queue reminder email |
 | `policy.revival_window_days` | `180` | `30 – 1825` | Max days after lapse during which a policy may be revived |
 | `quote.expiry_days` | `7` | `1 – 90` | Days before a saved quote expires |
+| `payment.order_ttl_minutes` | `30` | `5 – 1440` | Minutes before an unpaid online payment order expires |
 | `agent.commission_rate_bps` | `1000` | `0 – 5000` | Agent commission rate (`1000` bps = `10.00%`) |
 | `auth.lockout_threshold` | `5` | `3 – 20` | Failed login attempts before temporary lockout |
 | `auth.lockout_minutes` | `15` | `1 – 1440` | Lockout duration in minutes |

@@ -93,7 +93,7 @@ async function createProposal(actor, data, context = {}) {
   }
 
   const now = new Date();
-  const createdId = await prisma.$transaction(async (tx) => {
+  const txResult = await prisma.$transaction(async (tx) => {
     const customer = await tx.customer.findUnique({
       where: { id: customerId },
       select: { id: true, userId: true, agentId: true, dob: true },
@@ -125,7 +125,7 @@ async function createProposal(actor, data, context = {}) {
       }
       if (quote.status === "EXPIRED" || new Date(quote.expiresAt) <= now) {
         await tx.quote.update({ where: { id: quote.id }, data: { status: "EXPIRED" } });
-        throw new BadRequestError("This quote has expired. Please calculate a fresh quote.");
+        return { error: new BadRequestError("This quote has expired. Please calculate a fresh quote.", null, "QUOTE_EXPIRED") };
       }
       if (quote.customerId && quote.customerId !== customerId) {
         throw new BadRequestError("Quote belongs to a different customer");
@@ -245,11 +245,15 @@ async function createProposal(actor, data, context = {}) {
       tx
     );
 
-    return created.id;
+    return { createdId: created.id };
   });
 
+  if (txResult.error) {
+    throw txResult.error;
+  }
+
   const hydrated = await prisma.proposal.findUnique({
-    where: { id: createdId },
+    where: { id: txResult.createdId },
     include: PROPOSAL_INCLUDE,
   });
   return serializeProposal(hydrated);

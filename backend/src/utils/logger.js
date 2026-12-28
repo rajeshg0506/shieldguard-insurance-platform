@@ -8,6 +8,17 @@ const SENSITIVE_KEYS = new Set([
   "authorization",
   "secret",
   "jwt_secret",
+  "documentnumber",
+  "documentnumberhmac",
+  "kyc_hmac_key",
+  "signature",
+  "razorpay_signature",
+  "x-razorpay-signature",
+  "razorpay_key_id",
+  "razorpay_key_secret",
+  "razorpay_webhook_secret",
+  "key_secret",
+  "webhook_secret",
 ]);
 
 function redact(value) {

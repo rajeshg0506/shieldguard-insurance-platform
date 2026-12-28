@@ -29,10 +29,27 @@ const createPaymentSchema = z
   })
   .strict();
 
+// Razorpay order creation: tied strictly to a PremiumSchedule row; NO client amount/currency.
+const createRazorpayOrderSchema = z
+  .object({
+    scheduleId: z.coerce.number().int().positive(),
+  })
+  .strict();
+
+// Client-side checkout callback verification (never trusts redirect alone; server verifies HMAC + state).
+const verifyRazorpayPaymentSchema = z
+  .object({
+    razorpayOrderId: z.string().trim().min(6).max(120),
+    razorpayPaymentId: z.string().trim().min(6).max(120),
+    razorpaySignature: z.string().trim().min(32).max(256),
+  })
+  .strict();
+
 // FINANCE maker step: record offline payment (cheque / bank transfer) with mandatory reference & proof document.
 const recordOfflinePaymentSchema = z
   .object({
     policyId: z.coerce.number().int().positive(),
+    scheduleId: z.coerce.number().int().positive().optional().nullable(),
     billingPeriod: billingPeriodSchema.optional(),
     paymentMethod: z.enum(["BANK_TRANSFER", "CHECK"]),
     transactionRef: z.string().trim().min(4, "Reference number is required").max(120),
@@ -58,6 +75,8 @@ const refundPaymentSchema = z
 module.exports = {
   listPaymentsQuerySchema,
   createPaymentSchema,
+  createRazorpayOrderSchema,
+  verifyRazorpayPaymentSchema,
   recordOfflinePaymentSchema,
   verifyOfflinePaymentSchema,
   refundPaymentSchema,

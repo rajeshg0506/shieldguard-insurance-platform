@@ -1,8 +1,16 @@
+const crypto = require("crypto");
 const prisma = require("../config/prisma");
-const { BadRequestError, ConflictError, ForbiddenError, NotFoundError } = require("../utils/errors");
+const {
+  AppError,
+  BadRequestError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  UnauthorizedError,
+} = require("../utils/errors");
 const { assertCustomerAccess } = require("../utils/access");
 const { assertNotSelfApproval, hasPermission } = require("../auth/permissions");
-const { generateReceiptNumber } = require("../utils/generators");
+const { generateReceiptNumber, generateReference } = require("../utils/generators");
 const {
   divideMinorUnitsRoundHalfUp,
   formatMinorUnits,
@@ -10,10 +18,11 @@ const {
   toNumber,
 } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
-const { lockPolicyRow } = require("../utils/lock");
+const { lockPaymentAttemptRow, lockPolicyRow, lockScheduleRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 const { getConfigNumber } = require("./config.service");
+const razorpayService = require("./razorpay.service");
 
 const PAYMENT_INCLUDE = {
   policy: {
@@ -345,6 +354,723 @@ async function createPayment(actor, data, context = {}) {
   return serializePayment(hydrated);
 }
 
+async function settleVerifiedSchedulePayment(tx, opts) {
+  const {
+    policyId,
+    scheduleId,
+    attemptId = null,
+    existingPaymentId = null,
+    amountUnits,
+    currency = "INR",
+    transactionRef,
+    paymentMethod = "CARD",
+    isOffline = false,
+    actorId = null,
+    recordedById = null,
+    verifiedById = null,
+    signatureHash = null,
+    notes = null,
+    ipAddress = null,
+  } = opts;
+
+  if (String(currency).toUpperCase() !== "INR") {
+    throw new BadRequestError(`Unsupported currency '${currency}'. Only INR is accepted.`, null, "CURRENCY_MISMATCH");
+  }
+
+  // Strict consistent lock order across all writers prevents deadlocks:
+  // Policy -> PremiumSchedule -> PaymentAttempt
+  await lockPolicyRow(tx, policyId);
+  await lockScheduleRow(tx, scheduleId);
+  if (attemptId) await lockPaymentAttemptRow(tx, attemptId);
+
+  const policy = await tx.policy.findUnique({
+    where: { id: policyId },
+    select: { id: true, policyNumber: true, status: true, customerId: true },
+  });
+  if (!policy) throw new NotFoundError("Policy not found");
+  if (policy.status === "CANCELLED" || policy.status === "EXPIRED") {
+    throw new BadRequestError(`Cannot settle payment for a ${policy.status} policy`);
+  }
+  if (policy.status === "LAPSED") {
+    throw new BadRequestError(
+      "Policy is LAPSED. Complete Underwriter revival before accepting payment.",
+      null,
+      "POLICY_LAPSED"
+    );
+  }
+
+  const schedule = await tx.premiumSchedule.findUnique({
+    where: { id: scheduleId },
+    select: {
+      id: true,
+      policyId: true,
+      installmentNo: true,
+      billingPeriod: true,
+      amount: true,
+      dueDate: true,
+      status: true,
+      paidPaymentId: true,
+    },
+  });
+  if (!schedule || schedule.policyId !== policy.id) {
+    throw new NotFoundError("Premium schedule installment not found for this policy");
+  }
+
+  const expectedUnits = toMinorUnits(schedule.amount);
+  if (amountUnits !== expectedUnits) {
+    throw new BadRequestError(
+      `Payment amount (${formatMinorUnits(amountUnits)}) does not match installment due (${formatMinorUnits(expectedUnits)}). Partial or tampered payments are rejected.`,
+      null,
+      "AMOUNT_MISMATCH"
+    );
+  }
+
+  if (schedule.status === "PAID") {
+    return { alreadySettled: true, paymentId: schedule.paidPaymentId, policyActivated: false };
+  }
+
+  const now = new Date();
+  let paymentRowId = existingPaymentId;
+  if (existingPaymentId) {
+    await tx.premiumPayment.update({
+      where: { id: existingPaymentId },
+      data: {
+        scheduleId: schedule.id,
+        paymentStatus: "PAID",
+        transactionRef,
+        verifiedById: verifiedById || actorId,
+        verifiedAt: now,
+        notes: notes || undefined,
+      },
+      select: { id: true },
+    });
+  } else {
+    const createdPayment = await tx.premiumPayment.create({
+      data: {
+        policyId: policy.id,
+        scheduleId: schedule.id,
+        receiptNumber: generateReceiptNumber(),
+        billingPeriod: schedule.billingPeriod,
+        amount: formatMinorUnits(expectedUnits),
+        dueDate: schedule.dueDate,
+        paymentDate: now,
+        paymentStatus: "PAID",
+        paymentMethod,
+        transactionRef,
+        isOffline,
+        createdById: actorId,
+        recordedById,
+        verifiedById: verifiedById || actorId,
+        verifiedAt: now,
+        notes,
+      },
+      select: { id: true },
+    });
+    paymentRowId = createdPayment.id;
+  }
+
+  await tx.premiumSchedule.update({
+    where: { id: schedule.id },
+    data: {
+      status: "PAID",
+      paidPaymentId: paymentRowId,
+      paidAt: now,
+    },
+    select: { id: true },
+  });
+
+  if (attemptId) {
+    await tx.paymentAttempt.update({
+      where: { id: attemptId },
+      data: {
+        status: "PAID",
+        openScheduleId: null,
+        razorpayPaymentId: transactionRef,
+        razorpaySignatureHash: signatureHash,
+        paidAt: now,
+        verifiedAt: now,
+        paymentId: paymentRowId,
+      },
+      select: { id: true },
+    });
+  }
+
+  const customer = await tx.customer.findUnique({
+    where: { id: policy.customerId },
+    select: { userId: true, agentId: true },
+  });
+
+  if (customer?.agentId && tx.commission?.create) {
+    const existingComm = await tx.commission.findFirst({
+      where: { policyId: policy.id, paymentId: paymentRowId },
+      select: { id: true },
+    });
+    if (!existingComm) {
+      const rateBps = await getConfigNumber("agent.commission_rate_bps", 1000, tx);
+      const commissionUnits = divideMinorUnitsRoundHalfUp(
+        expectedUnits * BigInt(Math.round(rateBps)),
+        10000
+      );
+      if (commissionUnits > 0n) {
+        await tx.commission.create({
+          data: {
+            agentId: customer.agentId,
+            policyId: policy.id,
+            paymentId: paymentRowId,
+            rateBps: Math.round(rateBps),
+            amount: formatMinorUnits(commissionUnits),
+            status: "EARNED",
+          },
+        });
+      }
+    }
+  }
+
+  let policyActivated = false;
+  if (policy.status === "PENDING_PAYMENT" && schedule.installmentNo === 1) {
+    await tx.policy.update({
+      where: { id: policy.id },
+      data: { status: "ACTIVE", paymentConfirmedAt: now },
+      select: { id: true },
+    });
+    policyActivated = true;
+    await recordAudit(
+      {
+        actorId,
+        action: "POLICY_ACTIVATED",
+        entityType: "Policy",
+        entityId: policy.id,
+        metadata: {
+          policyNumber: policy.policyNumber,
+          paymentId: paymentRowId,
+          scheduleId: schedule.id,
+          source: isOffline ? "OFFLINE_VERIFIED" : "RAZORPAY_VERIFIED",
+        },
+        ipAddress,
+      },
+      tx
+    );
+  }
+
+  await recordAudit(
+    {
+      actorId,
+      action: isOffline ? "PAYMENT_OFFLINE_VERIFIED" : "PAYMENT_GATEWAY_SETTLED",
+      entityType: "PremiumPayment",
+      entityId: paymentRowId,
+      metadata: {
+        policyId: policy.id,
+        scheduleId: schedule.id,
+        billingPeriod: schedule.billingPeriod,
+        amount: formatMinorUnits(expectedUnits),
+        currency: "INR",
+        policyActivated,
+      },
+      ipAddress,
+    },
+    tx
+  );
+
+  if (customer?.userId) {
+    await createNotification(
+      {
+        userId: customer.userId,
+        type: "PAYMENT_RECEIVED",
+        title: policyActivated ? "Payment Verified — Policy Active" : "Payment Verified",
+        message: policyActivated
+          ? `Payment for ${policy.policyNumber} (${schedule.billingPeriod}) is verified. Your policy is now ACTIVE.`
+          : `Payment for ${policy.policyNumber} (${schedule.billingPeriod}) is verified.`,
+        entityType: "PremiumPayment",
+        entityId: paymentRowId,
+      },
+      tx
+    );
+  }
+
+  return { alreadySettled: false, paymentId: paymentRowId, policyActivated };
+}
+
+async function createRazorpayOrder(actor, data, context = {}) {
+  razorpayService.assertRazorpayEnabled();
+  const now = new Date();
+
+  const prepared = await prisma.$transaction(async (tx) => {
+    const schedule = await tx.premiumSchedule.findUnique({
+      where: { id: data.scheduleId },
+      select: {
+        id: true,
+        policyId: true,
+        installmentNo: true,
+        billingPeriod: true,
+        amount: true,
+        status: true,
+      },
+    });
+    if (!schedule) throw new NotFoundError("Premium schedule installment not found");
+
+    await lockPolicyRow(tx, schedule.policyId);
+    await lockScheduleRow(tx, schedule.id);
+
+    const policy = await tx.policy.findUnique({
+      where: { id: schedule.policyId },
+      select: { id: true, policyNumber: true, status: true, customerId: true },
+    });
+    const customer = await tx.customer.findUnique({
+      where: { id: policy.customerId },
+      select: { id: true, userId: true, agentId: true },
+    });
+    assertCustomerAccess(actor, customer);
+
+    if (policy.status === "LAPSED") {
+      throw new BadRequestError(
+        "Policy is LAPSED. Complete Underwriter revival before paying online.",
+        null,
+        "POLICY_LAPSED"
+      );
+    }
+    if (policy.status !== "ACTIVE" && policy.status !== "PENDING_PAYMENT") {
+      throw new BadRequestError(`Policy in status '${policy.status}' cannot accept payments`);
+    }
+    if (schedule.status === "PAID") {
+      throw new ConflictError("This installment is already paid", "PERIOD_ALREADY_PAID");
+    }
+    if (schedule.status !== "DUE" && schedule.status !== "GRACE") {
+      throw new BadRequestError(
+        `Only the current DUE or GRACE installment may be paid online (status: ${schedule.status})`,
+        null,
+        "INSTALLMENT_NOT_DUE"
+      );
+    }
+
+    const earlierUnpaid = await tx.premiumSchedule.findFirst({
+      where: {
+        policyId: policy.id,
+        status: { not: "PAID" },
+        installmentNo: { lt: schedule.installmentNo },
+      },
+      select: { id: true, installmentNo: true },
+    });
+    if (earlierUnpaid) {
+      throw new BadRequestError(
+        `Installment #${earlierUnpaid.installmentNo} must be paid before installment #${schedule.installmentNo}`,
+        null,
+        "EARLIER_INSTALLMENT_UNPAID"
+      );
+    }
+
+    // Expire any stale open attempt so a retry is never blocked.
+    await tx.paymentAttempt.updateMany({
+      where: {
+        scheduleId: schedule.id,
+        status: { in: ["CREATED", "PENDING"] },
+        expiresAt: { lte: now },
+      },
+      data: {
+        status: "EXPIRED",
+        openScheduleId: null,
+        failureReason: "Order expired before completion",
+      },
+    });
+
+    const openExisting = await tx.paymentAttempt.findUnique({
+      where: { openScheduleId: schedule.id },
+      select: { id: true, attemptNumber: true },
+    });
+    if (openExisting) {
+      throw new ConflictError(
+        `An open payment attempt (${openExisting.attemptNumber}) already exists for this installment`,
+        "OPEN_ATTEMPT_EXISTS"
+      );
+    }
+
+    const ttlMinutes = await getConfigNumber("payment.order_ttl_minutes", 30, tx);
+    const expiresAt = new Date(now.getTime() + ttlMinutes * 60 * 1000);
+    const amountUnits = toMinorUnits(schedule.amount);
+    const attemptNumber = generateReference("ATT");
+
+    const attempt = await tx.paymentAttempt.create({
+      data: {
+        attemptNumber,
+        policyId: policy.id,
+        scheduleId: schedule.id,
+        openScheduleId: schedule.id,
+        createdById: actor.id,
+        gateway: "RAZORPAY",
+        status: "CREATED",
+        amount: formatMinorUnits(amountUnits),
+        currency: "INR",
+        receiptRef: attemptNumber,
+        expiresAt,
+      },
+      select: { id: true, attemptNumber: true, amount: true, currency: true, receiptRef: true, expiresAt: true },
+    });
+
+    return {
+      attempt,
+      amountPaise: Number(amountUnits),
+      policyNumber: policy.policyNumber,
+      billingPeriod: schedule.billingPeriod,
+    };
+  });
+
+  let order;
+  try {
+    order = await razorpayService.createGatewayOrder({
+      amountPaise: prepared.amountPaise,
+      currency: "INR",
+      receipt: prepared.attempt.receiptRef,
+      notes: {
+        policyNumber: prepared.policyNumber,
+        billingPeriod: prepared.billingPeriod,
+        attemptNumber: prepared.attempt.attemptNumber,
+      },
+    });
+  } catch (err) {
+    // Release openScheduleId cleanly so a gateway outage never blocks retries.
+    await prisma.paymentAttempt.update({
+      where: { id: prepared.attempt.id },
+      data: {
+        status: "FAILED",
+        openScheduleId: null,
+        failureReason: err.message || "Gateway order creation failed",
+      },
+    });
+    throw err;
+  }
+
+  const updated = await prisma.paymentAttempt.update({
+    where: { id: prepared.attempt.id },
+    data: { status: "PENDING", razorpayOrderId: order.id },
+  });
+
+  await recordAudit({
+    actorId: actor.id,
+    action: "PAYMENT_ORDER_CREATED",
+    entityType: "PaymentAttempt",
+    entityId: updated.id,
+    metadata: {
+      attemptNumber: updated.attemptNumber,
+      razorpayOrderId: order.id,
+      amount: formatMinorUnits(toMinorUnits(updated.amount)),
+      currency: "INR",
+    },
+    ipAddress: context.ipAddress,
+  });
+
+  const gateway = razorpayService.getPublicGatewayStatus();
+  return {
+    attemptId: updated.id,
+    attemptNumber: updated.attemptNumber,
+    razorpayOrderId: order.id,
+    amount: toNumber(updated.amount),
+    amountPaise: prepared.amountPaise,
+    currency: "INR",
+    expiresAt: updated.expiresAt,
+    keyId: gateway.keyId,
+  };
+}
+
+async function verifyRazorpayCallback(actor, data, context = {}) {
+  const valid = razorpayService.verifyCheckoutSignature(
+    data.razorpayOrderId,
+    data.razorpayPaymentId,
+    data.razorpaySignature
+  );
+  if (!valid) {
+    throw new UnauthorizedError("Invalid Razorpay payment signature", "INVALID_PAYMENT_SIGNATURE");
+  }
+
+  const sigHash = crypto.createHash("sha256").update(data.razorpaySignature).digest("hex");
+  const now = new Date();
+
+  const settled = await prisma.$transaction(async (tx) => {
+    const attempt = await tx.paymentAttempt.findUnique({
+      where: { razorpayOrderId: data.razorpayOrderId },
+      select: {
+        id: true,
+        policyId: true,
+        scheduleId: true,
+        amount: true,
+        currency: true,
+        status: true,
+        expiresAt: true,
+        paymentId: true,
+      },
+    });
+    if (!attempt) throw new NotFoundError("Payment order not found");
+
+    const policy = await tx.policy.findUnique({
+      where: { id: attempt.policyId },
+      select: { customerId: true },
+    });
+    const customer = await tx.customer.findUnique({
+      where: { id: policy.customerId },
+      select: { userId: true, agentId: true },
+    });
+    assertCustomerAccess(actor, customer);
+
+    if (attempt.status === "PAID") {
+      return { alreadySettled: true, paymentId: attempt.paymentId, policyActivated: false };
+    }
+    if (attempt.status === "EXPIRED" || new Date(attempt.expiresAt) <= now) {
+      await tx.paymentAttempt.update({
+        where: { id: attempt.id },
+        data: { status: "EXPIRED", openScheduleId: null, failureReason: "Order expired" },
+      });
+      return { error: new BadRequestError("Payment order has expired. Please start a new payment.", null, "ORDER_EXPIRED") };
+    }
+
+    return settleVerifiedSchedulePayment(tx, {
+      policyId: attempt.policyId,
+      scheduleId: attempt.scheduleId,
+      attemptId: attempt.id,
+      amountUnits: toMinorUnits(attempt.amount),
+      currency: attempt.currency,
+      transactionRef: data.razorpayPaymentId,
+      paymentMethod: "CARD",
+      isOffline: false,
+      actorId: actor.id,
+      signatureHash: sigHash,
+      ipAddress: context.ipAddress,
+    });
+  });
+
+  if (settled.error) {
+    throw settled.error;
+  }
+
+  const payment = await prisma.premiumPayment.findUnique({
+    where: { id: settled.paymentId },
+    include: PAYMENT_INCLUDE,
+  });
+  return { ...settled, payment: serializePayment(payment) };
+}
+
+async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context = {}) {
+  const sigValid = razorpayService.verifyWebhookSignature(rawBodyBuffer, signature);
+  if (!sigValid) {
+    throw new UnauthorizedError("Invalid webhook signature", "INVALID_WEBHOOK_SIGNATURE");
+  }
+
+  // Store SHA-256 hash only — never store or log raw webhook bodies with personal data.
+  const payloadHash = crypto.createHash("sha256").update(rawBodyBuffer).digest("hex");
+  let payload;
+  try {
+    payload = JSON.parse(rawBodyBuffer.toString("utf8"));
+  } catch {
+    throw new BadRequestError("Invalid webhook JSON payload");
+  }
+
+  const eventType = String(payload?.event || "unknown");
+  const entity = payload?.payload?.payment?.entity || payload?.payload?.order?.entity || {};
+  const refundEntity = payload?.payload?.refund?.entity || null;
+  const orderId = entity.order_id || payload?.payload?.order?.entity?.id || null;
+  const paymentRef = entity.id || refundEntity?.payment_id || null;
+
+  try {
+    await prisma.webhookEvent.create({
+      data: {
+        provider: "RAZORPAY",
+        eventId,
+        eventType,
+        payloadHash,
+        status: "RECEIVED",
+        orderId,
+        paymentId: paymentRef,
+      },
+    });
+  } catch (err) {
+    if (err?.code === "P2002") {
+      return { duplicate: true, eventId, status: "IGNORED_DUPLICATE" };
+    }
+    throw err;
+  }
+
+  const markEvent = async (status, note) => {
+    await prisma.webhookEvent.update({
+      where: { eventId },
+      data: { status, note: note || null, processedAt: new Date() },
+    });
+  };
+
+  if (eventType === "payment.captured" || eventType === "order.paid") {
+    if (!orderId) {
+      await markEvent("FAILED", "Missing order_id in event");
+      throw new BadRequestError("Webhook event missing order_id");
+    }
+
+    const now = new Date();
+    const result = await prisma.$transaction(async (tx) => {
+      const attempt = await tx.paymentAttempt.findUnique({
+        where: { razorpayOrderId: orderId },
+        select: {
+          id: true,
+          policyId: true,
+          scheduleId: true,
+          amount: true,
+          currency: true,
+          status: true,
+          expiresAt: true,
+          paymentId: true,
+        },
+      });
+      if (!attempt) {
+        return { error: new NotFoundError("Order not found for webhook"), note: "Unknown order_id" };
+      }
+
+      if (attempt.status === "PAID") {
+        return { alreadySettled: true, paymentId: attempt.paymentId, policyActivated: false, note: "Already PAID" };
+      }
+      if (attempt.status === "EXPIRED" || new Date(attempt.expiresAt) <= now) {
+        await tx.paymentAttempt.update({
+          where: { id: attempt.id },
+          data: { status: "EXPIRED", openScheduleId: null, failureReason: "Webhook arrived after order expiry" },
+        });
+        return { error: new BadRequestError("Order expired", null, "ORDER_EXPIRED"), note: "Order expired" };
+      }
+
+      const webhookCurrency = String(entity.currency || "").toUpperCase();
+      if (webhookCurrency !== "INR" || webhookCurrency !== attempt.currency.toUpperCase()) {
+        return {
+          error: new BadRequestError("Currency mismatch", null, "CURRENCY_MISMATCH"),
+          note: `Currency mismatch: ${webhookCurrency}`,
+        };
+      }
+
+      const webhookPaise = BigInt(Math.round(Number(entity.amount)));
+      const expectedPaise = toMinorUnits(attempt.amount);
+      if (!Number.isFinite(Number(entity.amount)) || webhookPaise !== expectedPaise) {
+        return {
+          error: new BadRequestError("Amount mismatch", null, "AMOUNT_MISMATCH"),
+          note: `Amount mismatch: expected ${expectedPaise}, got ${webhookPaise}`,
+        };
+      }
+
+      const settled = await settleVerifiedSchedulePayment(tx, {
+        policyId: attempt.policyId,
+        scheduleId: attempt.scheduleId,
+        attemptId: attempt.id,
+        amountUnits: webhookPaise,
+        currency: webhookCurrency,
+        transactionRef: paymentRef || orderId,
+        paymentMethod: "CARD",
+        isOffline: false,
+        actorId: null,
+        ipAddress: context.ipAddress,
+      });
+      return { ...settled, note: "Settled" };
+    });
+
+    if (result.error) {
+      await markEvent("FAILED", result.note);
+      throw result.error;
+    }
+    await markEvent("PROCESSED", result.note);
+    return { duplicate: false, eventId, status: "PROCESSED", ...result };
+  }
+
+  if (eventType === "payment.failed") {
+    if (!orderId) {
+      await markEvent("IGNORED", "payment.failed missing order_id");
+      return { duplicate: false, eventId, status: "IGNORED" };
+    }
+    const attempt = await prisma.paymentAttempt.findUnique({
+      where: { razorpayOrderId: orderId },
+      select: { id: true, status: true },
+    });
+    if (!attempt) {
+      await markEvent("IGNORED", "Unknown order_id");
+      return { duplicate: false, eventId, status: "IGNORED" };
+    }
+    // Out-of-order safety: never downgrade a PAID attempt.
+    if (attempt.status === "PAID") {
+      await markEvent("IGNORED", "Ignored out-of-order payment.failed for already PAID attempt");
+      return { duplicate: false, eventId, status: "IGNORED", reason: "OUT_OF_ORDER_IGNORED" };
+    }
+    await prisma.paymentAttempt.update({
+      where: { id: attempt.id },
+      data: {
+        status: "FAILED",
+        openScheduleId: null,
+        failureReason: String(entity.error_description || "Payment failed at gateway").slice(0, 300),
+      },
+    });
+    await markEvent("PROCESSED", "Marked FAILED");
+    return { duplicate: false, eventId, status: "PROCESSED", attemptStatus: "FAILED" };
+  }
+
+  if (eventType === "refund.processed" && refundEntity?.payment_id) {
+    const payment = await prisma.premiumPayment.findFirst({
+      where: { transactionRef: refundEntity.payment_id },
+      select: { id: true, amount: true, refundedAmount: true },
+    });
+    if (payment) {
+      const refUnits = BigInt(Math.round(Number(refundEntity.amount || 0)));
+      const maxUnits = toMinorUnits(payment.amount);
+      const nextUnits = refUnits > maxUnits ? maxUnits : refUnits;
+      await prisma.premiumPayment.update({
+        where: { id: payment.id },
+        data: {
+          refundedAmount: formatMinorUnits(nextUnits),
+          refundRef: refundEntity.id || payment.id.toString(),
+          refundedAt: new Date(),
+        },
+      });
+      await markEvent("PROCESSED", "Refund synchronized");
+      return { duplicate: false, eventId, status: "PROCESSED", refunded: true };
+    }
+  }
+
+  await markEvent("IGNORED", `Unhandled event type: ${eventType}`);
+  return { duplicate: false, eventId, status: "IGNORED" };
+}
+
+async function listPaymentAttempts(user, query = {}) {
+  const { page, limit, skip } = parsePagination(query, { limit: 20 });
+  const where = {};
+  if (user.role === "CUSTOMER") {
+    where.policy = { customer: { userId: user.id } };
+  } else if (user.role === "AGENT") {
+    where.policy = { customer: { agentId: user.id } };
+  }
+  if (query.policyId) where.policyId = Number(query.policyId);
+  if (query.status) where.status = query.status;
+
+  const [rows, total] = await Promise.all([
+    prisma.paymentAttempt.findMany({
+      where,
+      skip,
+      take: limit,
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true,
+        attemptNumber: true,
+        policyId: true,
+        scheduleId: true,
+        gateway: true,
+        status: true,
+        amount: true,
+        currency: true,
+        razorpayOrderId: true,
+        razorpayPaymentId: true,
+        failureReason: true,
+        expiresAt: true,
+        paidAt: true,
+        paymentId: true,
+        createdAt: true,
+      },
+    }),
+    prisma.paymentAttempt.count({ where }),
+  ]);
+
+  return buildPaginatedResponse(
+    rows.map((r) => ({ ...r, amount: toNumber(r.amount) })),
+    total,
+    page,
+    limit
+  );
+}
+
 async function recordOfflinePayment(actor, data, context = {}) {
   if (!hasPermission(actor.role, "payment:record_offline")) {
     throw new ForbiddenError("Only FINANCE can record offline payments");
@@ -368,7 +1094,12 @@ async function recordOfflinePayment(actor, data, context = {}) {
       },
     });
     if (!policy) throw new NotFoundError("Policy not found");
-    assertPolicyActiveByDate(policy, now);
+    if (policy.status === "LAPSED") {
+      throw new BadRequestError("Lapsed policy must go through Underwriter revival first", null, "POLICY_LAPSED");
+    }
+    if (policy.status !== "PENDING_PAYMENT") {
+      assertPolicyActiveByDate(policy, now);
+    }
 
     const proofDoc = await tx.document.findUnique({
       where: { id: data.proofDocumentId },
@@ -378,8 +1109,26 @@ async function recordOfflinePayment(actor, data, context = {}) {
       throw new BadRequestError("Proof document must exist and belong to this policyholder");
     }
 
-    const billingPeriod = data.billingPeriod || deriveBillingPeriod(policy.billingCycle, now);
-    assertBillingPeriodInPolicyTerm(billingPeriod, policy);
+    let schedule = null;
+    if (data.scheduleId) {
+      schedule = await tx.premiumSchedule.findUnique({
+        where: { id: data.scheduleId },
+        select: { id: true, policyId: true, billingPeriod: true, amount: true, status: true, dueDate: true },
+      });
+      if (!schedule || schedule.policyId !== policy.id) {
+        throw new BadRequestError("Schedule installment does not belong to this policy");
+      }
+      if (schedule.status === "PAID") {
+        throw new ConflictError(`Installment ${schedule.billingPeriod} is already paid`, "PERIOD_ALREADY_PAID");
+      }
+    }
+
+    const billingPeriod = schedule
+      ? schedule.billingPeriod
+      : data.billingPeriod || deriveBillingPeriod(policy.billingCycle, now);
+    if (!schedule) {
+      assertBillingPeriodInPolicyTerm(billingPeriod, policy);
+    }
 
     const existingForPeriod = await tx.premiumPayment.findFirst({
       where: { policyId: policy.id, billingPeriod },
@@ -394,14 +1143,17 @@ async function recordOfflinePayment(actor, data, context = {}) {
       );
     }
 
-    const serverAmount = computeInstallmentAmountString(policy);
+    const serverAmount = schedule
+      ? formatMinorUnits(toMinorUnits(schedule.amount))
+      : computeInstallmentAmountString(policy);
     const created = await tx.premiumPayment.create({
       data: {
         policyId: policy.id,
+        scheduleId: schedule ? schedule.id : null,
         receiptNumber: generateReceiptNumber(),
         billingPeriod,
         amount: serverAmount,
-        dueDate: computeDefaultDueDate(now),
+        dueDate: schedule ? schedule.dueDate : computeDefaultDueDate(now),
         paymentDate: now,
         paymentStatus: "PENDING",
         paymentMethod: data.paymentMethod,
@@ -455,6 +1207,7 @@ async function verifyOfflinePayment(actor, id, data = {}, context = {}) {
         id: true,
         receiptNumber: true,
         policyId: true,
+        scheduleId: true,
         amount: true,
         isOffline: true,
         paymentStatus: true,
@@ -462,6 +1215,7 @@ async function verifyOfflinePayment(actor, id, data = {}, context = {}) {
         proofDocumentId: true,
         recordedById: true,
         createdById: true,
+        paymentMethod: true,
         notes: true,
       },
     });
@@ -481,6 +1235,26 @@ async function verifyOfflinePayment(actor, id, data = {}, context = {}) {
 
     assertNotSelfApproval(actor.id, existing.recordedById, "an offline payment you recorded");
     assertNotSelfApproval(actor.id, existing.createdById, "a payment you created");
+
+    // If tied to a PremiumSchedule row, activate/settle through the exact same unified path.
+    if (existing.scheduleId) {
+      await settleVerifiedSchedulePayment(tx, {
+        policyId: existing.policyId,
+        scheduleId: existing.scheduleId,
+        existingPaymentId: existing.id,
+        amountUnits: toMinorUnits(existing.amount),
+        currency: "INR",
+        transactionRef: existing.transactionRef,
+        paymentMethod: existing.paymentMethod,
+        isOffline: true,
+        actorId: actor.id,
+        recordedById: existing.recordedById,
+        verifiedById: actor.id,
+        notes: data.notes ? `${existing.notes || ""}\nVerified: ${data.notes}`.trim() : existing.notes,
+        ipAddress: context.ipAddress,
+      });
+      return;
+    }
 
     const policy = await tx.policy.findUnique({
       where: { id: existing.policyId },
@@ -677,6 +1451,11 @@ module.exports = {
   listPayments,
   getPaymentById,
   createPayment,
+  settleVerifiedSchedulePayment,
+  createRazorpayOrder,
+  verifyRazorpayCallback,
+  processRazorpayWebhook,
+  listPaymentAttempts,
   recordOfflinePayment,
   verifyOfflinePayment,
   refundPayment,

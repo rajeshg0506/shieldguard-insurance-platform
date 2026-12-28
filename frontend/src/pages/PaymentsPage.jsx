@@ -21,6 +21,7 @@ export default function PaymentsPage() {
   const canExport = ["ADMIN", "AGENT", "FINANCE"].includes(user?.role);
 
   const [data, setData] = useState({ items: [], pagination: null });
+  const [gatewayStatus, setGatewayStatus] = useState(null);
   const [policies, setPolicies] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -67,17 +68,19 @@ export default function PaymentsPage() {
         search: filters.search,
         paymentStatus: filters.paymentStatus,
       }),
+      api.get("/payments/gateway-status"),
     ];
     if (canRequestPayment || isFinance) {
-      reqs.push(api.get("/policies", { status: "ACTIVE", limit: 100 }));
+      reqs.push(api.get("/policies", { limit: 100 }));
     }
     if (isFinance) {
       reqs.push(api.get("/documents", { limit: 100 }));
     }
     Promise.all(reqs)
-      .then(([res, pRes, dRes]) => {
+      .then(([res, gwRes, pRes, dRes]) => {
         if (cancelled) return;
         setData(res.data);
+        setGatewayStatus(gwRes?.data || null);
         if (pRes) setPolicies(pRes.data?.items || []);
         if (dRes) setDocuments(dRes.data?.items || []);
       })
@@ -257,9 +260,10 @@ export default function PaymentsPage() {
 
       <div className="alert-banner">
         <span>
-          <strong>Online payment coming soon.</strong> Standard requests remain <strong>PENDING</strong>{" "}
-          at the server-calculated installment amount. Offline cheque/bank payments require one Finance
-          user to record and a <strong>different</strong> Finance user to verify.
+          <strong>{gatewayStatus?.onlinePaymentsEnabled ? "Razorpay TEST mode active." : "Online payments disabled."}</strong>{" "}
+          {gatewayStatus?.message || "Configure Razorpay TEST keys in .env to enable online orders."} Offline cheque/bank
+          payments require one Finance user to record and a <strong>different</strong> Finance user to verify.
+          Receipts are issued only for <strong>PAID</strong> records.
         </span>
       </div>
 
@@ -387,9 +391,15 @@ export default function PaymentsPage() {
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
+                            disabled={pay.paymentStatus !== "PAID"}
+                            title={
+                              pay.paymentStatus === "PAID"
+                                ? "Download verified receipt PDF"
+                                : "Receipts are issued only for PAID payments"
+                            }
                             onClick={() => handleDownloadPdf(pay)}
                           >
-                            PDF
+                            {pay.paymentStatus === "PAID" ? "Receipt PDF" : "Unpaid"}
                           </button>
                         </div>
                       </td>

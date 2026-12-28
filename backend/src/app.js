@@ -8,6 +8,7 @@ const routes = require("./routes");
 const { requestIdMiddleware } = require("./middleware/requestId.middleware");
 const { createApiLimiter } = require("./middleware/rateLimit.middleware");
 const { notFoundHandler, errorHandler } = require("./middleware/error.middleware");
+const webhookController = require("./controllers/webhook.controller");
 
 function createApp() {
   const app = express();
@@ -51,6 +52,13 @@ function createApp() {
   if (process.env.NODE_ENV !== "test") {
     app.use(morgan(":method :url :status :res[content-length] - :response-time ms"));
   }
+
+  // Mount Razorpay webhook strictly BEFORE express.json() so HMAC verifies the untouched raw body.
+  app.post(
+    "/api/webhooks/razorpay",
+    express.raw({ type: "application/json", limit: "256kb" }),
+    webhookController.handleRazorpayWebhook
+  );
 
   app.use(express.json({ limit: "1mb" }));
   app.use(express.urlencoded({ extended: true, limit: "1mb" }));

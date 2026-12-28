@@ -24,8 +24,11 @@ Status legend: **Done** | **Partial** | **Planned (Phase X)**
 | Authorization | Isolated role dashboard APIs & React 403 guards | **Done (Phase 3)** | Exact key sets verified on real PostgreSQL; cross-role returns `403` |
 | Configuration | Typed min/max/TTL validation + audit logging on `SystemConfig` | **Done (Phase 3)** | `CONFIG_RULES` in `config.service.js` |
 | Authorization | Proposal approver != Policy issuer (different UNDERWRITER) | **Done (Phase 4A)** | `Policy.proposalId`, `assertNotSelfApproval` on both creator and reviewer |
-| Authorization | KYC maker-checker (`actor != submittedById`) & masked ID | **Done (Phase 4A)** | Proposal approval & policy issuance require `KYC VERIFIED` |
-| Data Integrity | Policy starts `PENDING_PAYMENT`, never `ACTIVE` without payment | **Done (Phase 4A)** | Exact `BigInt` pricing, per-product GST, `PremiumSchedule` |
+| Authorization | KYC maker-checker (`actor != submittedById`), masked ID + keyed HMAC | **Done (Phase 4A / 4B)** | Full number discarded immediately; duplicate PAN/ID blocked via `documentNumberHmac` |
+| Data Integrity | Policy starts `PENDING_PAYMENT`, activates only on verified payment | **Done (Phase 4A / 4B)** | Unified `settleVerifiedSchedulePayment` for Razorpay & two-person offline |
+| Payments | `PaymentAttempt` tied to `PremiumSchedule`, one open attempt (`openScheduleId UNIQUE`) | **Done (Phase 4B)** | Failed/expired attempts release slot; partial/tampered/wrong-currency rejected |
+| Payments | Razorpay TEST raw-body HMAC webhook + `timingSafeEqual` + event-ID idempotency | **Done (Phase 4B)** | SHA-256 hash stored only (no PII body); live keys blocked; disabled until keys set |
+| Payments | Receipts only for `PAID` + daily reconciliation mismatch alerts | **Done (Phase 4B)** | `RECEIPT_NOT_AVAILABLE` for unpaid; `ReconciliationRun` / `ReconciliationMismatch` |
 | Data Integrity | Server-priced `PENDING` payments, no `/pay`, DB unique `(policyId, billingPeriod)` | **Done (Phase 1)** | Verified under parallel load on real PostgreSQL |
 | Data Integrity | Fail-closed row lock helper (`lockPolicyRow`) | **Done (Step 0)** | Throws outside `test` if `$queryRaw` missing |
 | Data Integrity | Flat `$transaction` bodies with post-commit hydration (no `pg@9` concurrent client query warning) | **Done (Phase 3)** | `policy`, `customer`, `proposal`, `claim`, `payment`, `config` services |

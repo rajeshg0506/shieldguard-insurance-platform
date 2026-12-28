@@ -368,7 +368,7 @@ async function getClaimsOfficerDashboard(user) {
 }
 
 async function getFinanceDashboard(user) {
-  const [paidPayments, pendingOffline, approvedClaims, unreadNotifications] = await Promise.all([
+  const [paidPayments, pendingOffline, approvedClaims, openMismatches, unreadNotifications] = await Promise.all([
     prisma.premiumPayment.findMany({
       where: { paymentStatus: "PAID" },
       select: {
@@ -409,6 +409,12 @@ async function getFinanceDashboard(user) {
         policy: { select: { policyNumber: true, customer: { select: { user: { select: { name: true } } } } } },
       },
     }),
+    prisma.reconciliationMismatch.findMany({
+      where: { status: "OPEN" },
+      orderBy: { createdAt: "desc" },
+      take: 20,
+      select: { id: true, entityType: true, entityId: true, reason: true, expectedAmount: true, actualAmount: true, createdAt: true },
+    }),
     prisma.notification.count({ where: { userId: user.id, isRead: false } }),
   ]);
 
@@ -435,6 +441,16 @@ async function getFinanceDashboard(user) {
         });
       }
     }
+  }
+
+  for (const m of openMismatches) {
+    reconciliationMismatches.push({
+      id: `rec-${m.id}`,
+      receiptNumber: `${m.entityType} #${m.entityId}`,
+      amount: toNumber(m.expectedAmount ?? m.actualAmount ?? 0),
+      reason: m.reason,
+      source: "DAILY_RECONCILIATION",
+    });
   }
 
   return {

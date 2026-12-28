@@ -119,6 +119,8 @@ const ROLE_PERMISSIONS = Object.freeze({
     "payment:verify_offline",
     "payment:refund",
     "payment:reconcile",
+    "reconciliation:read",
+    "reconciliation:run",
     "commission:read",
     "document:read",
     "document:upload",

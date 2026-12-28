@@ -1,12 +1,27 @@
+const crypto = require("crypto");
 const prisma = require("../config/prisma");
-const { BadRequestError, NotFoundError } = require("../utils/errors");
+const { getEnv } = require("../config/env");
+const { BadRequestError, ConflictError, NotFoundError } = require("../utils/errors");
 const { assertCustomerAccess } = require("../utils/access");
 const { assertNotSelfApproval } = require("../auth/permissions");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 
-const KYC_INCLUDE = {
+const KYC_SELECT = {
+  id: true,
+  customerId: true,
+  documentType: true,
+  documentNumberMasked: true,
+  documentId: true,
+  status: true,
+  submittedById: true,
+  submittedAt: true,
+  verifiedById: true,
+  verifiedAt: true,
+  rejectionReason: true,
+  createdAt: true,
+  updatedAt: true,
   customer: {
     include: { user: { select: { id: true, name: true, email: true } } },
   },
@@ -15,9 +30,31 @@ const KYC_INCLUDE = {
   verifiedBy: { select: { id: true, name: true, role: true } },
 };
 
-// Mask immediately before persistence in Phase 4A; AES-256-GCM encrypted vault lands in Phase 5.
+function getKycHmacKey() {
+  const env = getEnv();
+  if (env.KYC_HMAC_KEY && env.KYC_HMAC_KEY.length >= 16) {
+    return env.KYC_HMAC_KEY;
+  }
+  // Domain-separated subkey derived from JWT_SECRET when dedicated KYC_HMAC_KEY is not yet set.
+  return crypto.createHmac("sha256", env.JWT_SECRET).update("shieldguard:kyc-hmac-key:v1").digest();
+}
+
+function normalizeDocumentNumber(rawNumber) {
+  return String(rawNumber || "").replace(/[\s-]+/g, "").toUpperCase();
+}
+
+// Keyed HMAC-SHA256 for duplicate identity detection without storing the full document number.
+function computeDocumentNumberHmac(docType, rawNumber) {
+  const normalized = normalizeDocumentNumber(rawNumber);
+  return crypto
+    .createHmac("sha256", getKycHmacKey())
+    .update(`${String(docType).toUpperCase()}:${normalized}`)
+    .digest("hex");
+}
+
+// Full document number is discarded immediately; only masked value + keyed HMAC are stored.
 function maskDocumentNumber(docType, rawNumber) {
-  const cleaned = String(rawNumber || "").replace(/[\s-]+/g, "").toUpperCase();
+  const cleaned = normalizeDocumentNumber(rawNumber);
   if (cleaned.length <= 4) return "XXXX";
   const last4 = cleaned.slice(-4);
   if (docType === "AADHAAR") return `XXXX-XXXX-${last4}`;
@@ -43,7 +80,7 @@ async function listKycRecords(user, query = {}) {
       skip,
       take: limit,
       orderBy: { updatedAt: "desc" },
-      include: KYC_INCLUDE,
+      select: KYC_SELECT,
     }),
     prisma.kycRecord.count({ where }),
   ]);
@@ -61,7 +98,7 @@ async function getCustomerKyc(user, customerId) {
 
   const record = await prisma.kycRecord.findUnique({
     where: { customerId },
-    include: KYC_INCLUDE,
+    select: KYC_SELECT,
   });
   return record || { customerId, status: "PENDING" };
 }
@@ -73,6 +110,7 @@ async function submitKyc(actor, data, context = {}) {
   }
 
   const masked = maskDocumentNumber(data.documentType, data.documentNumber);
+  const hmac = computeDocumentNumberHmac(data.documentType, data.documentNumber);
 
   const kycId = await prisma.$transaction(async (tx) => {
     const customer = await tx.customer.findUnique({
@@ -92,6 +130,21 @@ async function submitKyc(actor, data, context = {}) {
       }
     }
 
+    const duplicate = await tx.kycRecord.findFirst({
+      where: {
+        documentType: data.documentType,
+        documentNumberHmac: hmac,
+        customerId: { not: customerId },
+      },
+      select: { id: true },
+    });
+    if (duplicate) {
+      throw new ConflictError(
+        "This identity document is already registered to another customer",
+        "DUPLICATE_KYC_DOCUMENT"
+      );
+    }
+
     const existing = await tx.kycRecord.findUnique({
       where: { customerId },
       select: { id: true, status: true },
@@ -106,6 +159,7 @@ async function submitKyc(actor, data, context = {}) {
           data: {
             documentType: data.documentType,
             documentNumberMasked: masked,
+            documentNumberHmac: hmac,
             documentId: data.documentId || null,
             status: "SUBMITTED",
             submittedById: actor.id,
@@ -121,6 +175,7 @@ async function submitKyc(actor, data, context = {}) {
             customerId,
             documentType: data.documentType,
             documentNumberMasked: masked,
+            documentNumberHmac: hmac,
             documentId: data.documentId || null,
             status: "SUBMITTED",
             submittedById: actor.id,
@@ -144,7 +199,7 @@ async function submitKyc(actor, data, context = {}) {
     return saved.id;
   });
 
-  return prisma.kycRecord.findUnique({ where: { id: kycId }, include: KYC_INCLUDE });
+  return prisma.kycRecord.findUnique({ where: { id: kycId }, select: KYC_SELECT });
 }
 
 async function reviewKyc(actor, id, data, context = {}) {
@@ -158,7 +213,6 @@ async function reviewKyc(actor, id, data, context = {}) {
       throw new BadRequestError(`Only SUBMITTED KYC records can be reviewed (current: ${existing.status})`);
     }
 
-    // Maker-checker: nobody may verify their own KYC submission.
     assertNotSelfApproval(actor.id, existing.submittedById, "this KYC submission");
 
     const now = new Date();
@@ -208,11 +262,12 @@ async function reviewKyc(actor, id, data, context = {}) {
     }
   });
 
-  return prisma.kycRecord.findUnique({ where: { id }, include: KYC_INCLUDE });
+  return prisma.kycRecord.findUnique({ where: { id }, select: KYC_SELECT });
 }
 
 module.exports = {
   maskDocumentNumber,
+  computeDocumentNumberHmac,
   listKycRecords,
   getCustomerKyc,
   submitKyc,

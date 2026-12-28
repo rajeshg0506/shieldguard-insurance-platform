@@ -462,5 +462,158 @@ describe("Phase 4A real-PostgreSQL workflows & Check #1 separation", { skip: !TE
     });
     assert.equal(reviveRes.status, 200);
     assert.equal((await reviveRes.json()).data.status, "PENDING_PAYMENT");
+
+    // 8. 4A Follow-up: Revival AFTER the revival window is rejected
+    await prisma.policy.update({
+      where: { id: policy.id },
+      data: {
+        status: "LAPSED",
+        lapsedAt: new Date(Date.now() - 200 * 24 * 60 * 60 * 1000),
+      },
+    });
+    const lateRevive = await api(`/api/policies/${policy.id}/revive`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokens.uw2}` },
+      body: JSON.stringify({ notes: "Attempted revival past window" }),
+    });
+    assert.equal(lateRevive.status, 400);
+    assert.match((await lateRevive.json()).message, /window.*expired/i);
+
+    // 9. 4A Follow-up: Expired quote & cross-customer quote rejected
+    const expQuote = await prisma.quote.create({
+      data: {
+        quoteNumber: `QTE-EXP-${Date.now()}`,
+        customerId: custA.id,
+        planId: healthPlan.id,
+        createdById: users.custA.id,
+        policyType: "Health",
+        coverageAmount: "400000.00",
+        deductible: "5000.00",
+        insuredAge: 35,
+        billingCycle: "ANNUAL",
+        durationMonths: 12,
+        gstRateBps: 0,
+        basePremium: "10000.00",
+        taxableAmount: "10000.00",
+        gstAmount: "0.00",
+        annualPremium: "10000.00",
+        totalTermPremium: "10000.00",
+        installments: 1,
+        perInstallmentAmount: "10000.00",
+        breakdown: {},
+        status: "ACTIVE",
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+    });
+    const useExp = await api("/api/proposals", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokens.custA}` },
+      body: JSON.stringify({ quoteId: expQuote.id }),
+    });
+    assert.equal(useExp.status, 400);
+    assert.match((await useExp.json()).message, /expired/i);
+    assert.equal((await prisma.quote.findUnique({ where: { id: expQuote.id } })).status, "EXPIRED");
+
+    // Active quote belonging to custA cannot be used by custB
+    const custAQuoteRes = await api("/api/quotes", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokens.custA}` },
+      body: JSON.stringify({ planId: healthPlan.id, coverageAmount: 300000, age: 30, billingCycle: "ANNUAL", durationMonths: 12 }),
+    });
+    const custAQuote = (await custAQuoteRes.json()).data;
+    const stealQuote = await api("/api/proposals", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokens.custB}` },
+      body: JSON.stringify({ quoteId: custAQuote.id }),
+    });
+    assert.equal(stealQuote.status, 400);
+
+    // 10. 4A Follow-up: Full KYC document number ABSENT from DB, AuditLog, Notification & logs;
+    // keyed HMAC blocks duplicate PAN on another customer!
+    const rawPan = "ABCDE1234F";
+    const storedKyc = await prisma.kycRecord.findUnique({ where: { customerId: custA.id } });
+    assert.ok(storedKyc.documentNumberHmac);
+    assert.equal(storedKyc.documentNumberHmac.length, 64);
+    assert.equal(JSON.stringify(storedKyc).includes(rawPan), false);
+
+    const allAudits = await prisma.auditLog.findMany({ where: { entityType: "KycRecord" } });
+    assert.equal(JSON.stringify(allAudits).includes(rawPan), false);
+
+    const allNotifs = await prisma.notification.findMany({ where: { entityType: "KycRecord" } });
+    assert.equal(JSON.stringify(allNotifs).includes(rawPan), false);
+
+    const logLines = [];
+    const origLog = console.log;
+    console.log = (m) => logLines.push(String(m));
+    let dupStatus;
+    try {
+      const dupKyc = await api("/api/kyc", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokens.custB}` },
+        body: JSON.stringify({ documentType: "PAN", documentNumber: rawPan, documentId: docB.id }),
+      });
+      dupStatus = dupKyc.status;
+    } finally {
+      console.log = origLog;
+    }
+    assert.equal(dupStatus, 409);
+    assert.equal(logLines.join("\n").includes(rawPan), false);
+
+    // 11. 4A Follow-up: GST per product type (Life 0%, Home 18%, Travel 18%, unknown type fails closed)
+    for (const [k, v] of [
+      ["gst.life_individual_bps", "0"],
+      ["gst.home_bps", "1800"],
+      ["gst.travel_bps", "1800"],
+    ]) {
+      await prisma.systemConfig.upsert({ where: { key: k }, update: { value: v }, create: { key: k, value: v, description: k } });
+    }
+    for (const [type, expectedBps] of [
+      ["Life", 0],
+      ["Home", 1800],
+      ["Travel", 1800],
+    ]) {
+      const pl = await prisma.policyPlan.create({
+        data: {
+          code: `${type.toUpperCase()}-P4A-${Date.now()}`,
+          name: `${type} Demo`,
+          policyType: type,
+          description: `${type} plan`,
+          baseAnnualRate: "10000.00",
+          minCoverage: "100000.00",
+          maxCoverage: "1000000.00",
+          defaultDeductible: "0.00",
+          durationMonths: 12,
+          isActive: true,
+        },
+      });
+      const r = await api("/api/quotes", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokens.custA}` },
+        body: JSON.stringify({ planId: pl.id, coverageAmount: 200000, age: 30, billingCycle: "ANNUAL", durationMonths: 12 }),
+      });
+      assert.equal(r.status, 201);
+      assert.equal((await r.json()).data.gstRateBps, expectedBps);
+    }
+
+    const unknownPlan = await prisma.policyPlan.create({
+      data: {
+        code: `PET-P4A-${Date.now()}`,
+        name: "Pet Demo",
+        policyType: "Pet",
+        description: "Unmapped GST type",
+        baseAnnualRate: "5000.00",
+        minCoverage: "50000.00",
+        maxCoverage: "200000.00",
+        defaultDeductible: "0.00",
+        durationMonths: 12,
+        isActive: true,
+      },
+    });
+    const unknownRes = await api("/api/quotes", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokens.custA}` },
+      body: JSON.stringify({ planId: unknownPlan.id, coverageAmount: 50000, age: 30, billingCycle: "ANNUAL", durationMonths: 12 }),
+    });
+    assert.equal(unknownRes.status, 400);
   });
 });

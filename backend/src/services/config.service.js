@@ -12,6 +12,7 @@ const CONFIG_RULES = Object.freeze({
   "policy.reminder_days_before_due": { type: "number", integer: true, min: 1, max: 30, default: "7" },
   "policy.revival_window_days": { type: "number", integer: true, min: 30, max: 1825, default: "180" },
   "quote.expiry_days": { type: "number", integer: true, min: 1, max: 90, default: "7" },
+  "payment.order_ttl_minutes": { type: "number", integer: true, min: 5, max: 1440, default: "30" },
   "agent.commission_rate_bps": { type: "number", integer: true, min: 0, max: 5000, default: "1000" },
   "auth.lockout_threshold": { type: "number", integer: true, min: 3, max: 20, default: "5" },
   "auth.lockout_minutes": { type: "number", integer: true, min: 1, max: 1440, default: "15" },
