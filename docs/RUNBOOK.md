@@ -39,6 +39,29 @@ GET endpoints do not mutate database status. Run the status sync job on a schedu
 cd backend
 npm run job:status-sync
 ```
+This single job runs **all four** scheduled maintenance tasks:
+1. Marks expired `ACTIVE` policies as `EXPIRED` (`syncExpiredPolicies`).
+2. Marks overdue pending payments as `OVERDUE` (`syncOverduePayments`).
+3. Advances `PremiumSchedule` rows (`UPCOMING → DUE → GRACE → LAPSED`), lapses unpaid policies past grace, and queues email/in-app premium reminders (`syncPremiumSchedules`, `sendPremiumReminders`).
+4. Automatically escalates `OPEN`/`IN_PROGRESS` grievance tickets past their SLA deadline (`escalateOverdueGrievances`).
+
+Linux/Docker cron equivalent (hourly):
+```cron
+0 * * * * cd /app/backend && npm run job:status-sync >> /var/log/shieldguard-status-sync.log 2>&1
+```
+
+## Break-Glass Procedure (Locked-Out Last Admin MFA)
+If the **only active `ADMIN`** loses both their authenticator device and all 10 single-use recovery codes:
+1. Gain authorized direct shell/DB access to the server host (never expose over HTTP).
+2. Run the CLI break-glass script with an explicit confirmation flag:
+   ```powershell
+   cd backend
+   $env:CONFIRM_BREAK_GLASS = "YES"
+   node scripts/break-glass-admin-mfa.js admin@your-domain.example
+   ```
+3. The script disables TOTP (`totpEnabled = false`), clears old recovery codes, bumps `passwordVersion`, revokes every active `Session`, and appends `ADMIN_BREAK_GLASS_MFA_RESET` to `AuditLog`.
+4. Immediately sign in from the admin browser — the app forces fresh TOTP enrollment and issues 10 new recovery codes before allowing access to any protected endpoint.
+5. Rotate the admin password afterwards and notify the security owner of the incident.
 
 ### Windows Task Scheduler Setup
 Create an hourly task running `npm run job:status-sync` under a dedicated non-admin service account:

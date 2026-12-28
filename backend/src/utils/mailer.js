@@ -68,10 +68,40 @@ async function sendPolicyStatusNotice({ to, policyNumber, status, reason }) {
   });
 }
 
+async function sendEmailVerification({ to, expiresAt, verifyToken }) {
+  const provider = process.env.MAIL_PROVIDER || "console-safe";
+  void verifyToken;
+  return sendMail({
+    to,
+    subject: "Verify your ShieldGuard email address",
+    template: "email-verification",
+    metadata: {
+      expiresAt: expiresAt instanceof Date ? expiresAt.toISOString() : String(expiresAt),
+      tokenAttachedForProvider: Boolean(verifyToken) && provider !== "console-safe",
+    },
+  });
+}
+
+async function sendPasswordReset({ to, expiresAt, resetToken }) {
+  const provider = process.env.MAIL_PROVIDER || "console-safe";
+  void resetToken;
+  return sendMail({
+    to,
+    subject: "Reset your ShieldGuard password",
+    template: "password-reset",
+    metadata: {
+      expiresAt: expiresAt instanceof Date ? expiresAt.toISOString() : String(expiresAt),
+      tokenAttachedForProvider: Boolean(resetToken) && provider !== "console-safe",
+    },
+  });
+}
+
 module.exports = {
   sendMail,
   sendStaffInvitation,
   sendPremiumReminder,
   sendPolicyStatusNotice,
+  sendEmailVerification,
+  sendPasswordReset,
   maskEmail,
 };

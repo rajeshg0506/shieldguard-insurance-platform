@@ -3,6 +3,7 @@ const adminController = require("../controllers/admin.controller");
 const { authenticate } = require("../middleware/auth.middleware");
 const { requirePermission } = require("../auth/permissions");
 const { validate } = require("../middleware/validate.middleware");
+const { createSensitiveActionLimiter } = require("../middleware/rateLimit.middleware");
 const { idParamSchema } = require("../validators/common.validator");
 const {
   listUsersQuerySchema,
@@ -14,6 +15,7 @@ const {
 } = require("../validators/admin.validator");
 
 const router = express.Router();
+const adminWriteLimiter = createSensitiveActionLimiter("admin-write", 40);
 
 router.use(authenticate);
 
@@ -43,6 +45,7 @@ router.get(
 );
 router.post(
   "/invitations",
+  adminWriteLimiter,
   requirePermission("admin:invitations"),
   validate({ body: createInvitationSchema }),
   adminController.createInvitation
@@ -61,6 +64,7 @@ router.get(
 );
 router.patch(
   "/config/:key",
+  adminWriteLimiter,
   requirePermission("admin:config"),
   validate({ params: configKeyParamSchema, body: updateConfigSchema }),
   adminController.updateConfig

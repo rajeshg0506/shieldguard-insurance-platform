@@ -3,6 +3,7 @@ const claimController = require("../controllers/claim.controller");
 const { authenticate } = require("../middleware/auth.middleware");
 const { requirePermission } = require("../auth/permissions");
 const { validate } = require("../middleware/validate.middleware");
+const { createSensitiveActionLimiter } = require("../middleware/rateLimit.middleware");
 const { idParamSchema } = require("../validators/common.validator");
 const {
   listClaimsQuerySchema,
@@ -15,6 +16,7 @@ const {
 } = require("../validators/claim.validator");
 
 const router = express.Router();
+const claimWriteLimiter = createSensitiveActionLimiter("claim-write", 40);
 
 router.use(authenticate);
 
@@ -32,6 +34,7 @@ router.get(
 );
 router.post(
   "/",
+  claimWriteLimiter,
   requirePermission("claim:create"),
   validate({ body: createClaimSchema }),
   claimController.create
@@ -68,12 +71,14 @@ router.patch(
 );
 router.patch(
   "/:id/review",
+  claimWriteLimiter,
   requirePermission("claim:review"),
   validate({ params: idParamSchema, body: reviewClaimSchema }),
   claimController.review
 );
 router.post(
   "/:id/payout",
+  claimWriteLimiter,
   requirePermission("claim:payout"),
   validate({ params: idParamSchema, body: payoutClaimSchema }),
   claimController.payout

@@ -49,8 +49,20 @@ const envSchema = z.object({
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(15 * 60 * 1000),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
   AUTH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
+  PUBLIC_QUOTE_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
   TRUST_PROXY: z.coerce.number().int().min(0).default(0),
+  PUBLIC_BASE_URL: z.string().url().default("http://localhost:5173"),
+  ALLOW_INDEXING: z
+    .enum(["true", "false"])
+    .optional()
+    .default("false")
+    .transform((v) => v === "true"),
+  SESSION_COOKIE_SECURE: z
+    .enum(["true", "false"])
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v === "true")),
   KYC_HMAC_KEY: z.string().optional().default(""),
+  DATA_ENCRYPTION_KEY: z.string().optional().default(""),
   RAZORPAY_KEY_ID: z.string().optional().default(""),
   RAZORPAY_KEY_SECRET: z.string().optional().default(""),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional().default(""),
@@ -104,6 +116,12 @@ function getEnv() {
   cachedEnv = {
     ...parsed.data,
     corsOrigins,
+    publicBaseUrl: parsed.data.PUBLIC_BASE_URL.replace(/\/+$/, ""),
+    allowIndexing: Boolean(parsed.data.ALLOW_INDEXING),
+    cookieSecure:
+      parsed.data.SESSION_COOKIE_SECURE !== undefined
+        ? parsed.data.SESSION_COOKIE_SECURE
+        : parsed.data.NODE_ENV === "production",
     maxUploadBytes: Math.round(parsed.data.MAX_UPLOAD_SIZE_MB * 1024 * 1024),
   };
 

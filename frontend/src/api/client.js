@@ -1,13 +1,19 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
-const TOKEN_KEY = "shieldguard_token";
+const CSRF_COOKIE_NAME = "sg_csrf";
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
-export function getToken() {
-  return localStorage.getItem(TOKEN_KEY);
-}
+let refreshInFlight = null;
 
-export function setToken(token) {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+function readCookie(name) {
+  const prefix = `${name}=`;
+  const parts = String(document.cookie || "").split(";");
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return "";
 }
 
 export class ApiError extends Error {
@@ -30,7 +36,28 @@ function buildQueryString(params = {}) {
   return str ? `?${str}` : "";
 }
 
-async function request(path, options = {}) {
+async function trySilentRefresh() {
+  if (!readCookie(CSRF_COOKIE_NAME)) return false;
+  if (!refreshInFlight) {
+    refreshInFlight = fetch(`${API_BASE}/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": readCookie(CSRF_COOKIE_NAME),
+      },
+      body: JSON.stringify({}),
+    })
+      .then((res) => res.ok)
+      .catch(() => false)
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+  return refreshInFlight;
+}
+
+async function request(path, options = {}, isRetry = false) {
   const {
     method = "GET",
     body,
@@ -43,18 +70,19 @@ async function request(path, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  const token = getToken();
   const isFormData = body instanceof FormData;
+  const csrfToken = !SAFE_METHODS.has(method.toUpperCase()) ? readCookie(CSRF_COOKIE_NAME) : "";
 
   const finalHeaders = {
     ...(isFormData ? {} : { "Content-Type": "application/json" }),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(csrfToken ? { "X-CSRF-Token": csrfToken } : {}),
     ...headers,
   };
 
   try {
     const res = await fetch(`${API_BASE}${path}${buildQueryString(query)}`, {
       method,
+      credentials: "include",
       headers: finalHeaders,
       body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body),
       signal: controller.signal,
@@ -66,7 +94,20 @@ async function request(path, options = {}) {
       : null;
 
     if (!res.ok) {
-      if (res.status === 401 && !skipAuthRedirect && token) {
+      if (
+        res.status === 401 &&
+        !isRetry &&
+        payload?.code === "TOKEN_EXPIRED" &&
+        path !== "/auth/refresh" &&
+        path !== "/auth/login"
+      ) {
+        const refreshed = await trySilentRefresh();
+        if (refreshed) {
+          return request(path, options, true);
+        }
+      }
+
+      if (res.status === 401 && !skipAuthRedirect) {
         window.dispatchEvent(new CustomEvent("shieldguard:unauthorized"));
       }
       const fieldMsg = Array.isArray(payload?.details)
@@ -97,9 +138,8 @@ async function request(path, options = {}) {
 }
 
 export async function downloadFile(path, fallbackName, query) {
-  const token = getToken();
   const res = await fetch(`${API_BASE}${path}${buildQueryString(query)}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    credentials: "include",
   });
 
   if (!res.ok) {

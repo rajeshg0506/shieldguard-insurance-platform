@@ -197,6 +197,11 @@ export default function EndorsementsPage() {
                           <div className="cell-sub">
                             Net {formatCurrency(row.premiumDelta)} • GST {formatCurrency(row.gstDelta)}
                           </div>
+                          {row.creditDue > 0 && (
+                            <div className="cell-sub" style={{ color: "var(--warn)" }}>
+                              Credit due: {formatCurrency(row.creditDue)} (Finance review)
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <span className="cell-sub">Non-financial</span>

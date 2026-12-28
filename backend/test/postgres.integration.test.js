@@ -377,12 +377,30 @@ describe(
     });
 
     it("rejects old tokens and legacy unversioned tokens after password change", async () => {
+      const parseSetCookies = (res) => {
+        const list = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+        const map = {};
+        for (const line of list) {
+          const kv = line.split(";")[0];
+          const idx = kv.indexOf("=");
+          if (idx !== -1) map[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
+        }
+        return map;
+      };
+      const cookieHeader = (jar) =>
+        Object.entries(jar)
+          .map(([k, v]) => `${k}=${v}`)
+          .join("; ");
+
       const loginBefore = await api("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({ email: "pg-cust1@test.local", password: "TestPass1234!" }),
       });
       assert.equal(loginBefore.status, 200);
-      const oldToken = (await loginBefore.json()).data.token;
+      const loginBody = await loginBefore.json();
+      assert.equal(loginBody.data.token, undefined); // No raw JWT returned in JSON body!
+      const jar1 = parseSetCookies(loginBefore);
+      assert.ok(jar1.sg_access && jar1.sg_refresh && jar1.sg_csrf);
 
       const legacyToken = jwt.sign(
         { sub: String(assignedCustomerId), role: "CUSTOMER" },
@@ -395,13 +413,16 @@ describe(
       );
 
       assert.equal(
-        (await api("/api/auth/me", { headers: { Authorization: `Bearer ${oldToken}` } })).status,
+        (await api("/api/auth/me", { headers: { Cookie: cookieHeader(jar1) } })).status,
         200
       );
 
       const ch = await api("/api/auth/change-password", {
         method: "POST",
-        headers: { Authorization: `Bearer ${oldToken}` },
+        headers: {
+          Cookie: cookieHeader(jar1),
+          "X-CSRF-Token": jar1.sg_csrf,
+        },
         body: JSON.stringify({
           currentPassword: "TestPass1234!",
           newPassword: "NewTestPass9876!",
@@ -410,7 +431,7 @@ describe(
       assert.equal(ch.status, 200);
 
       const afterRes = await api("/api/auth/me", {
-        headers: { Authorization: `Bearer ${oldToken}` },
+        headers: { Cookie: cookieHeader(jar1) },
       });
       assert.equal(afterRes.status, 401);
       assert.equal((await afterRes.json()).code, "TOKEN_REVOKED");
@@ -421,16 +442,19 @@ describe(
         body: JSON.stringify({ email: "pg-cust1@test.local", password: "NewTestPass9876!" }),
       });
       assert.equal(loginAfter.status, 200);
-      const token2 = (await loginAfter.json()).data.token;
+      const jar2 = parseSetCookies(loginAfter);
 
-      // Logout revokes token2 immediately via passwordVersion bump
+      // Logout revokes session immediately
       const out = await api("/api/auth/logout", {
         method: "POST",
-        headers: { Authorization: `Bearer ${token2}` },
+        headers: {
+          Cookie: cookieHeader(jar2),
+          "X-CSRF-Token": jar2.sg_csrf,
+        },
       });
       assert.equal(out.status, 200);
       assert.equal(
-        (await api("/api/auth/me", { headers: { Authorization: `Bearer ${token2}` } })).status,
+        (await api("/api/auth/me", { headers: { Cookie: cookieHeader(jar2) } })).status,
         401
       );
     });

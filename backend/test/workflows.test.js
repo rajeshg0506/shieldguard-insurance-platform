@@ -81,6 +81,8 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
       payments: [],
       notifications: [],
       audits: [],
+      sessions: [],
+      emailTokens: [],
     };
 
     const attachCustomer = (p) => {
@@ -301,6 +303,40 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
         },
         findMany: async () => state.audits,
       },
+      emailVerificationToken: {
+        create: async ({ data }) => {
+          const rec = { id: state.emailTokens.length + 1, ...data };
+          state.emailTokens.push(rec);
+          return rec;
+        },
+      },
+      session: {
+        create: async ({ data }) => {
+          const rec = { id: `sess-${state.sessions.length + 1}`, revokedAt: null, ...data };
+          state.sessions.push(rec);
+          return rec;
+        },
+        findUnique: async ({ where }) => {
+          return (
+            state.sessions.find((s) => (where.id ? s.id === where.id : s.refreshTokenHash === where.refreshTokenHash)) ||
+            null
+          );
+        },
+        updateMany: async ({ where, data }) => {
+          let count = 0;
+          for (const s of state.sessions) {
+            if (
+              (!where.id || s.id === where.id) &&
+              (!where.userId || s.userId === where.userId) &&
+              (where.revokedAt !== null || s.revokedAt === null)
+            ) {
+              Object.assign(s, data);
+              count += 1;
+            }
+          }
+          return { count };
+        },
+      },
     };
 
     prisma.setPrismaForTesting(mockClient);
@@ -321,10 +357,22 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
   });
 
   it("forces CUSTOMER role on anti-enumeration register, revokes on password change/logout, and hides login failure reasons", async () => {
+    const parseJar = (res) => {
+      const list = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+      const jar = {};
+      for (const line of list) {
+        const kv = line.split(";")[0];
+        const idx = kv.indexOf("=");
+        if (idx !== -1) jar[kv.slice(0, idx).trim()] = kv.slice(idx + 1).trim();
+      }
+      return jar;
+    };
+    const toCookie = (jar) => Object.entries(jar).map(([k, v]) => `${k}=${v}`).join("; ");
+
     const payload = {
       name: "Revoke Test",
       email: "revoke@test.local",
-      password: "StrongPassword9",
+      password: "CedarTrail#9124",
       phone: "555-9999",
       dob: "1995-05-05",
       address: "99 Oak Street, Austin",
@@ -369,41 +417,50 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
     assert.equal(badPassLogin.status, 401);
     assert.equal((await badPassLogin.json()).message, unknownMsg);
 
-    // Sign in to obtain token
+    // Sign in to obtain HttpOnly session cookies (no raw JWT in JSON body)
     const loginRes = await api("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ email: "revoke@test.local", password: "StrongPassword9" }),
+      body: JSON.stringify({ email: "revoke@test.local", password: "CedarTrail#9124" }),
     });
     assert.equal(loginRes.status, 200);
     const loginBody = await loginRes.json();
     assert.equal(loginBody.data.user.role, "CUSTOMER");
-    const oldToken = loginBody.data.token;
+    assert.equal(loginBody.data.token, undefined);
+    const jar1 = parseJar(loginRes);
 
     // Legacy token without pv is rejected immediately
     const legacy = jwt.sign({ sub: "1", role: "ADMIN" }, process.env.JWT_SECRET, { expiresIn: "1h" });
     const legacyRes = await api("/api/auth/me", { headers: { Authorization: `Bearer ${legacy}` } });
     assert.equal(legacyRes.status, 401);
 
-    // Change password bumps passwordVersion and revokes oldToken
+    // Change password revokes session and bumps passwordVersion
     const ch = await api("/api/auth/change-password", {
       method: "POST",
-      headers: { Authorization: `Bearer ${oldToken}` },
+      headers: { Cookie: toCookie(jar1), "X-CSRF-Token": jar1.sg_csrf },
       body: JSON.stringify({
-        currentPassword: "StrongPassword9",
-        newPassword: "NewStrongPassword99",
+        currentPassword: "CedarTrail#9124",
+        newPassword: "MapleRiver#8821",
       }),
     });
     assert.equal(ch.status, 200);
-    assert.equal((await api("/api/auth/me", { headers: { Authorization: `Bearer ${oldToken}` } })).status, 401);
+    assert.equal((await api("/api/auth/me", { headers: { Cookie: toCookie(jar1) } })).status, 401);
 
-    // Re-login and logout -> logout also bumps passwordVersion and revokes the token
+    // Re-login and logout -> logout revokes the session immediately
     const relogin = await api("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ email: "revoke@test.local", password: "NewStrongPassword99" }),
+      body: JSON.stringify({ email: "revoke@test.local", password: "MapleRiver#8821" }),
     });
-    const newToken = (await relogin.json()).data.token;
-    assert.equal((await api("/api/auth/logout", { method: "POST", headers: { Authorization: `Bearer ${newToken}` } })).status, 200);
-    const afterLogout = await api("/api/auth/me", { headers: { Authorization: `Bearer ${newToken}` } });
+    const jar2 = parseJar(relogin);
+    assert.equal(
+      (
+        await api("/api/auth/logout", {
+          method: "POST",
+          headers: { Cookie: toCookie(jar2), "X-CSRF-Token": jar2.sg_csrf },
+        })
+      ).status,
+      200
+    );
+    const afterLogout = await api("/api/auth/me", { headers: { Cookie: toCookie(jar2) } });
     assert.equal(afterLogout.status, 401);
     assert.equal((await afterLogout.json()).code, "TOKEN_REVOKED");
   });

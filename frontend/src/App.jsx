@@ -5,6 +5,7 @@ import { api } from "./api/client";
 import Layout from "./components/Layout";
 import { ErrorBoundary, LoadingState } from "./components/UI";
 import AuthPage from "./pages/AuthPage";
+import PasswordResetPage from "./pages/PasswordResetPage";
 import PublicPortalPage from "./pages/PublicPortalPage";
 import AcceptInvitationPage from "./pages/AcceptInvitationPage";
 import ForbiddenPage from "./pages/ForbiddenPage";
@@ -42,6 +43,14 @@ const PUBLIC_PAGES = new Set([
   "terms",
 ]);
 
+const AUTH_FLOW_PAGES = new Set([
+  "login",
+  "accept-invite",
+  "forgot-password",
+  "reset-password",
+  "verify-email",
+]);
+
 const PAGE_ROLES = {
   dashboard: null,
   plans: null,
@@ -63,19 +72,28 @@ const PAGE_ROLES = {
   settings: null,
 };
 
+function isValidPage(name) {
+  return (
+    PUBLIC_PAGES.has(name) ||
+    AUTH_FLOW_PAGES.has(name) ||
+    Object.prototype.hasOwnProperty.call(PAGE_ROLES, name)
+  );
+}
+
 function getRoute() {
-  const hashRaw = window.location.hash.replace(/^#\/?/, "").split("?")[0];
-  if (hashRaw) {
-    if (hashRaw === "accept-invite" || hashRaw === "login" || PUBLIC_PAGES.has(hashRaw) || Object.prototype.hasOwnProperty.call(PAGE_ROLES, hashRaw)) {
-      return hashRaw;
-    }
-  }
+  // Primary: clean URL path (e.g. /products, /quote, /login).
   const pathRaw = window.location.pathname.replace(/^\/+|\/+$/g, "");
-  if (!pathRaw) return "home";
-  if (pathRaw === "accept-invite" || pathRaw === "login" || PUBLIC_PAGES.has(pathRaw) || Object.prototype.hasOwnProperty.call(PAGE_ROLES, pathRaw)) {
-    return pathRaw;
-  }
-  return "home";
+  if (pathRaw && isValidPage(pathRaw)) return pathRaw;
+
+  // Backwards compatibility for legacy #/... bookmarks.
+  const hashRaw = window.location.hash.replace(/^#\/?/, "").split("?")[0];
+  if (hashRaw && isValidPage(hashRaw)) return hashRaw;
+
+  return pathRaw ? "home" : "home";
+}
+
+function pathForPage(page) {
+  return page === "home" ? "/" : `/${page}`;
 }
 
 function RoleDashboard({ role, onNavigate, onUnreadChange }) {
@@ -93,7 +111,7 @@ function RoleDashboard({ role, onNavigate, onUnreadChange }) {
     case "ADMIN":
       return <AdminDashboard onNavigate={onNavigate} onUnreadChange={onUnreadChange} />;
     default:
-      return <ForbiddenPage role={role} attemptedPage="dashboard" onBack={() => onNavigate("settings")} />;
+      return <ForbiddenPage role={role} attemptedPage="/dashboard" onBack={() => onNavigate("settings")} />;
   }
 }
 
@@ -103,21 +121,22 @@ function AppShell() {
   const [unreadCount, setUnreadCount] = useState(0);
 
   const navigate = useCallback((nextPage) => {
-    const target =
-      nextPage === "accept-invite" ||
-      nextPage === "login" ||
-      PUBLIC_PAGES.has(nextPage) ||
-      Object.prototype.hasOwnProperty.call(PAGE_ROLES, nextPage)
-        ? nextPage
-        : "dashboard";
-    window.location.hash = `#/${target}`;
+    const target = isValidPage(nextPage) ? nextPage : "dashboard";
+    const nextPath = pathForPage(target);
+    if (window.location.pathname !== nextPath || window.location.hash) {
+      window.history.pushState({}, "", nextPath);
+    }
     setPage(target);
   }, []);
 
   useEffect(() => {
-    const onHash = () => setPage(getRoute());
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    const onPop = () => setPage(getRoute());
+    window.addEventListener("popstate", onPop);
+    window.addEventListener("hashchange", onPop);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("hashchange", onPop);
+    };
   }, []);
 
   useEffect(() => {
@@ -131,9 +150,16 @@ function AppShell() {
   if (page === "accept-invite") {
     return (
       <AcceptInvitationPage
-        onDone={() => {
-          navigate("dashboard");
-        }}
+        onDone={() => navigate(user ? "dashboard" : "login")}
+      />
+    );
+  }
+
+  if (page === "forgot-password" || page === "reset-password" || page === "verify-email") {
+    return (
+      <PasswordResetPage
+        mode={page}
+        onBackToLogin={() => navigate(user ? "settings" : "login")}
       />
     );
   }
@@ -160,6 +186,7 @@ function AppShell() {
       <AuthPage
         onAcceptInvite={() => navigate("accept-invite")}
         onPublicNavigate={(target) => navigate(target)}
+        onForgotPassword={() => navigate("forgot-password")}
       />
     );
   }
@@ -172,7 +199,7 @@ function AppShell() {
       return (
         <ForbiddenPage
           role={user.role}
-          attemptedPage={`#/${page}`}
+          attemptedPage={`/${page}`}
           onBack={() => navigate("dashboard")}
         />
       );
@@ -214,6 +241,8 @@ function AppShell() {
       case "settings":
         return <SettingsPage />;
       case "dashboard":
+      case "home":
+      case "login":
       default:
         return (
           <RoleDashboard
@@ -226,7 +255,7 @@ function AppShell() {
   };
 
   return (
-    <Layout activePage={page} onNavigate={navigate} unreadCount={unreadCount}>
+    <Layout activePage={page === "home" || page === "login" ? "dashboard" : page} onNavigate={navigate} unreadCount={unreadCount}>
       <ErrorBoundary key={page}>{renderPage()}</ErrorBoundary>
     </Layout>
   );

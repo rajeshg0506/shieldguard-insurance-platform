@@ -3,7 +3,7 @@ const prisma = require("../config/prisma");
 const jwtConfig = require("../config/jwt");
 const { UnauthorizedError } = require("./errors");
 
-function issueAccessToken(user) {
+function issueAccessToken(user, options = {}) {
   if (!user || !Number.isInteger(user.id) || user.id <= 0) {
     throw new Error("Cannot issue token without a valid user id");
   }
@@ -12,16 +12,68 @@ function issueAccessToken(user) {
     throw new Error("Cannot issue token without a valid passwordVersion");
   }
 
+  const payload = {
+    sub: String(user.id),
+    role: user.role,
+    email: user.email,
+    pv: passwordVersion,
+    typ: "access",
+  };
+  if (options.sessionId) {
+    payload.sid = options.sessionId;
+  }
+  if (options.mfa !== undefined) {
+    payload.mfa = Boolean(options.mfa);
+  }
+
+  return jwt.sign(payload, jwtConfig.secret, {
+    expiresIn: options.expiresIn || jwtConfig.expiresIn,
+  });
+}
+
+function issueMfaChallengeToken(user, purpose) {
+  if (purpose !== "MFA_VERIFY" && purpose !== "MFA_ENROLL") {
+    throw new Error("Invalid MFA challenge purpose");
+  }
   return jwt.sign(
     {
       sub: String(user.id),
       role: user.role,
-      email: user.email,
-      pv: passwordVersion,
+      pv: user.passwordVersion,
+      typ: "mfa_challenge",
+      purpose,
     },
     jwtConfig.secret,
-    { expiresIn: jwtConfig.expiresIn }
+    { expiresIn: "5m" }
   );
+}
+
+function verifyMfaChallengeToken(token, expectedPurpose = null) {
+  let decoded;
+  try {
+    decoded = jwt.verify(token, jwtConfig.secret);
+  } catch (err) {
+    if (err.name === "TokenExpiredError") {
+      throw new UnauthorizedError("MFA challenge expired. Please sign in again.", "MFA_CHALLENGE_EXPIRED");
+    }
+    throw new UnauthorizedError("Invalid MFA challenge token", "INVALID_MFA_CHALLENGE");
+  }
+  if (decoded?.typ !== "mfa_challenge") {
+    throw new UnauthorizedError("Invalid MFA challenge token", "INVALID_MFA_CHALLENGE");
+  }
+  if (expectedPurpose && decoded.purpose !== expectedPurpose) {
+    throw new UnauthorizedError("MFA challenge purpose mismatch", "INVALID_MFA_CHALLENGE");
+  }
+  const userId = Number(decoded.sub);
+  if (!Number.isInteger(userId) || userId <= 0 || !Number.isInteger(decoded.pv) || decoded.pv < 1) {
+    throw new UnauthorizedError("Invalid MFA challenge token", "INVALID_MFA_CHALLENGE");
+  }
+  return {
+    userId,
+    role: decoded.role,
+    passwordVersion: decoded.pv,
+    purpose: decoded.purpose,
+  };
 }
 
 function verifyAccessToken(token) {
@@ -33,6 +85,11 @@ function verifyAccessToken(token) {
       throw new UnauthorizedError("Authentication token has expired", "TOKEN_EXPIRED");
     }
     throw new UnauthorizedError("Invalid authentication token", "INVALID_TOKEN");
+  }
+
+  // Challenge tokens must never authorize API endpoints.
+  if (decoded?.typ === "mfa_challenge") {
+    throw new UnauthorizedError("Complete MFA verification to continue", "MFA_REQUIRED");
   }
 
   // Tokens issued before passwordVersion was introduced lack `pv` and must be rejected.
@@ -57,6 +114,8 @@ function verifyAccessToken(token) {
     role: decoded.role,
     email: decoded.email,
     passwordVersion: decoded.pv,
+    sessionId: typeof decoded.sid === "string" ? decoded.sid : null,
+    mfaVerified: Boolean(decoded.mfa),
   };
 }
 
@@ -70,6 +129,8 @@ async function bumpPasswordVersion(userId, client = prisma) {
 
 module.exports = {
   issueAccessToken,
+  issueMfaChallengeToken,
+  verifyMfaChallengeToken,
   verifyAccessToken,
   bumpPasswordVersion,
 };

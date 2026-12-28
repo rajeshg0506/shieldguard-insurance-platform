@@ -9,6 +9,7 @@ const { lockPolicyRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 const { computePricingExact, getGstRateBpsForPlan } = require("./pricing.service");
+const { computeUsedCoverageUnits } = require("./claim.service");
 
 const FINANCIAL_TYPES = new Set(["COVERAGE_CHANGE", "ADD_ON_CHANGE"]);
 
@@ -35,6 +36,7 @@ function serializeEndorsement(row) {
     premiumDelta: toNumber(row.premiumDelta),
     gstDelta: toNumber(row.gstDelta),
     totalDelta: toNumber(row.totalDelta),
+    creditDue: toNumber(row.creditDue || 0),
     policy: row.policy
       ? {
           ...row.policy,
@@ -173,8 +175,26 @@ async function createEndorsementRequest(actor, data, context = {}) {
     let premiumDeltaUnits = 0n;
     let gstDeltaUnits = 0n;
     let totalDeltaUnits = 0n;
+    let adjustmentType = null;
+    let creditDueUnits = 0n;
 
     if (isFinancial) {
+      if (data.endorsementType === "COVERAGE_CHANGE") {
+        const claims = await tx.claim.findMany({
+          where: { policyId: policy.id },
+          select: { id: true, status: true, claimAmount: true, approvedAmount: true },
+        });
+        const usedUnits = computeUsedCoverageUnits(claims);
+        const requestedUnits = toMinorUnits(data.requestedChanges.coverageAmount);
+        if (requestedUnits < usedUnits) {
+          throw new BadRequestError(
+            `Cannot reduce coverage to INR ${formatMinorUnits(requestedUnits)} — below total approved and open claims (INR ${formatMinorUnits(usedUnits)})`,
+            null,
+            "COVERAGE_BELOW_CLAIMS"
+          );
+        }
+      }
+
       if (!policy.planId) {
         throw new BadRequestError(
           "Financial endorsements require a plan-linked policy for server-side repricing"
@@ -243,6 +263,15 @@ async function createEndorsementRequest(actor, data, context = {}) {
         toMinorUnits(nextPriced.exact.gstAmount) - toMinorUnits(currentPriced.exact.gstAmount);
       totalDeltaUnits =
         toMinorUnits(nextPriced.exact.totalTermPremium) - toMinorUnits(currentPriced.exact.totalTermPremium);
+
+      if (totalDeltaUnits > 0n) {
+        adjustmentType = "ADDITIONAL_PREMIUM";
+      } else if (totalDeltaUnits < 0n) {
+        adjustmentType = "REFUND_CREDIT_PENDING_FINANCE";
+        creditDueUnits = -totalDeltaUnits;
+      } else {
+        adjustmentType = "NO_FINANCIAL_CHANGE";
+      }
     }
 
     const created = await tx.endorsementRequest.create({
@@ -258,6 +287,8 @@ async function createEndorsementRequest(actor, data, context = {}) {
         premiumDelta: formatMinorUnits(premiumDeltaUnits),
         gstDelta: formatMinorUnits(gstDeltaUnits),
         totalDelta: formatMinorUnits(totalDeltaUnits),
+        adjustmentType,
+        creditDue: formatMinorUnits(creditDueUnits),
         status: "PENDING",
       },
       select: { id: true, requestNumber: true },
@@ -306,6 +337,8 @@ async function reviewEndorsement(actor, id, data, context = {}) {
         premiumDelta: true,
         gstDelta: true,
         totalDelta: true,
+        adjustmentType: true,
+        creditDue: true,
         status: true,
       },
     });
@@ -382,6 +415,23 @@ async function reviewEndorsement(actor, id, data, context = {}) {
           })),
         });
       } else if (existing.endorsementType === "COVERAGE_CHANGE" || existing.endorsementType === "ADD_ON_CHANGE") {
+        // Re-verify coverage floor inside approval transaction in case claims arrived after submission.
+        if (existing.endorsementType === "COVERAGE_CHANGE" && changes.coverageAmount !== undefined) {
+          const claims = await tx.claim.findMany({
+            where: { policyId: policy.id },
+            select: { id: true, status: true, claimAmount: true, approvedAmount: true },
+          });
+          const usedUnits = computeUsedCoverageUnits(claims);
+          const requestedUnits = toMinorUnits(changes.coverageAmount);
+          if (requestedUnits < usedUnits) {
+            throw new BadRequestError(
+              `Cannot approve reduction to INR ${formatMinorUnits(requestedUnits)} — below total approved and open claims (INR ${formatMinorUnits(usedUnits)})`,
+              null,
+              "COVERAGE_BELOW_CLAIMS"
+            );
+          }
+        }
+
         const nextNetUnits = toMinorUnits(policy.netPremium ?? policy.premiumAmount) + toMinorUnits(existing.premiumDelta);
         const nextGstUnits = toMinorUnits(policy.gstAmount || 0) + toMinorUnits(existing.gstDelta);
         const nextTotalUnits = toMinorUnits(policy.premiumAmount) + toMinorUnits(existing.totalDelta);
@@ -404,7 +454,8 @@ async function reviewEndorsement(actor, id, data, context = {}) {
           select: { id: true },
         });
 
-        // If additional premium is owed, append a traceable adjustment installment due in 15 days.
+        // Positive delta: append traceable adjustment installment due in 15 days.
+        // Negative delta: NEVER silently discard; record credit due for Finance refund/adjustment.
         const totalDeltaUnits = toMinorUnits(existing.totalDelta);
         if (totalDeltaUnits > 0n) {
           const lastInst = await tx.premiumSchedule.findFirst({
@@ -426,6 +477,23 @@ async function reviewEndorsement(actor, id, data, context = {}) {
             },
             select: { id: true },
           });
+        } else if (totalDeltaUnits < 0n) {
+          await recordAudit(
+            {
+              actorId: actor.id,
+              action: "ENDORSEMENT_CREDIT_RECORDED",
+              entityType: "EndorsementRequest",
+              entityId: id,
+              metadata: {
+                requestNumber: existing.requestNumber,
+                policyNumber: policy.policyNumber,
+                adjustmentType: "REFUND_CREDIT_PENDING_FINANCE",
+                creditDue: formatMinorUnits(-totalDeltaUnits),
+              },
+              ipAddress: context.ipAddress,
+            },
+            tx
+          );
         }
       }
     }
@@ -436,7 +504,11 @@ async function reviewEndorsement(actor, id, data, context = {}) {
         status: data.status,
         reviewedById: actor.id,
         reviewedAt: now,
-        reviewNotes: data.reviewNotes || null,
+        reviewNotes:
+          data.reviewNotes ||
+          (toMinorUnits(existing.totalDelta) < 0n
+            ? `Negative adjustment: credit of INR ${formatMinorUnits(-toMinorUnits(existing.totalDelta))} recorded for Finance review.`
+            : null),
         appliedAt: data.status === "APPROVED" ? now : null,
       },
       select: { id: true },

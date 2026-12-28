@@ -3,6 +3,7 @@ const paymentController = require("../controllers/payment.controller");
 const { authenticate } = require("../middleware/auth.middleware");
 const { requirePermission } = require("../auth/permissions");
 const { validate } = require("../middleware/validate.middleware");
+const { createSensitiveActionLimiter } = require("../middleware/rateLimit.middleware");
 const { idParamSchema } = require("../validators/common.validator");
 const {
   listPaymentsQuerySchema,
@@ -15,6 +16,7 @@ const {
 } = require("../validators/payment.validator");
 
 const router = express.Router();
+const paymentWriteLimiter = createSensitiveActionLimiter("pay-write", 40);
 
 router.use(authenticate);
 
@@ -22,12 +24,14 @@ router.get("/gateway-status", requirePermission("payment:read"), paymentControll
 router.get("/attempts", requirePermission("payment:read"), paymentController.listAttempts);
 router.post(
   "/razorpay/order",
+  paymentWriteLimiter,
   requirePermission("payment:create"),
   validate({ body: createRazorpayOrderSchema }),
   paymentController.createRazorpayOrder
 );
 router.post(
   "/razorpay/verify",
+  paymentWriteLimiter,
   requirePermission("payment:create"),
   validate({ body: verifyRazorpayPaymentSchema }),
   paymentController.verifyRazorpay
@@ -46,12 +50,14 @@ router.get(
 );
 router.post(
   "/",
+  paymentWriteLimiter,
   requirePermission("payment:create"),
   validate({ body: createPaymentSchema }),
   paymentController.create
 );
 router.post(
   "/offline",
+  paymentWriteLimiter,
   requirePermission("payment:record_offline"),
   validate({ body: recordOfflinePaymentSchema }),
   paymentController.recordOffline
@@ -70,12 +76,14 @@ router.get(
 );
 router.post(
   "/:id/verify-offline",
+  paymentWriteLimiter,
   requirePermission("payment:verify_offline"),
   validate({ params: idParamSchema, body: verifyOfflinePaymentSchema }),
   paymentController.verifyOffline
 );
 router.post(
   "/:id/refund",
+  paymentWriteLimiter,
   requirePermission("payment:refund"),
   validate({ params: idParamSchema, body: refundPaymentSchema }),
   paymentController.refund

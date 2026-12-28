@@ -192,9 +192,17 @@ model User {
   email           String    @unique
   password        String
   role            UserRole  @default(CUSTOMER)
-  isActive        Boolean   @default(true)
-  passwordVersion Int       @default(1)
-  lastLoginAt     DateTime?
+  isActive            Boolean   @default(true)
+  passwordVersion     Int       @default(1)
+  emailVerified       Boolean   @default(false)
+  emailVerifiedAt     DateTime?
+  failedLoginAttempts Int       @default(0)
+  lockoutUntil        DateTime?
+  totpEnabled         Boolean   @default(false)
+  totpSecretEnc       String?
+  totpEnabledAt       DateTime?
+  totpLastStep        Int?
+  lastLoginAt         DateTime?
 
   customer             Customer?
   assignedCustomers    Customer[]        @relation("AgentCustomers")
@@ -239,6 +247,10 @@ model User {
   privacyRequestsOwned PrivacyRequest[]         @relation("PrivacyOwner")
   privacyRequestsMade  PrivacyRequest[]         @relation("PrivacyCreator")
   privacyRequestsRev   PrivacyRequest[]         @relation("PrivacyReviewer")
+  sessions             Session[]                @relation("UserSessions")
+  mfaRecoveryCodes     MfaRecoveryCode[]        @relation("UserRecoveryCodes")
+  emailVerifyTokens    EmailVerificationToken[] @relation("UserEmailTokens")
+  passwordResetTokens  PasswordResetToken[]     @relation("UserResetTokens")
   notifications        Notification[]
   auditLogs            AuditLog[]
 
@@ -912,6 +924,8 @@ model EndorsementRequest {
   premiumDelta     Decimal           @default(0) @db.Decimal(12, 2)
   gstDelta         Decimal           @default(0) @db.Decimal(12, 2)
   totalDelta       Decimal           @default(0) @db.Decimal(12, 2)
+  adjustmentType   String?
+  creditDue        Decimal           @default(0) @db.Decimal(12, 2)
   status           EndorsementStatus @default(PENDING)
   reviewedById     Int?
   reviewedAt       DateTime?
@@ -1026,4 +1040,75 @@ model PrivacyRequest {
 
   @@index([userId])
   @@index([status])
+}
+
+model Session {
+  id                  String    @id @default(uuid())
+  familyId            String
+  userId              Int
+  refreshTokenHash    String    @unique
+  replacedBySessionId String?
+  csrfTokenHash       String
+  mfaVerified         Boolean   @default(false)
+  userAgent           String?
+  ipAddress           String?
+  expiresAt           DateTime
+  lastUsedAt          DateTime  @default(now())
+  revokedAt           DateTime?
+  revokeReason        String?
+  createdAt           DateTime  @default(now())
+
+  user User @relation("UserSessions", fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, revokedAt])
+  @@index([familyId])
+  @@index([expiresAt])
+}
+
+model MfaRecoveryCode {
+  id        Int       @id @default(autoincrement())
+  userId    Int
+  codeHash  String
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation("UserRecoveryCodes", fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, usedAt])
+}
+
+model EmailVerificationToken {
+  id        Int       @id @default(autoincrement())
+  userId    Int
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation("UserEmailTokens", fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model PasswordResetToken {
+  id        Int       @id @default(autoincrement())
+  userId    Int
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation("UserResetTokens", fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model RateLimitBucket {
+  key     String   @id
+  count   Int      @default(0)
+  resetAt DateTime
+
+  @@index([resetAt])
 }

@@ -1,4 +1,5 @@
 const express = require("express");
+const { getEnv } = require("../config/env");
 const planService = require("../services/plan.service");
 const pricingService = require("../services/pricing.service");
 const privacyService = require("../services/privacy.service");
@@ -20,8 +21,23 @@ const PUBLIC_PATHS = [
   "/login",
 ];
 
+function getPublicSeoSettings() {
+  try {
+    const env = getEnv();
+    return {
+      publicBaseUrl: env.publicBaseUrl,
+      allowIndexing: env.allowIndexing,
+    };
+  } catch {
+    return {
+      publicBaseUrl: "http://localhost:5173",
+      allowIndexing: false,
+    };
+  }
+}
+
 function buildSitemapXml(baseUrl) {
-  const cleanBase = String(baseUrl || "http://localhost:5173").replace(/\/+$/, "");
+  const cleanBase = String(baseUrl || getPublicSeoSettings().publicBaseUrl).replace(/\/+$/, "");
   const today = new Date().toISOString().slice(0, 10);
   const urls = PUBLIC_PATHS.map(
     (p) => `  <url>
@@ -33,7 +49,19 @@ function buildSitemapXml(baseUrl) {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
 }
 
+router.use((_req, res, next) => {
+  const { allowIndexing } = getPublicSeoSettings();
+  if (!allowIndexing) {
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  }
+  next();
+});
+
 router.use(createApiLimiter());
+
+router.get("/seo-config", (_req, res) => {
+  res.json({ success: true, data: getPublicSeoSettings() });
+});
 
 router.get("/plans", async (_req, res) => {
   const plans = await planService.listPlans({}, null);
@@ -69,28 +97,33 @@ router.get("/add-ons", async (req, res) => {
   res.json({ success: true, data });
 });
 
-router.post("/quote", validate({ body: quoteRequestSchema }), async (req, res) => {
-  // Public estimator never saves to DB and never accepts client prices.
-  const data = await planService.calculateQuote(req.body);
-  res.json({
-    success: true,
-    demoDisclaimer: "DEMO — not a real insurer, test payments only",
-    data,
-  });
-});
+// Strict rate limit & 8kb body cap are mounted in app.js before global express.json().
+// Strictly read-only (writes nothing to DB).
+router.post(
+  "/quote",
+  validate({ body: quoteRequestSchema }),
+  async (req, res) => {
+    const data = await planService.calculateQuote(req.body);
+    res.json({
+      success: true,
+      demoDisclaimer: "DEMO — not a real insurer, test payments only",
+      data,
+    });
+  }
+);
 
 router.get("/privacy-notice", async (_req, res) => {
   const data = await privacyService.getPrivacyNotice();
   res.json({ success: true, data });
 });
 
-router.get("/sitemap.xml", (req, res) => {
-  const proto = req.protocol || "http";
-  const host = req.get("host") || "localhost:5173";
+router.get("/sitemap.xml", (_req, res) => {
+  const { publicBaseUrl } = getPublicSeoSettings();
   res.setHeader("Content-Type", "application/xml; charset=utf-8");
-  res.send(buildSitemapXml(`${proto}://${host}`));
+  res.send(buildSitemapXml(publicBaseUrl));
 });
 
 module.exports = router;
 module.exports.PUBLIC_PATHS = PUBLIC_PATHS;
 module.exports.buildSitemapXml = buildSitemapXml;
+module.exports.getPublicSeoSettings = getPublicSeoSettings;

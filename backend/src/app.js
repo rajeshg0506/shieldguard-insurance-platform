@@ -1,3 +1,5 @@
+const fs = require("fs");
+const path = require("path");
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
@@ -6,10 +8,11 @@ const morgan = require("morgan");
 const { getEnv } = require("./config/env");
 const routes = require("./routes");
 const { requestIdMiddleware } = require("./middleware/requestId.middleware");
-const { createApiLimiter, createWebhookLimiter } = require("./middleware/rateLimit.middleware");
+const { requireCsrfIfCookieAuth } = require("./middleware/csrf.middleware");
+const { createApiLimiter, createWebhookLimiter, createPublicQuoteLimiter } = require("./middleware/rateLimit.middleware");
 const { notFoundHandler, errorHandler } = require("./middleware/error.middleware");
 const webhookController = require("./controllers/webhook.controller");
-const { buildSitemapXml } = require("./routes/public.routes");
+const { buildSitemapXml, getPublicSeoSettings } = require("./routes/public.routes");
 
 function preValidateRazorpayWebhook(req, res, next) {
   const sig = req.get("x-razorpay-signature") || "";
@@ -66,6 +69,7 @@ function createApp() {
         return callback(null, false);
       },
       credentials: true,
+      allowedHeaders: ["Content-Type", "Authorization", "X-CSRF-Token", "Idempotency-Key"],
       exposedHeaders: ["Content-Disposition", "X-Request-Id"],
     })
   );
@@ -75,7 +79,6 @@ function createApp() {
   }
 
   // Mount Razorpay webhook strictly BEFORE express.json() so HMAC verifies the untouched raw body.
-  // Dedicated rate limit + fast header rejection run before parsing the body.
   app.post(
     "/api/webhooks/razorpay",
     createWebhookLimiter(),
@@ -84,31 +87,54 @@ function createApp() {
     webhookController.handleRazorpayWebhook
   );
 
+  // Strict body limit (8kb) for unauthenticated public quote estimator BEFORE global 1mb JSON parser.
+  app.use("/api/public/quote", createPublicQuoteLimiter(), express.json({ limit: "8kb" }));
+
   app.use(express.json({ limit: "1mb" }));
   app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
-  app.get("/", (_req, res) => {
-    res.json({
-      success: true,
-      service: "Insurance Management Platform API",
-      version: "2.0.0",
-      docs: "/api/health",
-    });
-  });
+  // Enforce CSRF double-submit token on state-changing cookie-authenticated API calls.
+  app.use("/api", requireCsrfIfCookieAuth);
 
-  app.get("/sitemap.xml", (req, res) => {
-    const base = `${req.protocol || "http"}://${req.get("host") || "localhost:5173"}`;
+  app.get("/sitemap.xml", (_req, res) => {
+    const { publicBaseUrl, allowIndexing } = getPublicSeoSettings();
+    if (!allowIndexing) res.setHeader("X-Robots-Tag", "noindex, nofollow");
     res.setHeader("Content-Type", "application/xml; charset=utf-8");
-    res.send(buildSitemapXml(base));
+    res.send(buildSitemapXml(publicBaseUrl));
   });
 
-  app.get("/robots.txt", (req, res) => {
-    const base = `${req.protocol || "http"}://${req.get("host") || "localhost:5173"}`;
+  app.get("/robots.txt", (_req, res) => {
+    const { publicBaseUrl, allowIndexing } = getPublicSeoSettings();
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
-    res.send(`User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${base}/sitemap.xml\n`);
+    if (!allowIndexing) {
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      return res.send("User-agent: *\nDisallow: /\n");
+    }
+    return res.send(`User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${publicBaseUrl}/sitemap.xml\n`);
   });
 
   app.use("/api", createApiLimiter(), routes);
+
+  // Serve built frontend static assets and SPA fallback for clean non-hash URL paths.
+  const frontendDist = path.resolve(__dirname, "../../frontend/dist");
+  const indexHtmlPath = path.join(frontendDist, "index.html");
+  if (fs.existsSync(indexHtmlPath)) {
+    app.use(express.static(frontendDist));
+    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
+      const { allowIndexing } = getPublicSeoSettings();
+      if (!allowIndexing) res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      res.sendFile(indexHtmlPath);
+    });
+  } else {
+    app.get("/", (_req, res) => {
+      res.json({
+        success: true,
+        service: "Insurance Management Platform API",
+        version: "2.0.0",
+        docs: "/api/health",
+      });
+    });
+  }
 
   app.use(notFoundHandler);
   app.use(errorHandler);

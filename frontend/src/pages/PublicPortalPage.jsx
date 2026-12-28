@@ -5,14 +5,14 @@ import { useSeoMeta } from "../utils/seo";
 import { CheckIcon, ShieldIcon } from "../components/Icons";
 
 const NAV_ITEMS = [
-  { id: "home", label: "Home" },
-  { id: "products", label: "Products" },
-  { id: "quote", label: "Quote Estimator" },
-  { id: "claim-help", label: "Claim Help" },
-  { id: "faq", label: "FAQ" },
-  { id: "contact", label: "Contact" },
-  { id: "privacy", label: "Privacy" },
-  { id: "terms", label: "Terms" },
+  { id: "home", path: "/", label: "Home" },
+  { id: "products", path: "/products", label: "Products" },
+  { id: "quote", path: "/quote", label: "Quote Estimator" },
+  { id: "claim-help", path: "/claim-help", label: "Claim Help" },
+  { id: "faq", path: "/faq", label: "FAQ" },
+  { id: "contact", path: "/contact", label: "Contact" },
+  { id: "privacy", path: "/privacy", label: "Privacy" },
+  { id: "terms", path: "/terms", label: "Terms" },
 ];
 
 const SEO_BY_PAGE = {
@@ -53,7 +53,8 @@ const SEO_BY_PAGE = {
 export default function PublicPortalPage({ activePage, onNavigate, onLogin }) {
   const pageKey = SEO_BY_PAGE[activePage] ? activePage : "home";
   const [title, desc] = SEO_BY_PAGE[pageKey];
-  useSeoMeta(title, desc);
+  const canonicalPath = pageKey === "home" ? "/" : `/${pageKey}`;
+  useSeoMeta(title, desc, canonicalPath);
 
   const [plans, setPlans] = useState([]);
   const [addOns, setAddOns] = useState([]);
@@ -168,21 +169,22 @@ export default function PublicPortalPage({ activePage, onNavigate, onLogin }) {
 
         <nav style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }} aria-label="Public navigation">
           {NAV_ITEMS.map((item) => (
-            <button
+            <a
               key={item.id}
-              type="button"
-              onClick={() => onNavigate(item.id)}
+              href={item.path}
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigate(item.id);
+              }}
               style={{
-                background: "none",
-                border: 0,
                 color: pageKey === item.id ? "#34d399" : "#cbd5e1",
                 fontWeight: pageKey === item.id ? 600 : 400,
                 fontSize: 13.5,
-                cursor: "pointer",
+                textDecoration: "none",
               }}
             >
               {item.label}
-            </button>
+            </a>
           ))}
           <button type="button" className="btn btn-primary btn-sm" onClick={onLogin}>
             Sign In / Register

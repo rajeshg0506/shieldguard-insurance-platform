@@ -13,12 +13,17 @@
 | `JWT_EXPIRES_IN` | `15m` | Access token lifetime |
 | `BCRYPT_SALT_ROUNDS` | `12` | bcrypt cost factor; must be >= 12 outside `test` |
 | `CORS_ORIGIN` | `http://localhost:5173` | Allowed frontend origin(s) |
+| `PUBLIC_BASE_URL` | `http://localhost:5173` | Canonical base URL for `sitemap.xml`, `robots.txt`, and `<link rel="canonical">` |
+| `ALLOW_INDEXING` | `false` | Keeps demo pages `noindex, nofollow` & `Disallow: /` unless set to `true` |
+| `SESSION_COOKIE_SECURE` | `NODE_ENV=production` | Optional override for `Secure` flag on HttpOnly auth cookies |
 | `MAX_UPLOAD_SIZE_MB` | `5` | Maximum uploaded file size |
 | `RATE_LIMIT_WINDOW_MS` | `900000` | Rate limit window (ms) |
 | `RATE_LIMIT_MAX` | `300` | General API requests per window per IP |
 | `AUTH_RATE_LIMIT_MAX` | `20` | Auth requests per window per IP |
+| `PUBLIC_QUOTE_RATE_LIMIT_MAX` | `20` | Unauthenticated public quote requests per window per IP |
 | `TRUST_PROXY` | `0` | Express `trust proxy` hop count |
-| `KYC_HMAC_KEY` | *(optional)* | Dedicated HMAC-SHA256 key for KYC duplicate detection (falls back to domain-separated `JWT_SECRET` subkey) |
+| `KYC_HMAC_KEY` | *(required outside `test`)* | Dedicated HMAC-SHA256 key for KYC duplicate detection |
+| `DATA_ENCRYPTION_KEY` | *(recommended; set before prod)* | Dedicated 32-byte key for AES-256-GCM encryption (TOTP secrets in 5A; national ID & bank details in 5B) |
 | `RAZORPAY_KEY_ID` | *(blank = disabled)* | Razorpay **TEST** key ID (`rzp_test_...`; `rzp_live_` rejected) |
 | `RAZORPAY_KEY_SECRET` | *(blank = disabled)* | Razorpay **TEST** key secret |
 | `RAZORPAY_WEBHOOK_SECRET` | *(blank = disabled)* | Razorpay webhook signing secret |

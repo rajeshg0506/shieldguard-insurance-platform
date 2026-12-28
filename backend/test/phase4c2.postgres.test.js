@@ -615,6 +615,7 @@ describe("Phase 4C-2 real-PostgreSQL free-look boundary, NCB renewals, endorseme
 
     const robotsRes = await fetch(`${baseUrl}/robots.txt`);
     assert.equal(robotsRes.status, 200);
-    assert.match(await robotsRes.text(), /Sitemap:/);
+    assert.equal(robotsRes.headers.get("x-robots-tag"), "noindex, nofollow");
+    assert.match(await robotsRes.text(), /Disallow: \//);
   });
 });

@@ -1,5 +1,6 @@
 const { z } = require("zod");
 const { dateInputSchema } = require("./common.validator");
+const { checkPasswordStrength } = require("../utils/passwordPolicy");
 
 const MAX_PASSWORD_BYTES = 72;
 
@@ -7,31 +8,37 @@ const passwordMaxBytesRefine = (val) => Buffer.byteLength(val, "utf8") <= MAX_PA
 
 const strongPasswordSchema = z
   .string()
-  .min(8, "Password must be at least 8 characters")
+  .min(12, "Password must be at least 12 characters")
   .max(MAX_PASSWORD_BYTES, `Password must not exceed ${MAX_PASSWORD_BYTES} bytes`)
-  .refine(passwordMaxBytesRefine, {
-    message: `Password must not exceed ${MAX_PASSWORD_BYTES} bytes in UTF-8`,
-  })
-  .regex(/[A-Za-z]/, "Password must contain at least one letter")
-  .regex(/[0-9]/, "Password must contain at least one number");
+  .superRefine((val, ctx) => {
+    const check = checkPasswordStrength(val);
+    if (!check.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: check.message,
+      });
+    }
+  });
 
 const registerSchema = z
   .object({
     name: z.string().trim().min(2, "Name must be at least 2 characters").max(120),
     email: z.string().trim().toLowerCase().email("Valid email address is required").max(180),
     password: strongPasswordSchema,
-    phone: z
-      .string()
-      .trim()
-      .min(7, "Phone number must be at least 7 characters")
-      .max(30),
+    phone: z.string().trim().min(7, "Phone number must be at least 7 characters").max(30),
     dob: dateInputSchema.refine((d) => d < new Date(), {
       message: "Date of birth must be in the past",
     }),
     address: z.string().trim().min(5, "Address must be at least 5 characters").max(300),
     emergencyContact: z.string().trim().max(120).optional().nullable(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    const check = checkPasswordStrength(data.password, { email: data.email, name: data.name });
+    if (!check.ok) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["password"], message: check.message });
+    }
+  });
 
 const loginSchema = z
   .object({
@@ -81,6 +88,42 @@ const acceptInvitationSchema = z
   })
   .strict();
 
+const mfaChallengeSchema = z
+  .object({
+    challengeToken: z.string().trim().min(20).max(2048).optional(),
+  })
+  .strict();
+
+const mfaVerifySchema = z
+  .object({
+    challengeToken: z.string().trim().min(20).max(2048).optional(),
+    code: z.string().trim().min(6, "Enter a 6-digit code or recovery code").max(32),
+  })
+  .strict();
+
+const emailRequestSchema = z
+  .object({
+    email: z.string().trim().toLowerCase().email("Valid email address is required").max(180).optional(),
+  })
+  .strict();
+
+const tokenOnlySchema = z
+  .object({
+    token: z.string().trim().min(32, "Valid token is required").max(256),
+  })
+  .strict();
+
+const resetPasswordSchema = z
+  .object({
+    token: z.string().trim().min(32, "Valid reset token is required").max(256),
+    newPassword: strongPasswordSchema,
+  })
+  .strict();
+
+const sessionIdParamSchema = z.object({
+  id: z.string().uuid("Valid session id is required"),
+});
+
 module.exports = {
   MAX_PASSWORD_BYTES,
   strongPasswordSchema,
@@ -89,4 +132,10 @@ module.exports = {
   updateProfileSchema,
   changePasswordSchema,
   acceptInvitationSchema,
+  mfaChallengeSchema,
+  mfaVerifySchema,
+  emailRequestSchema,
+  tokenOnlySchema,
+  resetPasswordSchema,
+  sessionIdParamSchema,
 };

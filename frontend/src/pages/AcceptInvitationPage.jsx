@@ -114,11 +114,11 @@ export default function AcceptInvitationPage({ onDone }) {
                     id="invite-password"
                     type="password"
                     required
-                    minLength={8}
+                    minLength={12}
                     autoComplete="new-password"
                     value={form.password}
                     onChange={(e) => setForm((p) => ({ ...p, password: e.target.value }))}
-                    placeholder="Letters & numbers"
+                    placeholder="Min 12 chars, letters & numbers"
                   />
                 </div>
                 <div className="form-field">
@@ -127,7 +127,7 @@ export default function AcceptInvitationPage({ onDone }) {
                     id="invite-confirm"
                     type="password"
                     required
-                    minLength={8}
+                    minLength={12}
                     autoComplete="new-password"
                     value={form.confirmPassword}
                     onChange={(e) => setForm((p) => ({ ...p, confirmPassword: e.target.value }))}
