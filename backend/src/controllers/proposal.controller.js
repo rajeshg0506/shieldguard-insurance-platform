@@ -1,4 +1,5 @@
 const proposalService = require("../services/proposal.service");
+const policyService = require("../services/policy.service");
 
 const list = async (req, res) => {
   const data = await proposalService.listProposals(req.user, req.validated.query);
@@ -35,9 +36,27 @@ const review = async (req, res) => {
   });
 };
 
+const issuePolicy = async (req, res) => {
+  const data = await policyService.createPolicy(
+    req.user,
+    {
+      proposalId: req.validated.params.id,
+      ...(req.body?.startDate ? { startDate: new Date(req.body.startDate) } : {}),
+      ...(req.body?.notes ? { notes: String(req.body.notes).slice(0, 1000) } : {}),
+    },
+    { ipAddress: req.ip }
+  );
+  res.status(201).json({
+    success: true,
+    message: "Policy issued in PENDING_PAYMENT status",
+    data,
+  });
+};
+
 module.exports = {
   list,
   getById,
   create,
   review,
+  issuePolicy,
 };

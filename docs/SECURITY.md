@@ -23,6 +23,9 @@ Status legend: **Done** | **Partial** | **Planned (Phase X)**
 | Authorization | Two-person FINANCE offline payment verification with same-customer proof doc | **Done (Phase 2 / 3)** | Mandatory ref & same-customer proof doc; recorder != verifier |
 | Authorization | Isolated role dashboard APIs & React 403 guards | **Done (Phase 3)** | Exact key sets verified on real PostgreSQL; cross-role returns `403` |
 | Configuration | Typed min/max/TTL validation + audit logging on `SystemConfig` | **Done (Phase 3)** | `CONFIG_RULES` in `config.service.js` |
+| Authorization | Proposal approver != Policy issuer (different UNDERWRITER) | **Done (Phase 4A)** | `Policy.proposalId`, `assertNotSelfApproval` on both creator and reviewer |
+| Authorization | KYC maker-checker (`actor != submittedById`) & masked ID | **Done (Phase 4A)** | Proposal approval & policy issuance require `KYC VERIFIED` |
+| Data Integrity | Policy starts `PENDING_PAYMENT`, never `ACTIVE` without payment | **Done (Phase 4A)** | Exact `BigInt` pricing, per-product GST, `PremiumSchedule` |
 | Data Integrity | Server-priced `PENDING` payments, no `/pay`, DB unique `(policyId, billingPeriod)` | **Done (Phase 1)** | Verified under parallel load on real PostgreSQL |
 | Data Integrity | Fail-closed row lock helper (`lockPolicyRow`) | **Done (Step 0)** | Throws outside `test` if `$queryRaw` missing |
 | Data Integrity | Flat `$transaction` bodies with post-commit hydration (no `pg@9` concurrent client query warning) | **Done (Phase 3)** | `policy`, `customer`, `proposal`, `claim`, `payment`, `config` services |

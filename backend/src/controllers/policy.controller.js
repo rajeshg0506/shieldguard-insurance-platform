@@ -56,6 +56,40 @@ const renew = async (req, res) => {
   });
 };
 
+const revive = async (req, res) => {
+  const data = await policyService.revivePolicy(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Policy revival initiated (pending payment)",
+    data,
+  });
+};
+
+const getSchedule = async (req, res) => {
+  const data = await policyService.getPolicySchedule(req.user, req.validated.params.id);
+  res.json({ success: true, data });
+};
+
+const getNominees = async (req, res) => {
+  const data = await policyService.getPolicyNominees(req.user, req.validated.params.id);
+  res.json({ success: true, data });
+};
+
+const putNominees = async (req, res) => {
+  const data = await policyService.replacePolicyNominees(
+    req.user,
+    req.validated.params.id,
+    req.body.nominees,
+    { ipAddress: req.ip }
+  );
+  res.json({ success: true, message: "Nominees updated", data });
+};
+
 const cancel = async (req, res) => {
   const data = await policyService.cancelPolicy(
     req.user,
@@ -101,6 +135,10 @@ module.exports = {
   create,
   update,
   renew,
+  revive,
+  getSchedule,
+  getNominees,
+  putNominees,
   cancel,
   downloadCertificate,
   exportCsv,

@@ -125,6 +125,7 @@ export async function downloadFile(path, fallbackName, query) {
 export const api = {
   get: (path, query, options = {}) => request(path, { ...options, method: "GET", query }),
   post: (path, body, options = {}) => request(path, { ...options, method: "POST", body }),
+  put: (path, body, options = {}) => request(path, { ...options, method: "PUT", body }),
   patch: (path, body, options = {}) => request(path, { ...options, method: "PATCH", body }),
   del: (path, options = {}) => request(path, { ...options, method: "DELETE" }),
   upload: (path, formData) => request(path, { method: "POST", body: formData, timeoutMs: 30000 }),

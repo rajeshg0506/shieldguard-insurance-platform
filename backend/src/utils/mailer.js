@@ -43,8 +43,35 @@ async function sendStaffInvitation({ to, name, role, expiresAt, inviteToken }) {
   });
 }
 
+async function sendPremiumReminder({ to, policyNumber, billingPeriod, dueDate, graceUntil, amountInr, status }) {
+  return sendMail({
+    to,
+    subject: `Premium ${status === "GRACE" ? "overdue (grace period)" : "reminder"} for ${policyNumber}`,
+    template: "premium-reminder",
+    metadata: {
+      policyNumber,
+      billingPeriod,
+      status,
+      dueDate: dueDate instanceof Date ? dueDate.toISOString().slice(0, 10) : String(dueDate),
+      graceUntil: graceUntil instanceof Date ? graceUntil.toISOString().slice(0, 10) : String(graceUntil),
+      amountInr,
+    },
+  });
+}
+
+async function sendPolicyStatusNotice({ to, policyNumber, status, reason }) {
+  return sendMail({
+    to,
+    subject: `Policy ${policyNumber} status updated: ${status}`,
+    template: "policy-status",
+    metadata: { policyNumber, status, reason: reason || null },
+  });
+}
+
 module.exports = {
   sendMail,
   sendStaffInvitation,
+  sendPremiumReminder,
+  sendPolicyStatusNotice,
   maskEmail,
 };

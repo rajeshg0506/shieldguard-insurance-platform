@@ -147,6 +147,11 @@ describe("State machines & access control", () => {
   });
 
   it("enforces policy status transitions", () => {
+    assert.equal(canTransitionPolicy("PENDING_PAYMENT", "ACTIVE"), true);
+    assert.equal(canTransitionPolicy("PENDING_PAYMENT", "LAPSED"), true);
+    assert.equal(canTransitionPolicy("ACTIVE", "LAPSED"), true);
+    assert.equal(canTransitionPolicy("LAPSED", "PENDING_PAYMENT"), true);
+    assert.equal(canTransitionPolicy("LAPSED", "ACTIVE"), false);
     assert.equal(canTransitionPolicy("ACTIVE", "CANCELLED"), true);
     assert.equal(canTransitionPolicy("ACTIVE", "EXPIRED"), true);
     assert.equal(canTransitionPolicy("CANCELLED", "ACTIVE"), false);

@@ -14,6 +14,7 @@ import ClaimsOfficerDashboard from "./pages/dashboards/ClaimsOfficerDashboard";
 import FinanceDashboard from "./pages/dashboards/FinanceDashboard";
 import AdminDashboard from "./pages/dashboards/AdminDashboard";
 import PlansPage from "./pages/PlansPage";
+import KycPage from "./pages/KycPage";
 import ProposalsPage from "./pages/ProposalsPage";
 import PoliciesPage from "./pages/PoliciesPage";
 import ClaimsPage from "./pages/ClaimsPage";
@@ -29,6 +30,7 @@ import SettingsPage from "./pages/SettingsPage";
 const PAGE_ROLES = {
   dashboard: null,
   plans: null,
+  kyc: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
   proposals: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
   policies: null,
   claims: null,
@@ -132,6 +134,8 @@ function AppShell() {
     switch (page) {
       case "plans":
         return <PlansPage onNavigate={navigate} />;
+      case "kyc":
+        return <KycPage />;
       case "proposals":
         return <ProposalsPage />;
       case "policies":

@@ -23,8 +23,12 @@
   - `FINANCE` → `GET /api/dashboard/finance` (`FinanceDashboard.jsx`)
   - `ADMIN` → `GET /api/dashboard/admin` (`AdminDashboard.jsx`)
 
-## Policy Issuance & Dual Approval Controls (Phase 2 & 3)
-- **Who can create/issue policies**: `UNDERWRITER` only (`policy:create`, `policy:update`, `policy:renew`, `policy:cancel`). `ADMIN` and `AGENT` cannot issue, renew, cancel, or edit policies.
+## Policy Issuance & Dual Approval Controls (Phase 2, 3 & 4A)
+- **Proposal → Policy separation (Check #1)**: `Policy.proposalId` links every newly issued policy to its approved `Proposal`. `POST /api/policies` and `POST /api/proposals/:id/issue-policy` both lock the `Proposal` row `FOR UPDATE`, verify `APPROVED` + `KYC VERIFIED`, and block **both** `proposal.createdById` and `proposal.reviewedById` from issuing the policy (`SELF_APPROVAL_BLOCKED`). A **different `UNDERWRITER`** must issue the policy; `ADMIN` and `AGENT` cannot issue, renew, revive, cancel, or edit policies.
+- **Never `ACTIVE` before payment**: Policies issued from approved proposals start in **`PENDING_PAYMENT`** (Phase 4B verified Razorpay/offline payment will transition `PENDING_PAYMENT → ACTIVE`).
+- **Server-side pricing & GST (`pricing.service.js`)**: Exact `BigInt` minor-unit math with catalog add-ons and per-product GST config keys (Health/Life default `0%` exempt since 22 Sep 2025; unknown product types fail closed).
+- **`PremiumSchedule` & reminders (`schedule.service.js`)**: Exact paisa split (remainder on final installment), `UPCOMING → DUE → GRACE → LAPSED` synced by `jobs/statusSync.js`, `revive` moves `LAPSED → PENDING_PAYMENT` within `policy.revival_window_days`, and reminders route through `utils/mailer.js` with masked emails.
+- **After-commit hydration guarantee**: Across `policy`, `customer`, `proposal`, `claim`, `payment`, `config`, `pricing`, and `kyc` services, all money math, row locking, ownership checks, state transitions, and maker-checker assertions finish *inside* `prisma.$transaction(...)`; post-commit `findUnique({ include })` calls are used strictly for display serialization.
 - **Claim approval limit snapshot**: `Claim.approvalLimitSnapshot` is captured at claim creation so changes to `claims.single_approval_limit_inr` only apply to newly created claims.
 - **Dual claim approval amounts**: `Claim.firstApprovedAmount` and `Claim.secondApprovedAmount` are persisted. If the second officer changes the amount, two-person approval restarts (`CLAIM_APPROVAL_RESTARTED`) with that officer as `firstApprover`.
 - **Last active ADMIN protection**: `assertNotLastActiveAdmin` locks active `ADMIN` rows `FOR UPDATE` and refuses deactivating or demoting the final active `ADMIN`.

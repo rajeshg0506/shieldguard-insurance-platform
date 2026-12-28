@@ -38,5 +38,11 @@ router.patch(
   validate({ params: idParamSchema, body: reviewProposalSchema }),
   proposalController.review
 );
+router.post(
+  "/:id/issue-policy",
+  requirePermission("policy:create"),
+  validate({ params: idParamSchema }),
+  proposalController.issuePolicy
+);
 
 module.exports = router;

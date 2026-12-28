@@ -161,6 +161,20 @@ describe(
       });
       proofDocId = proofDoc.id;
 
+      // Phase 4A requires customer KYC VERIFIED before underwriting approval of proposals.
+      await prisma.kycRecord.create({
+        data: {
+          customerId: custAId,
+          documentType: "PAN",
+          documentNumberMasked: "ABXXXX234F",
+          status: "VERIFIED",
+          submittedById: users.custA.id,
+          submittedAt: new Date(),
+          verifiedById: users.uw.id,
+          verifiedAt: new Date(),
+        },
+      });
+
       const prop1 = await prisma.proposal.create({
         data: {
           proposalNumber: "PRP-P2-AGENT",

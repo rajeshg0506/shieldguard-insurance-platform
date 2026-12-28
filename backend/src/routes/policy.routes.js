@@ -9,9 +9,11 @@ const {
   createPolicySchema,
   updatePolicySchema,
   renewPolicySchema,
+  revivePolicySchema,
   cancelPolicySchema,
   expiringQuerySchema,
 } = require("../validators/policy.validator");
+const { putNomineesSchema } = require("../validators/nominee.validator");
 
 const router = express.Router();
 
@@ -52,6 +54,30 @@ router.get(
   requirePermission("policy:read"),
   validate({ params: idParamSchema }),
   policyController.downloadCertificate
+);
+router.get(
+  "/:id/schedule",
+  requirePermission("policy:read"),
+  validate({ params: idParamSchema }),
+  policyController.getSchedule
+);
+router.get(
+  "/:id/nominees",
+  requirePermission("policy:read"),
+  validate({ params: idParamSchema }),
+  policyController.getNominees
+);
+router.put(
+  "/:id/nominees",
+  requirePermission("policy:nominees"),
+  validate({ params: idParamSchema, body: putNomineesSchema }),
+  policyController.putNominees
+);
+router.post(
+  "/:id/revive",
+  requirePermission("policy:revive"),
+  validate({ params: idParamSchema, body: revivePolicySchema }),
+  policyController.revive
 );
 router.patch(
   "/:id",

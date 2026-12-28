@@ -29,6 +29,13 @@ const NAV_ITEMS = [
     roles: ["ADMIN", "AGENT", "UNDERWRITER", "CLAIMS_OFFICER", "FINANCE", "CUSTOMER"],
   },
   {
+    id: "kyc",
+    label: "KYC",
+    icon: ShieldIcon,
+    section: "Operations",
+    roles: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
+  },
+  {
     id: "proposals",
     label: "Proposals",
     icon: FileTextIcon,

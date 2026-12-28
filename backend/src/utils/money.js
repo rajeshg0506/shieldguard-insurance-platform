@@ -69,9 +69,14 @@ function formatMinorUnits(units) {
   return `${negative ? "-" : ""}${whole}.${frac}`;
 }
 
-function formatCurrency(amount, currency = "USD") {
+function multiplyBpsRoundHalfUp(units, bps) {
+  const b = BigInt(Math.round(Number(bps)));
+  return divideMinorUnitsRoundHalfUp(units * b, 10000);
+}
+
+function formatCurrency(amount, currency = "INR") {
   const num = toNumber(amount, 0);
-  return new Intl.NumberFormat("en-US", {
+  return new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency,
     minimumFractionDigits: 2,
@@ -85,6 +90,7 @@ module.exports = {
   toMinorUnits,
   fromMinorUnits,
   divideMinorUnitsRoundHalfUp,
+  multiplyBpsRoundHalfUp,
   formatMinorUnits,
   formatCurrency,
 };

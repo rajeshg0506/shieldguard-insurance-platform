@@ -1,7 +1,8 @@
 const prisma = require("../config/prisma");
 const { BadRequestError, NotFoundError } = require("../utils/errors");
-const { roundMoney, toNumber } = require("../utils/money");
+const { toNumber } = require("../utils/money");
 const { recordAudit } = require("./audit.service");
+const { computePricingExact, getGstRateBpsForPlan, resolveGstConfigKey } = require("./pricing.service");
 
 function serializePlan(plan) {
   return {
@@ -13,75 +14,12 @@ function serializePlan(plan) {
   };
 }
 
-function calculateQuoteBreakdown(plan, input) {
-  const minCoverage = toNumber(plan.minCoverage);
-  const maxCoverage = toNumber(plan.maxCoverage);
-  const baseAnnualRate = toNumber(plan.baseAnnualRate);
-  const defaultDeductible = toNumber(plan.defaultDeductible);
-
-  if (input.coverageAmount < minCoverage || input.coverageAmount > maxCoverage) {
-    throw new BadRequestError(
-      `Coverage amount for ${plan.name} must be between ${minCoverage} and ${maxCoverage}`
-    );
-  }
-
-  const deductible =
-    input.deductible !== undefined ? input.deductible : defaultDeductible;
-  if (deductible >= input.coverageAmount) {
-    throw new BadRequestError("Deductible must be less than coverage amount");
-  }
-
-  // Coverage scaling relative to the plan's baseline minimum coverage.
-  const coverageRatio = input.coverageAmount / Math.max(minCoverage, 1);
-  const coverageFactor = 0.65 + 0.35 * coverageRatio;
-
-  // Transparent age risk factor.
-  let ageFactor = 1.0;
-  if (input.age < 26) ageFactor = 1.15;
-  else if (input.age >= 45 && input.age < 60) ageFactor = 1.25;
-  else if (input.age >= 60) ageFactor = 1.55;
-
-  // Higher deductibles earn a modest discount (capped at 20%).
-  const deductibleRatio = Math.min(deductible / input.coverageAmount, 0.2);
-  const deductibleDiscount = 1 - Math.min(deductibleRatio * 1.2, 0.2);
-
-  // Payment-frequency administrative adjustment.
-  const cycleMultiplier =
-    input.billingCycle === "MONTHLY" ? 1.04 : input.billingCycle === "QUARTERLY" ? 1.02 : 1.0;
-
-  const annualPremium = roundMoney(
-    baseAnnualRate * coverageFactor * ageFactor * deductibleDiscount * cycleMultiplier
-  );
-
-  const totalTermPremium = roundMoney(annualPremium * (input.durationMonths / 12));
-  const installments =
-    input.billingCycle === "MONTHLY"
-      ? input.durationMonths
-      : input.billingCycle === "QUARTERLY"
-        ? Math.max(1, Math.ceil(input.durationMonths / 3))
-        : Math.max(1, Math.ceil(input.durationMonths / 12));
-  const perInstallmentAmount = roundMoney(totalTermPremium / installments);
-
-  return {
-    plan: serializePlan(plan),
-    inputs: {
-      coverageAmount: roundMoney(input.coverageAmount),
-      deductible: roundMoney(deductible),
-      age: input.age,
-      billingCycle: input.billingCycle,
-      durationMonths: input.durationMonths,
-    },
-    factors: {
-      coverageFactor: roundMoney(coverageFactor),
-      ageFactor: roundMoney(ageFactor),
-      deductibleDiscount: roundMoney(deductibleDiscount),
-      cycleMultiplier,
-    },
-    annualPremium,
-    totalTermPremium,
-    installments,
-    perInstallmentAmount,
+function calculateQuoteBreakdown(plan, input, gstInfo = null) {
+  const effectiveGst = gstInfo || {
+    key: resolveGstConfigKey(plan),
+    gstRateBps: 0,
   };
+  return computePricingExact(plan, input, effectiveGst);
 }
 
 async function listPlans(query = {}, user = null) {
@@ -167,7 +105,8 @@ async function calculateQuote(input) {
   if (!plan || !plan.isActive) {
     throw new NotFoundError("Policy plan not found or inactive");
   }
-  return calculateQuoteBreakdown(plan, input);
+  const gstInfo = await getGstRateBpsForPlan(plan);
+  return calculateQuoteBreakdown(plan, input, gstInfo);
 }
 
 module.exports = {

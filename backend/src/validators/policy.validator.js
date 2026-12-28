@@ -1,12 +1,11 @@
 const { z } = require("zod");
 const {
   dateInputSchema,
-  nonNegativeMoneySchema,
   paginationQuerySchema,
   positiveMoneySchema,
 } = require("./common.validator");
 
-const policyStatusEnum = z.enum(["ACTIVE", "EXPIRED", "CANCELLED"]);
+const policyStatusEnum = z.enum(["PENDING_PAYMENT", "ACTIVE", "LAPSED", "EXPIRED", "CANCELLED"]);
 const billingCycleEnum = z.enum(["MONTHLY", "QUARTERLY", "ANNUAL"]);
 
 const listPoliciesQuerySchema = paginationQuerySchema.extend({
@@ -16,28 +15,16 @@ const listPoliciesQuerySchema = paginationQuerySchema.extend({
   expiringDays: z.coerce.number().int().min(1).max(365).optional(),
 });
 
+// Controlled issuance: client supplies ONLY proposalId (+ optional startDate/notes).
+// Customer, plan, coverage, deductible, GST, and premium come strictly from the approved proposal.
 const createPolicySchema = z
   .object({
-    customerId: z.coerce.number().int().positive(),
-    planId: z.coerce.number().int().positive().optional().nullable(),
-    policyType: z.string().trim().min(2).max(80),
-    premiumAmount: positiveMoneySchema,
-    coverageAmount: positiveMoneySchema,
-    deductible: nonNegativeMoneySchema.default(0),
-    billingCycle: billingCycleEnum.default("ANNUAL"),
-    startDate: dateInputSchema,
-    endDate: dateInputSchema,
+    proposalId: z.coerce.number().int().positive(),
+    startDate: dateInputSchema.optional(),
+    durationMonths: z.coerce.number().int().min(1).max(120).optional(),
     notes: z.string().trim().max(1000).optional().nullable(),
   })
-  .strict()
-  .refine((data) => data.endDate > data.startDate, {
-    message: "End date must be after start date",
-    path: ["endDate"],
-  })
-  .refine((data) => data.deductible < data.coverageAmount, {
-    message: "Deductible must be less than coverage amount",
-    path: ["deductible"],
-  });
+  .strict();
 
 // Direct PATCH cannot alter status, dates, or financial terms.
 const updatePolicySchema = z
@@ -56,6 +43,12 @@ const renewPolicySchema = z
   })
   .strict();
 
+const revivePolicySchema = z
+  .object({
+    notes: z.string().trim().min(5, "Revival notes (at least 5 characters) are required").max(500),
+  })
+  .strict();
+
 const cancelPolicySchema = z
   .object({
     reason: z.string().trim().min(5, "Cancellation reason must be at least 5 characters").max(500),
@@ -71,6 +64,7 @@ module.exports = {
   createPolicySchema,
   updatePolicySchema,
   renewPolicySchema,
+  revivePolicySchema,
   cancelPolicySchema,
   expiringQuerySchema,
 };

@@ -4,15 +4,16 @@ import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { formatCurrency } from "../utils/format";
 import { CheckIcon, CalculatorIcon, PlusIcon } from "../components/Icons";
-import { EmptyState, LoadingState, Modal } from "../components/UI";
+import { EmptyState, LoadingState } from "../components/UI";
 
 export default function PlansPage({ onNavigate }) {
   const { user } = useAuth();
   const { showToast } = useToast();
-  const isUnderwriter = user?.role === "UNDERWRITER";
+  const canSaveQuote = user?.role === "CUSTOMER" || user?.role === "AGENT";
 
   const [plans, setPlans] = useState([]);
-  const [customers, setCustomers] = useState([]);
+  const [addOns, setAddOns] = useState([]);
+  const [selectedAddOns, setSelectedAddOns] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedPlan, setSelectedPlan] = useState(null);
   const [quoteForm, setQuoteForm] = useState({
@@ -23,21 +24,18 @@ export default function PlansPage({ onNavigate }) {
     deductible: 500,
   });
   const [quoteResult, setQuoteResult] = useState(null);
+  const [savedQuote, setSavedQuote] = useState(null);
   const [quoting, setQuoting] = useState(false);
-
-  const [issueOpen, setIssueOpen] = useState(false);
-  const [issueCustomerId, setIssueCustomerId] = useState("");
-  const [issuing, setIssuing] = useState(false);
+  const [savingQuote, setSavingQuote] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    const reqs = [api.get("/plans")];
-    if (isUnderwriter) reqs.push(api.get("/customers", { limit: 100 }));
-    Promise.all(reqs)
-      .then(([res, cRes]) => {
+    Promise.all([api.get("/plans"), api.get("/quotes/add-ons")])
+      .then(([res, addRes]) => {
         if (cancelled) return;
         const list = res.data || [];
         setPlans(list);
+        setAddOns(addRes.data || []);
         if (list.length > 0) {
           const first = list[0];
           setSelectedPlan((cur) => cur || first);
@@ -49,7 +47,6 @@ export default function PlansPage({ onNavigate }) {
             deductible: first.defaultDeductible,
           }));
         }
-        if (cRes) setCustomers(cRes.data?.items || []);
       })
       .catch((err) => {
         if (!cancelled) showToast(err.message, "error");
@@ -60,11 +57,13 @@ export default function PlansPage({ onNavigate }) {
     return () => {
       cancelled = true;
     };
-  }, [isUnderwriter, showToast]);
+  }, [showToast]);
 
   const selectPlan = (plan) => {
     setSelectedPlan(plan);
     setQuoteResult(null);
+    setSavedQuote(null);
+    setSelectedAddOns([]);
     setQuoteForm((prev) => ({
       ...prev,
       coverageAmount: Math.max(plan.minCoverage, Math.min(prev.coverageAmount, plan.maxCoverage)),
@@ -76,6 +75,7 @@ export default function PlansPage({ onNavigate }) {
     e.preventDefault();
     if (!selectedPlan) return;
     setQuoting(true);
+    setSavedQuote(null);
     try {
       const res = await api.post("/plans/quote", {
         planId: selectedPlan.id,
@@ -84,6 +84,7 @@ export default function PlansPage({ onNavigate }) {
         billingCycle: quoteForm.billingCycle,
         durationMonths: Number(quoteForm.durationMonths),
         deductible: Number(quoteForm.deductible),
+        addOnCodes: selectedAddOns,
       });
       setQuoteResult(res.data);
     } catch (err) {
@@ -93,34 +94,25 @@ export default function PlansPage({ onNavigate }) {
     }
   };
 
-  const handleIssuePolicy = async (e) => {
-    e.preventDefault();
-    if (!quoteResult || !issueCustomerId) return;
-    setIssuing(true);
+  const handleSaveQuote = async () => {
+    if (!selectedPlan) return;
+    setSavingQuote(true);
     try {
-      const start = new Date();
-      const end = new Date();
-      end.setMonth(end.getMonth() + quoteResult.inputs.durationMonths);
-
-      await api.post("/policies", {
-        customerId: Number(issueCustomerId),
-        planId: quoteResult.plan.id,
-        policyType: quoteResult.plan.policyType,
-        premiumAmount: quoteResult.totalTermPremium,
-        coverageAmount: quoteResult.inputs.coverageAmount,
-        deductible: quoteResult.inputs.deductible,
-        billingCycle: quoteResult.inputs.billingCycle,
-        startDate: start.toISOString(),
-        endDate: end.toISOString(),
-        notes: `Issued from quote calculator (${quoteResult.plan.code})`,
+      const res = await api.post("/quotes", {
+        planId: selectedPlan.id,
+        coverageAmount: Number(quoteForm.coverageAmount),
+        age: Number(quoteForm.age),
+        billingCycle: quoteForm.billingCycle,
+        durationMonths: Number(quoteForm.durationMonths),
+        deductible: Number(quoteForm.deductible),
+        addOnCodes: selectedAddOns,
       });
-      showToast("Policy issued from quote!");
-      setIssueOpen(false);
-      onNavigate("policies");
+      setSavedQuote(res.data);
+      showToast(`Quote ${res.data?.quoteNumber} saved with locked server pricing & GST`);
     } catch (err) {
       showToast(err.message, "error");
     } finally {
-      setIssuing(false);
+      setSavingQuote(false);
     }
   };
 
@@ -274,6 +266,31 @@ export default function PlansPage({ onNavigate }) {
               </div>
 
               <div className="form-field full">
+                <label>Optional Add-ons (server-priced)</label>
+                <div style={{ display: "grid", gap: 6, fontSize: 13 }}>
+                  {addOns
+                    .filter((a) => a.types.includes(selectedPlan.policyType))
+                    .map((a) => {
+                      const checked = selectedAddOns.includes(a.code);
+                      return (
+                        <label key={a.code} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedAddOns((prev) =>
+                                checked ? prev.filter((c) => c !== a.code) : [...prev, a.code]
+                              )
+                            }
+                          />
+                          <span>{a.label} (+{(a.rateBps / 100).toFixed(2)}% of base)</span>
+                        </label>
+                      );
+                    })}
+                </div>
+              </div>
+
+              <div className="form-field full">
                 <button type="submit" className="btn btn-primary" disabled={quoting}>
                   <CalculatorIcon /> {quoting ? "Calculating..." : "Calculate Premium"}
                 </button>
@@ -282,30 +299,36 @@ export default function PlansPage({ onNavigate }) {
 
             <div className="quote-summary-box">
               <div style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: "0.08em", color: "#34d399", fontWeight: 700 }}>
-                Estimated Quote Breakdown
+                Server Quote Breakdown (INR)
               </div>
               {!quoteResult ? (
                 <p style={{ color: "#cbd5e1", fontSize: 14, lineHeight: 1.6, marginTop: 12 }}>
-                  Adjust coverage, age, deductible, and billing cycle, then click{" "}
-                  <strong>Calculate Premium</strong> to see exact server-computed pricing and installment amounts.
+                  Adjust coverage, age, deductible, add-ons, and billing cycle, then click{" "}
+                  <strong>Calculate Premium</strong> to see exact server-computed pricing and configurable GST.
                 </p>
               ) : (
                 <>
                   <div className="quote-row">
-                    <span>Coverage Factor</span>
-                    <span>{quoteResult.factors.coverageFactor}x</span>
+                    <span>Base Premium</span>
+                    <span>{formatCurrency(quoteResult.basePremium)}</span>
                   </div>
                   <div className="quote-row">
-                    <span>Age Risk Factor</span>
-                    <span>{quoteResult.factors.ageFactor}x</span>
+                    <span>Add-ons</span>
+                    <span>{formatCurrency(quoteResult.addOnsTotal || 0)}</span>
                   </div>
                   <div className="quote-row">
-                    <span>Deductible Adjustment</span>
-                    <span>{quoteResult.factors.deductibleDiscount}x</span>
+                    <span>Deductible Discount</span>
+                    <span>-{formatCurrency(quoteResult.discountTotal || 0)}</span>
                   </div>
                   <div className="quote-row">
-                    <span>Annualized Premium</span>
-                    <span>{formatCurrency(quoteResult.annualPremium)}</span>
+                    <span>Taxable Net Premium</span>
+                    <span>{formatCurrency(quoteResult.taxableAmount ?? quoteResult.annualPremium)}</span>
+                  </div>
+                  <div className="quote-row">
+                    <span>
+                      GST ({quoteResult.gst?.ratePercent ?? 0}%{quoteResult.gst?.exempt ? " Exempt" : ""})
+                    </span>
+                    <span>{formatCurrency(quoteResult.gstAmount || 0)}</span>
                   </div>
                   <div className="quote-row">
                     <span>Installments ({quoteResult.inputs.billingCycle})</span>
@@ -317,67 +340,35 @@ export default function PlansPage({ onNavigate }) {
                     <span>Total Term Premium</span>
                     <strong>{formatCurrency(quoteResult.totalTermPremium)}</strong>
                   </div>
-                  {isUnderwriter && (
+                  {canSaveQuote && (
                     <button
                       type="button"
                       className="btn btn-primary"
                       style={{ marginTop: 8, background: "#10b981", color: "#052e16" }}
-                      onClick={() => setIssueOpen(true)}
+                      disabled={savingQuote}
+                      onClick={handleSaveQuote}
                     >
-                      <PlusIcon /> Issue Policy From Quote
+                      <PlusIcon /> {savingQuote ? "Saving..." : "Save Quote for Proposal"}
                     </button>
+                  )}
+                  {savedQuote && (
+                    <div style={{ marginTop: 10, fontSize: 12.5, color: "#a7f3d0" }}>
+                      Saved <strong className="mono">{savedQuote.quoteNumber}</strong>.{" "}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ color: "#34d399", padding: "0 4px" }}
+                        onClick={() => onNavigate("proposals")}
+                      >
+                        Go to Proposals →
+                      </button>
+                    </div>
                   )}
                 </>
               )}
             </div>
           </div>
         </div>
-      )}
-
-      {issueOpen && (
-        <Modal
-          title="Issue Policy From Quote"
-          onClose={() => setIssueOpen(false)}
-          footer={
-            <>
-              <button type="button" className="btn btn-secondary" onClick={() => setIssueOpen(false)}>
-                Cancel
-              </button>
-              <button
-                type="submit"
-                form="issue-quote-form"
-                className="btn btn-primary"
-                disabled={issuing || !issueCustomerId}
-              >
-                {issuing ? "Issuing..." : "Issue Policy"}
-              </button>
-            </>
-          }
-        >
-          <form id="issue-quote-form" onSubmit={handleIssuePolicy} className="form-grid">
-            <div className="form-field full">
-              <label htmlFor="issue-customer">Select Policyholder</label>
-              <select
-                id="issue-customer"
-                required
-                value={issueCustomerId}
-                onChange={(e) => setIssueCustomerId(e.target.value)}
-              >
-                <option value="">Choose a customer...</option>
-                {customers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.user?.name} ({c.user?.email})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="form-field full" style={{ fontSize: 13.5, color: "var(--text-secondary)" }}>
-              Plan: <strong>{quoteResult?.plan?.name}</strong> • Coverage:{" "}
-              <strong>{formatCurrency(quoteResult?.inputs?.coverageAmount)}</strong> • Term Premium:{" "}
-              <strong>{formatCurrency(quoteResult?.totalTermPremium)}</strong>
-            </div>
-          </form>
-        </Modal>
       )}
     </div>
   );

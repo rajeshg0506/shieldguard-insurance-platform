@@ -14,6 +14,8 @@ const auditRoutes = require("./audit.routes");
 const adminRoutes = require("./admin.routes");
 const proposalRoutes = require("./proposal.routes");
 const commissionRoutes = require("./commission.routes");
+const quoteRoutes = require("./quote.routes");
+const kycRoutes = require("./kyc.routes");
 
 const router = express.Router();
 
@@ -76,6 +78,8 @@ router.use("/dashboard", dashboardRoutes);
 router.use("/notifications", notificationRoutes);
 router.use("/audit-logs", auditRoutes);
 router.use("/admin", adminRoutes);
+router.use("/quotes", quoteRoutes);
+router.use("/kyc", kycRoutes);
 router.use("/proposals", proposalRoutes);
 router.use("/commissions", commissionRoutes);
 

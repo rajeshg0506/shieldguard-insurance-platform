@@ -6,15 +6,19 @@ import { formatCurrency, formatDate } from "../utils/format";
 import { FileTextIcon, PlusIcon, SearchIcon } from "../components/Icons";
 import { EmptyState, LoadingState, Modal, Pagination, StatusBadge } from "../components/UI";
 
+const EMPTY_NOMINEE = { name: "", relationship: "Spouse", dob: "1992-01-01", sharePercent: 100, guardianName: "", phone: "" };
+
 export default function ProposalsPage() {
   const { user } = useAuth();
   const { showToast } = useToast();
   const canCreate = user?.role === "CUSTOMER" || user?.role === "AGENT";
   const canReview = user?.role === "UNDERWRITER";
+  const canIssue = user?.role === "UNDERWRITER";
 
   const [data, setData] = useState({ items: [], pagination: null });
   const [customers, setCustomers] = useState([]);
   const [plans, setPlans] = useState([]);
+  const [quotes, setQuotes] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState({ search: "", status: "" });
   const [page, setPage] = useState(1);
@@ -22,12 +26,19 @@ export default function ProposalsPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm, setCreateForm] = useState({
     customerId: "",
+    quoteId: "",
     planId: "",
     policyType: "Health",
     requestedCoverage: 500000,
     billingCycle: "ANNUAL",
     notes: "",
+    preExistingConditions: false,
+    smoker: false,
+    hospitalizedLast5Years: false,
+    existingPoliciesCount: 0,
+    assetCondition: "NA",
   });
+  const [nominees, setNominees] = useState([{ ...EMPTY_NOMINEE }]);
 
   const [reviewTarget, setReviewTarget] = useState(null);
   const [reviewForm, setReviewForm] = useState({ status: "APPROVED", reviewNotes: "" });
@@ -50,15 +61,22 @@ export default function ProposalsPage() {
       }),
       api.get("/plans"),
     ];
-    if (user?.role === "AGENT") {
-      reqs.push(api.get("/customers", { limit: 100 }));
-    }
+    if (canCreate) reqs.push(api.get("/quotes", { status: "ACTIVE", limit: 50 }));
+    if (user?.role === "AGENT") reqs.push(api.get("/customers", { limit: 100 }));
+
     Promise.all(reqs)
-      .then(([res, planRes, custRes]) => {
+      .then((results) => {
         if (cancelled) return;
-        setData(res.data);
-        setPlans(planRes.data || []);
-        if (custRes) setCustomers(custRes.data?.items || []);
+        setData(results[0].data);
+        setPlans(results[1].data || []);
+        let idx = 2;
+        if (canCreate) {
+          setQuotes(results[idx]?.data?.items || []);
+          idx += 1;
+        }
+        if (user?.role === "AGENT") {
+          setCustomers(results[idx]?.data?.items || []);
+        }
       })
       .catch((err) => {
         if (!cancelled) showToast(err.message, "error");
@@ -69,26 +87,52 @@ export default function ProposalsPage() {
     return () => {
       cancelled = true;
     };
-  }, [filters, page, reloadKey, showToast, user?.role]);
+  }, [canCreate, filters, page, reloadKey, showToast, user?.role]);
+
+  const nomineeShareTotal = nominees.reduce((sum, n) => sum + Number(n.sharePercent || 0), 0);
 
   const handleCreate = async (e) => {
     e.preventDefault();
+    if (nomineeShareTotal !== 100) {
+      showToast(`Nominee shares must total 100% (currently ${nomineeShareTotal}%)`, "error");
+      return;
+    }
     setSaving(true);
     try {
       const payload = {
-        policyType: createForm.policyType,
-        requestedCoverage: Number(createForm.requestedCoverage),
-        billingCycle: createForm.billingCycle,
         notes: createForm.notes || null,
+        declarations: {
+          preExistingConditions: createForm.preExistingConditions,
+          smoker: createForm.smoker,
+          hospitalizedLast5Years: createForm.hospitalizedLast5Years,
+          existingPoliciesCount: Number(createForm.existingPoliciesCount || 0),
+          assetCondition: createForm.assetCondition,
+        },
+        nominees: nominees.map((n) => ({
+          name: n.name.trim(),
+          relationship: n.relationship.trim(),
+          dob: n.dob,
+          sharePercent: Number(n.sharePercent),
+          guardianName: n.guardianName.trim() || null,
+          phone: n.phone.trim() || null,
+        })),
       };
       if (user?.role === "AGENT" && createForm.customerId) {
         payload.customerId = Number(createForm.customerId);
       }
-      if (createForm.planId) payload.planId = Number(createForm.planId);
+      if (createForm.quoteId) {
+        payload.quoteId = Number(createForm.quoteId);
+      } else {
+        payload.policyType = createForm.policyType;
+        payload.requestedCoverage = Number(createForm.requestedCoverage);
+        payload.billingCycle = createForm.billingCycle;
+        if (createForm.planId) payload.planId = Number(createForm.planId);
+      }
 
       await api.post("/proposals", payload);
-      showToast("Proposal submitted for underwriting");
+      showToast("Proposal submitted for underwriting review");
       setCreateOpen(false);
+      setNominees([{ ...EMPTY_NOMINEE }]);
       loadProposals();
     } catch (err) {
       showToast(err.message, "error");
@@ -116,13 +160,30 @@ export default function ProposalsPage() {
     }
   };
 
+  const handleIssuePolicy = async (proposal) => {
+    setSaving(true);
+    try {
+      const res = await api.post(`/proposals/${proposal.id}/issue-policy`, {});
+      showToast(`Policy ${res.data?.policyNumber} issued in PENDING_PAYMENT status`);
+      loadProposals();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const updateNominee = (idx, field, val) => {
+    setNominees((prev) => prev.map((n, i) => (i === idx ? { ...n, [field]: val } : n)));
+  };
+
   return (
     <div>
       <div className="page-header">
         <div>
           <h2>Proposals</h2>
           <p className="page-subtitle">
-            Submit insurance proposals and track underwriting decisions (approve, reject, or request info).
+            Quote → KYC → Underwriting → Policy Issued (PENDING_PAYMENT) by a different Underwriter.
           </p>
         </div>
         {canCreate && (
@@ -168,7 +229,7 @@ export default function ProposalsPage() {
           <EmptyState
             icon={<FileTextIcon size={32} />}
             title="No proposals found"
-            description="Submitted proposals awaiting or past underwriting review appear here."
+            description="Submit a proposal from a saved quote or plan."
           />
         ) : (
           <div className="table-wrap">
@@ -176,10 +237,10 @@ export default function ProposalsPage() {
               <thead>
                 <tr>
                   <th>Proposal #</th>
-                  <th>Customer</th>
+                  <th>Customer / KYC</th>
                   <th>Coverage</th>
-                  <th>Est. Premium</th>
-                  <th>Created</th>
+                  <th>Total (incl. GST)</th>
+                  <th>Nominees</th>
                   <th>Status</th>
                   <th>Actions</th>
                 </tr>
@@ -188,38 +249,63 @@ export default function ProposalsPage() {
                 {data.items.map((p) => {
                   const reviewable =
                     canReview && (p.status === "PENDING" || p.status === "INFO_REQUESTED");
+                  const canIssueThis = canIssue && p.status === "APPROVED" && !p.policy;
+                  const sameApprover = p.reviewedById === user?.id || p.createdById === user?.id;
+                  const kycStatus = p.customer?.kycRecord?.status || "PENDING";
                   return (
                     <tr key={p.id}>
                       <td>
                         <div className="cell-primary mono">{p.proposalNumber}</div>
-                        <div className="cell-sub">{p.policyType} • {p.billingCycle}</div>
+                        <div className="cell-sub">{p.policyType} • {p.billingCycle} • {formatDate(p.createdAt)}</div>
                       </td>
                       <td>
                         <div className="cell-primary">{p.customer?.user?.name}</div>
-                        <div className="cell-sub">{p.plan?.name || "Custom plan"}</div>
+                        <div className="cell-sub">KYC: <StatusBadge status={kycStatus} /></div>
                       </td>
                       <td>{formatCurrency(p.requestedCoverage)}</td>
-                      <td>{formatCurrency(p.estimatedPremium)}</td>
-                      <td>{formatDate(p.createdAt)}</td>
+                      <td>
+                        <div>{formatCurrency(p.estimatedPremium)}</div>
+                        <div className="cell-sub">GST {(p.gstRateBps || 0) / 100}% ({formatCurrency(p.gstAmount || 0)})</div>
+                      </td>
+                      <td>{p.nominees?.length || 0}</td>
                       <td>
                         <StatusBadge status={p.status} />
-                        {p.reviewNotes && <div className="cell-sub" style={{ maxWidth: 200 }}>{p.reviewNotes}</div>}
+                        {p.policy && <div className="cell-sub mono">{p.policy.policyNumber}</div>}
+                        {p.reviewNotes && <div className="cell-sub" style={{ maxWidth: 180 }}>{p.reviewNotes}</div>}
                       </td>
                       <td>
-                        {reviewable ? (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            onClick={() => {
-                              setReviewTarget(p);
-                              setReviewForm({ status: "APPROVED", reviewNotes: "" });
-                            }}
-                          >
-                            Review
-                          </button>
-                        ) : (
-                          <span className="cell-sub">{p.reviewedBy?.name || "—"}</span>
-                        )}
+                        <div className="row-actions">
+                          {reviewable && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => {
+                                setReviewTarget(p);
+                                setReviewForm({ status: "APPROVED", reviewNotes: "" });
+                              }}
+                            >
+                              Review
+                            </button>
+                          )}
+                          {canIssueThis && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={sameApprover || saving}
+                              title={
+                                sameApprover
+                                  ? "A different UNDERWRITER must issue the policy"
+                                  : "Issue policy in PENDING_PAYMENT status"
+                              }
+                              onClick={() => handleIssuePolicy(p)}
+                            >
+                              Issue Policy
+                            </button>
+                          )}
+                          {!reviewable && !canIssueThis && (
+                            <span className="cell-sub">{p.reviewedBy?.name || "—"}</span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -235,6 +321,7 @@ export default function ProposalsPage() {
       {createOpen && (
         <Modal
           title="Submit Insurance Proposal"
+          size="lg"
           onClose={() => setCreateOpen(false)}
           footer={
             <>
@@ -265,64 +352,121 @@ export default function ProposalsPage() {
                 </select>
               </div>
             )}
-            <div className="form-field">
-              <label>Plan (optional)</label>
+
+            <div className="form-field full">
+              <label>Convert Saved Quote (recommended — locks server pricing & GST)</label>
               <select
-                value={createForm.planId}
-                onChange={(e) => {
-                  const plan = plans.find((pl) => String(pl.id) === e.target.value);
-                  setCreateForm((p) => ({
-                    ...p,
-                    planId: e.target.value,
-                    policyType: plan ? plan.policyType : p.policyType,
-                  }));
-                }}
+                value={createForm.quoteId}
+                onChange={(e) => setCreateForm((p) => ({ ...p, quoteId: e.target.value }))}
               >
-                <option value="">Custom coverage</option>
-                {plans.map((pl) => (
-                  <option key={pl.id} value={pl.id}>
-                    {pl.name} ({pl.policyType})
+                <option value="">Or choose plan manually below...</option>
+                {quotes.map((q) => (
+                  <option key={q.id} value={q.id}>
+                    {q.quoteNumber} — {q.plan?.name} • {formatCurrency(q.totalTermPremium)} (GST {q.gstRateBps / 100}%)
                   </option>
                 ))}
               </select>
             </div>
-            <div className="form-field">
-              <label>Policy Type</label>
-              <select
-                value={createForm.policyType}
-                onChange={(e) => setCreateForm((p) => ({ ...p, policyType: e.target.value }))}
-              >
-                <option>Health</option>
-                <option>Life</option>
-                <option>Auto</option>
-                <option>Home</option>
-                <option>Travel</option>
-              </select>
+
+            {!createForm.quoteId && (
+              <>
+                <div className="form-field">
+                  <label>Plan (optional)</label>
+                  <select
+                    value={createForm.planId}
+                    onChange={(e) => {
+                      const plan = plans.find((pl) => String(pl.id) === e.target.value);
+                      setCreateForm((p) => ({
+                        ...p,
+                        planId: e.target.value,
+                        policyType: plan ? plan.policyType : p.policyType,
+                      }));
+                    }}
+                  >
+                    <option value="">Custom coverage</option>
+                    {plans.map((pl) => (
+                      <option key={pl.id} value={pl.id}>
+                        {pl.name} ({pl.policyType})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="form-field">
+                  <label>Policy Type</label>
+                  <select
+                    value={createForm.policyType}
+                    onChange={(e) => setCreateForm((p) => ({ ...p, policyType: e.target.value }))}
+                  >
+                    <option>Health</option>
+                    <option>Life</option>
+                    <option>Auto</option>
+                    <option>Home</option>
+                    <option>Travel</option>
+                  </select>
+                </div>
+                <div className="form-field">
+                  <label>Requested Coverage (INR)</label>
+                  <input
+                    type="number"
+                    required
+                    min="1000"
+                    step="100"
+                    value={createForm.requestedCoverage}
+                    onChange={(e) => setCreateForm((p) => ({ ...p, requestedCoverage: e.target.value }))}
+                  />
+                </div>
+                <div className="form-field">
+                  <label>Billing Cycle</label>
+                  <select
+                    value={createForm.billingCycle}
+                    onChange={(e) => setCreateForm((p) => ({ ...p, billingCycle: e.target.value }))}
+                  >
+                    <option value="ANNUAL">Annual</option>
+                    <option value="QUARTERLY">Quarterly</option>
+                    <option value="MONTHLY">Monthly</option>
+                  </select>
+                </div>
+              </>
+            )}
+
+            <div className="form-field full" style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+              <label>Declarations</label>
+              <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
+                <label><input type="checkbox" checked={createForm.preExistingConditions} onChange={(e) => setCreateForm((p) => ({ ...p, preExistingConditions: e.target.checked }))} /> Pre-existing condition</label>
+                <label><input type="checkbox" checked={createForm.smoker} onChange={(e) => setCreateForm((p) => ({ ...p, smoker: e.target.checked }))} /> Smoker / tobacco</label>
+                <label><input type="checkbox" checked={createForm.hospitalizedLast5Years} onChange={(e) => setCreateForm((p) => ({ ...p, hospitalizedLast5Years: e.target.checked }))} /> Hospitalized (last 5 yrs)</label>
+              </div>
             </div>
-            <div className="form-field">
-              <label>Requested Coverage (INR)</label>
-              <input
-                type="number"
-                required
-                min="1000"
-                step="100"
-                value={createForm.requestedCoverage}
-                onChange={(e) => setCreateForm((p) => ({ ...p, requestedCoverage: e.target.value }))}
-              />
+
+            <div className="form-field full" style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <label>Nominees (total shares must equal 100% — current: {nomineeShareTotal}%)</label>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setNominees((p) => [...p, { ...EMPTY_NOMINEE, sharePercent: 0 }])}
+                >
+                  Add Nominee
+                </button>
+              </div>
+              {nominees.map((nom, idx) => (
+                <div key={idx} className="form-grid" style={{ marginTop: 8, padding: 10, background: "var(--bg-subtle)", borderRadius: 8 }}>
+                  <input required placeholder="Full name" value={nom.name} onChange={(e) => updateNominee(idx, "name", e.target.value)} />
+                  <input required placeholder="Relationship" value={nom.relationship} onChange={(e) => updateNominee(idx, "relationship", e.target.value)} />
+                  <input type="date" required value={nom.dob} onChange={(e) => updateNominee(idx, "dob", e.target.value)} />
+                  <input type="number" min="1" max="100" required placeholder="Share %" value={nom.sharePercent} onChange={(e) => updateNominee(idx, "sharePercent", e.target.value)} />
+                  <input placeholder="Guardian name (if under 18)" value={nom.guardianName} onChange={(e) => updateNominee(idx, "guardianName", e.target.value)} />
+                  {nominees.length > 1 && (
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setNominees((p) => p.filter((_, i) => i !== idx))}>
+                      Remove
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
-            <div className="form-field">
-              <label>Billing Cycle</label>
-              <select
-                value={createForm.billingCycle}
-                onChange={(e) => setCreateForm((p) => ({ ...p, billingCycle: e.target.value }))}
-              >
-                <option value="ANNUAL">Annual</option>
-                <option value="QUARTERLY">Quarterly</option>
-                <option value="MONTHLY">Monthly</option>
-              </select>
-            </div>
+
             <div className="form-field full">
-              <label>Notes / Declarations (optional)</label>
+              <label>Notes (optional)</label>
               <textarea
                 value={createForm.notes}
                 onChange={(e) => setCreateForm((p) => ({ ...p, notes: e.target.value }))}
@@ -354,8 +498,10 @@ export default function ProposalsPage() {
           }
         >
           <p className="form-hint" style={{ marginBottom: 14 }}>
-            Applicant: <strong>{reviewTarget.customer?.user?.name}</strong> • Coverage:{" "}
-            <strong>{formatCurrency(reviewTarget.requestedCoverage)}</strong>. Self-approval is blocked on the server.
+            Applicant: <strong>{reviewTarget.customer?.user?.name}</strong> • KYC:{" "}
+            <strong>{reviewTarget.customer?.kycRecord?.status || "PENDING"}</strong> • Coverage:{" "}
+            <strong>{formatCurrency(reviewTarget.requestedCoverage)}</strong>. A different UNDERWRITER
+            will be required to issue the policy after approval.
           </p>
           <form id="proposal-review-form" onSubmit={handleReview} className="form-grid">
             <div className="form-field full">
@@ -364,7 +510,7 @@ export default function ProposalsPage() {
                 value={reviewForm.status}
                 onChange={(e) => setReviewForm((p) => ({ ...p, status: e.target.value }))}
               >
-                <option value="APPROVED">Approve</option>
+                <option value="APPROVED">Approve (requires verified KYC)</option>
                 <option value="INFO_REQUESTED">Request More Information</option>
                 <option value="REJECTED">Reject</option>
               </select>

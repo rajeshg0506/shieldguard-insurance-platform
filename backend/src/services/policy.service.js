@@ -1,26 +1,48 @@
 const prisma = require("../config/prisma");
-const { BadRequestError, ForbiddenError, NotFoundError } = require("../utils/errors");
+const { BadRequestError, ConflictError, ForbiddenError, NotFoundError } = require("../utils/errors");
 const { assertCustomerAccess, canTransitionPolicy } = require("../utils/access");
-const { hasPermission } = require("../auth/permissions");
+const { assertNotSelfApproval, hasPermission } = require("../auth/permissions");
 const { generatePolicyNumber } = require("../utils/generators");
-const { toNumber } = require("../utils/money");
+const { formatMinorUnits, toMinorUnits, toNumber } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
+const { lockPolicyRow, lockProposalRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
+const { getConfigNumber } = require("./config.service");
+const { generatePremiumSchedulesForPolicy } = require("./schedule.service");
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const POLICY_INCLUDE = {
   customer: {
     include: { user: { select: { id: true, name: true, email: true } } },
   },
   plan: { select: { id: true, code: true, name: true, policyType: true } },
+  proposal: {
+    select: {
+      id: true,
+      proposalNumber: true,
+      createdById: true,
+      reviewedById: true,
+      reviewedAt: true,
+    },
+  },
+  createdBy: { select: { id: true, name: true, role: true } },
+  approvedBy: { select: { id: true, name: true, role: true } },
 };
 
 function serializePolicy(policy) {
+  if (!policy) return policy;
   const isPastTerm = policy.endDate ? new Date(policy.endDate) < new Date() : false;
   return {
     ...policy,
     isPastTerm,
     premiumAmount: toNumber(policy.premiumAmount),
+    netPremium:
+      policy.netPremium !== null && policy.netPremium !== undefined
+        ? toNumber(policy.netPremium)
+        : null,
+    gstAmount: toNumber(policy.gstAmount || 0),
     coverageAmount: toNumber(policy.coverageAmount),
     deductible: toNumber(policy.deductible),
     plan: policy.plan
@@ -159,6 +181,9 @@ async function getPolicyById(user, id) {
       plan: { select: { id: true, code: true, name: true, policyType: true } },
       renewedFrom: { select: { id: true, policyNumber: true } },
       renewals: { select: { id: true, policyNumber: true, status: true, startDate: true, endDate: true } },
+      proposal: { select: { id: true, proposalNumber: true, reviewedById: true, reviewedAt: true } },
+      nominees: { orderBy: { id: "asc" } },
+      premiumSchedules: { orderBy: { installmentNo: "asc" } },
       claims: { orderBy: { submissionDate: "desc" } },
       premiumPayments: { orderBy: { paymentDate: "desc" } },
       documents: { orderBy: { uploadedAt: "desc" } },
@@ -181,6 +206,11 @@ async function getPolicyById(user, id) {
     ...pay,
     amount: toNumber(pay.amount),
   }));
+  serialized.premiumSchedules = (policy.premiumSchedules || []).map((s) => ({
+    ...s,
+    amount: toNumber(s.amount),
+    gstAmount: toNumber(s.gstAmount || 0),
+  }));
   serialized.documents = policy.documents.map(({ filePath, ...doc }) => doc);
 
   return serialized;
@@ -191,43 +221,156 @@ async function createPolicy(actor, data, context = {}) {
     throw new ForbiddenError("You do not have permission to issue policies");
   }
 
-  const customer = await prisma.customer.findUnique({
-    where: { id: data.customerId },
-    include: { user: { select: { id: true, name: true, email: true } } },
-  });
-  if (!customer) {
-    throw new NotFoundError("Customer not found");
-  }
-  assertCustomerAccess(actor, customer);
-
-  if (data.planId) {
-    const plan = await prisma.policyPlan.findUnique({ where: { id: data.planId } });
-    if (!plan || !plan.isActive) {
-      throw new BadRequestError("Selected policy plan is invalid or inactive");
-    }
-  }
-
   const now = new Date();
-  const status = data.endDate < now ? "EXPIRED" : "ACTIVE";
-
   const policyId = await prisma.$transaction(async (tx) => {
-    const created = await tx.policy.create({
-      data: {
-        customerId: data.customerId,
-        planId: data.planId || null,
-        policyNumber: generatePolicyNumber(),
-        policyType: data.policyType,
-        premiumAmount: data.premiumAmount,
-        coverageAmount: data.coverageAmount,
-        deductible: data.deductible ?? 0,
-        billingCycle: data.billingCycle || "ANNUAL",
-        startDate: data.startDate,
-        endDate: data.endDate,
-        status,
-        notes: data.notes || null,
-        createdById: actor.id,
+    await lockProposalRow(tx, data.proposalId);
+
+    const proposal = await tx.proposal.findUnique({
+      where: { id: data.proposalId },
+      select: {
+        id: true,
+        proposalNumber: true,
+        customerId: true,
+        planId: true,
+        policyType: true,
+        requestedCoverage: true,
+        estimatedPremium: true,
+        netPremium: true,
+        gstRateBps: true,
+        gstAmount: true,
+        pricingBreakdown: true,
+        billingCycle: true,
+        status: true,
+        createdById: true,
+        reviewedById: true,
+        reviewedAt: true,
+        quoteId: true,
       },
     });
+    if (!proposal) throw new NotFoundError("Approved proposal not found");
+    if (proposal.status !== "APPROVED") {
+      throw new BadRequestError(
+        `Policy can only be issued from an APPROVED proposal (current status: ${proposal.status})`,
+        null,
+        "PROPOSAL_NOT_APPROVED"
+      );
+    }
+
+    // Two-person separation: neither the creator nor the approving UNDERWRITER may issue the policy.
+    assertNotSelfApproval(actor.id, proposal.createdById, "a policy from a proposal you created");
+    assertNotSelfApproval(actor.id, proposal.reviewedById, "a policy from a proposal you approved");
+
+    const alreadyIssued = await tx.policy.findUnique({
+      where: { proposalId: proposal.id },
+      select: { id: true, policyNumber: true },
+    });
+    if (alreadyIssued) {
+      throw new ConflictError(
+        `Policy ${alreadyIssued.policyNumber} has already been issued from this proposal`,
+        "POLICY_ALREADY_ISSUED"
+      );
+    }
+
+    const kyc = await tx.kycRecord.findUnique({
+      where: { customerId: proposal.customerId },
+      select: { status: true },
+    });
+    if (!kyc || kyc.status !== "VERIFIED") {
+      throw new BadRequestError(
+        "Customer KYC must be VERIFIED before issuing a policy",
+        null,
+        "KYC_REQUIRED"
+      );
+    }
+
+    const customer = await tx.customer.findUnique({
+      where: { id: proposal.customerId },
+      select: { id: true, userId: true },
+    });
+
+    let durationMonths = data.durationMonths || 12;
+    let deductibleStr = "0.00";
+    if (proposal.quoteId) {
+      const quote = await tx.quote.findUnique({
+        where: { id: proposal.quoteId },
+        select: { durationMonths: true, deductible: true },
+      });
+      if (quote) {
+        durationMonths = quote.durationMonths || durationMonths;
+        deductibleStr = formatMinorUnits(toMinorUnits(quote.deductible));
+      }
+    } else if (proposal.planId) {
+      const plan = await tx.policyPlan.findUnique({
+        where: { id: proposal.planId },
+        select: { durationMonths: true, defaultDeductible: true },
+      });
+      if (plan) {
+        durationMonths = plan.durationMonths || durationMonths;
+        deductibleStr = formatMinorUnits(toMinorUnits(plan.defaultDeductible));
+      }
+    }
+
+    const startDate = data.startDate ? new Date(data.startDate) : now;
+    const endDate = addMonths(startDate, durationMonths);
+
+    // Policy is NEVER ACTIVE before both underwriting approval and verified payment (4B).
+    const created = await tx.policy.create({
+      data: {
+        customerId: proposal.customerId,
+        planId: proposal.planId || null,
+        proposalId: proposal.id,
+        policyNumber: generatePolicyNumber(),
+        policyType: proposal.policyType,
+        premiumAmount: formatMinorUnits(toMinorUnits(proposal.estimatedPremium)),
+        netPremium:
+          proposal.netPremium !== null && proposal.netPremium !== undefined
+            ? formatMinorUnits(toMinorUnits(proposal.netPremium))
+            : null,
+        gstRateBps: proposal.gstRateBps || 0,
+        gstAmount: formatMinorUnits(toMinorUnits(proposal.gstAmount || 0)),
+        pricingBreakdown: proposal.pricingBreakdown || null,
+        coverageAmount: formatMinorUnits(toMinorUnits(proposal.requestedCoverage)),
+        deductible: deductibleStr,
+        billingCycle: proposal.billingCycle,
+        startDate,
+        endDate,
+        status: "PENDING_PAYMENT",
+        notes: data.notes || `Issued from approved proposal ${proposal.proposalNumber}`,
+        createdById: actor.id,
+        approvedById: proposal.reviewedById,
+        approvedAt: proposal.reviewedAt || now,
+      },
+      select: {
+        id: true,
+        policyNumber: true,
+        policyType: true,
+        customerId: true,
+        billingCycle: true,
+        premiumAmount: true,
+        gstAmount: true,
+        endDate: true,
+      },
+    });
+
+    const proposalNominees = await tx.proposalNominee.findMany({
+      where: { proposalId: proposal.id },
+      orderBy: { id: "asc" },
+    });
+    if (proposalNominees.length > 0) {
+      await tx.policyNominee.createMany({
+        data: proposalNominees.map((n) => ({
+          policyId: created.id,
+          name: n.name,
+          relationship: n.relationship,
+          dob: n.dob,
+          sharePercent: n.sharePercent,
+          guardianName: n.guardianName,
+          phone: n.phone,
+        })),
+      });
+    }
+
+    await generatePremiumSchedulesForPolicy(tx, created, startDate);
 
     await recordAudit(
       {
@@ -237,25 +380,31 @@ async function createPolicy(actor, data, context = {}) {
         entityId: created.id,
         metadata: {
           policyNumber: created.policyNumber,
-          policyType: created.policyType,
-          customerId: created.customerId,
+          proposalId: proposal.id,
+          proposalNumber: proposal.proposalNumber,
+          proposalReviewedById: proposal.reviewedById,
+          status: "PENDING_PAYMENT",
+          gstRateBps: proposal.gstRateBps || 0,
+          premiumAmount: formatMinorUnits(toMinorUnits(created.premiumAmount)),
         },
         ipAddress: context.ipAddress,
       },
       tx
     );
 
-    await createNotification(
-      {
-        userId: customer.userId,
-        type: "POLICY_CREATED",
-        title: "New Policy Issued",
-        message: `Your ${created.policyType} policy (${created.policyNumber}) has been issued.`,
-        entityType: "Policy",
-        entityId: created.id,
-      },
-      tx
-    );
+    if (customer?.userId) {
+      await createNotification(
+        {
+          userId: customer.userId,
+          type: "POLICY_CREATED",
+          title: "Policy Issued (Pending Payment)",
+          message: `Your ${created.policyType} policy (${created.policyNumber}) has been issued and awaits verified payment before activation.`,
+          entityType: "Policy",
+          entityId: created.id,
+        },
+        tx
+      );
+    }
 
     return created.id;
   });
@@ -266,6 +415,169 @@ async function createPolicy(actor, data, context = {}) {
   });
 
   return serializePolicy(policy);
+}
+
+async function getPolicySchedule(user, policyId) {
+  const policy = await prisma.policy.findUnique({
+    where: { id: policyId },
+    include: {
+      customer: { select: { userId: true, agentId: true } },
+      premiumSchedules: { orderBy: { installmentNo: "asc" } },
+    },
+  });
+  if (!policy) throw new NotFoundError("Policy not found");
+  assertCustomerAccess(user, policy.customer);
+
+  return (policy.premiumSchedules || []).map((s) => ({
+    ...s,
+    amount: toNumber(s.amount),
+    gstAmount: toNumber(s.gstAmount || 0),
+  }));
+}
+
+async function getPolicyNominees(user, policyId) {
+  const policy = await prisma.policy.findUnique({
+    where: { id: policyId },
+    include: {
+      customer: { select: { userId: true, agentId: true } },
+      nominees: { orderBy: { id: "asc" } },
+    },
+  });
+  if (!policy) throw new NotFoundError("Policy not found");
+  assertCustomerAccess(user, policy.customer);
+  return policy.nominees || [];
+}
+
+async function replacePolicyNominees(actor, policyId, nominees, context = {}) {
+  const policy = await prisma.policy.findUnique({
+    where: { id: policyId },
+    include: { customer: { select: { userId: true, agentId: true } } },
+  });
+  if (!policy) throw new NotFoundError("Policy not found");
+  assertCustomerAccess(actor, policy.customer);
+
+  if (policy.status === "CANCELLED" || policy.status === "EXPIRED") {
+    throw new BadRequestError(`Cannot modify nominees on a ${policy.status} policy`);
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await lockPolicyRow(tx, policyId);
+    await tx.policyNominee.deleteMany({ where: { policyId } });
+    await tx.policyNominee.createMany({
+      data: nominees.map((n) => ({
+        policyId,
+        name: n.name,
+        relationship: n.relationship,
+        dob: n.dob,
+        sharePercent: n.sharePercent,
+        guardianName: n.guardianName || null,
+        phone: n.phone || null,
+      })),
+    });
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "POLICY_NOMINEES_UPDATED",
+        entityType: "Policy",
+        entityId: policyId,
+        metadata: { count: nominees.length },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+  });
+
+  return prisma.policyNominee.findMany({ where: { policyId }, orderBy: { id: "asc" } });
+}
+
+async function revivePolicy(actor, id, data, context = {}) {
+  if (!hasPermission(actor.role, "policy:revive")) {
+    throw new ForbiddenError("Only UNDERWRITER can revive lapsed policies");
+  }
+
+  const now = new Date();
+  await prisma.$transaction(async (tx) => {
+    await lockPolicyRow(tx, id);
+    const existing = await tx.policy.findUnique({
+      where: { id },
+      select: { id: true, policyNumber: true, status: true, lapsedAt: true, billingCycle: true, customerId: true },
+    });
+    if (!existing) throw new NotFoundError("Policy not found");
+    if (!canTransitionPolicy(existing.status, "PENDING_PAYMENT") || existing.status !== "LAPSED") {
+      throw new BadRequestError(`Only LAPSED policies can be revived (current status: ${existing.status})`);
+    }
+
+    const revivalWindowDays = await getConfigNumber("policy.revival_window_days", 180, tx);
+    if (existing.lapsedAt) {
+      const elapsedDays = Math.floor((now.getTime() - new Date(existing.lapsedAt).getTime()) / DAY_MS);
+      if (elapsedDays > revivalWindowDays) {
+        throw new BadRequestError(
+          `Policy revival window (${revivalWindowDays} days) has expired (${elapsedDays} days elapsed)`
+        );
+      }
+    }
+
+    const graceDays = await getConfigNumber(
+      existing.billingCycle === "MONTHLY" ? "policy.grace_days_monthly" : "policy.grace_days_other",
+      existing.billingCycle === "MONTHLY" ? 15 : 30,
+      tx
+    );
+
+    await tx.policy.update({
+      where: { id },
+      data: {
+        status: "PENDING_PAYMENT",
+        revivedAt: now,
+        revivalNotes: data.notes,
+      },
+      select: { id: true },
+    });
+
+    await tx.premiumSchedule.updateMany({
+      where: { policyId: id, status: "LAPSED" },
+      data: {
+        status: "DUE",
+        dueDate: now,
+        graceUntil: new Date(now.getTime() + graceDays * DAY_MS),
+        revivedAt: now,
+      },
+    });
+
+    const customer = await tx.customer.findUnique({
+      where: { id: existing.customerId },
+      select: { userId: true },
+    });
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "POLICY_REVIVED",
+        entityType: "Policy",
+        entityId: id,
+        metadata: { policyNumber: existing.policyNumber, notes: data.notes },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    if (customer?.userId) {
+      await createNotification(
+        {
+          userId: customer.userId,
+          type: "POLICY_REVIVED",
+          title: "Policy Revival Initiated",
+          message: `Policy ${existing.policyNumber} has moved to PENDING_PAYMENT. Complete payment within ${graceDays} days to reactivate.`,
+          entityType: "Policy",
+          entityId: id,
+        },
+        tx
+      );
+    }
+  });
+
+  const hydrated = await prisma.policy.findUnique({ where: { id }, include: POLICY_INCLUDE });
+  return serializePolicy(hydrated);
 }
 
 async function updatePolicy(actor, id, data, context = {}) {
@@ -501,7 +813,11 @@ module.exports = {
   createPolicy,
   updatePolicy,
   renewPolicy,
+  revivePolicy,
   cancelPolicy,
+  getPolicySchedule,
+  getPolicyNominees,
+  replacePolicyNominees,
   exportPolicies,
   syncExpiredPolicies,
   serializePolicy,

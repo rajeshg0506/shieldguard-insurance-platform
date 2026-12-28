@@ -2,47 +2,36 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
-import { formatCurrency, formatDate } from "../utils/format";
-import { DownloadIcon, FileTextIcon, PlusIcon, RefreshIcon, SearchIcon } from "../components/Icons";
+import { formatCurrency, formatDate, formatDateInput } from "../utils/format";
+import { DownloadIcon, FileTextIcon, RefreshIcon, SearchIcon } from "../components/Icons";
 import { EmptyState, LoadingState, Modal, Pagination, StatusBadge } from "../components/UI";
 
-const todayIso = () => new Date().toISOString().slice(0, 10);
-const nextYearIso = () => {
-  const d = new Date();
-  d.setFullYear(d.getFullYear() + 1);
-  return d.toISOString().slice(0, 10);
-};
+const EMPTY_NOMINEE = { name: "", relationship: "Spouse", dob: "1992-01-01", sharePercent: 100, guardianName: "", phone: "" };
 
 export default function PoliciesPage() {
   const { user } = useAuth();
   const { showToast } = useToast();
   const isUnderwriter = user?.role === "UNDERWRITER";
+  const canEditNominees = ["CUSTOMER", "AGENT", "UNDERWRITER"].includes(user?.role);
 
   const [data, setData] = useState({ items: [], pagination: null });
-  const [customers, setCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState({ search: "", status: "", expiringOnly: false });
   const [page, setPage] = useState(1);
 
-  const [createOpen, setCreateOpen] = useState(false);
-  const [createForm, setCreateForm] = useState({
-    customerId: "",
-    policyType: "Health",
-    premiumAmount: 1200,
-    coverageAmount: 100000,
-    deductible: 500,
-    billingCycle: "ANNUAL",
-    startDate: todayIso(),
-    endDate: nextYearIso(),
-    notes: "",
-  });
-  const [saving, setSaving] = useState(false);
-
   const [detail, setDetail] = useState(null);
+  const [scheduleTarget, setScheduleTarget] = useState(null);
+  const [scheduleRows, setScheduleRows] = useState([]);
+  const [nomineesTarget, setNomineesTarget] = useState(null);
+  const [nomineeRows, setNomineeRows] = useState([]);
+
   const [renewTarget, setRenewTarget] = useState(null);
   const [renewForm, setRenewForm] = useState({ durationMonths: 12, premiumAmount: "" });
+  const [reviveTarget, setReviveTarget] = useState(null);
+  const [reviveNotes, setReviveNotes] = useState("");
   const [cancelTarget, setCancelTarget] = useState(null);
   const [cancelReason, setCancelReason] = useState("");
+  const [saving, setSaving] = useState(false);
 
   const [reloadKey, setReloadKey] = useState(0);
   const loadPolicies = useCallback(() => {
@@ -52,23 +41,16 @@ export default function PoliciesPage() {
 
   useEffect(() => {
     let cancelled = false;
-    const reqs = [
-      api.get("/policies", {
+    api
+      .get("/policies", {
         page,
         limit: 15,
         search: filters.search,
         status: filters.status,
         expiringDays: filters.expiringOnly ? 30 : undefined,
-      }),
-    ];
-    if (isUnderwriter && customers.length === 0) {
-      reqs.push(api.get("/customers", { limit: 100 }));
-    }
-    Promise.all(reqs)
-      .then(([res, cRes]) => {
-        if (cancelled) return;
-        setData(res.data);
-        if (cRes) setCustomers(cRes.data?.items || []);
+      })
+      .then((res) => {
+        if (!cancelled) setData(res.data);
       })
       .catch((err) => {
         if (!cancelled) showToast(err.message, "error");
@@ -79,22 +61,58 @@ export default function PoliciesPage() {
     return () => {
       cancelled = true;
     };
-  }, [customers.length, filters, isUnderwriter, page, reloadKey, showToast]);
+  }, [filters, page, reloadKey, showToast]);
 
-  const handleCreate = async (e) => {
+  const openSchedule = async (policy) => {
+    try {
+      const res = await api.get(`/policies/${policy.id}/schedule`);
+      setScheduleRows(res.data || []);
+      setScheduleTarget(policy);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  const openNominees = async (policy) => {
+    try {
+      const res = await api.get(`/policies/${policy.id}/nominees`);
+      const rows = (res.data || []).map((n) => ({
+        name: n.name,
+        relationship: n.relationship,
+        dob: formatDateInput(n.dob),
+        sharePercent: n.sharePercent,
+        guardianName: n.guardianName || "",
+        phone: n.phone || "",
+      }));
+      setNomineeRows(rows.length ? rows : [{ ...EMPTY_NOMINEE }]);
+      setNomineesTarget(policy);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  const handleSaveNominees = async (e) => {
     e.preventDefault();
+    if (!nomineesTarget) return;
+    const total = nomineeRows.reduce((s, n) => s + Number(n.sharePercent || 0), 0);
+    if (total !== 100) {
+      showToast(`Nominee shares must total 100% (currently ${total}%)`, "error");
+      return;
+    }
     setSaving(true);
     try {
-      await api.post("/policies", {
-        ...createForm,
-        customerId: Number(createForm.customerId),
-        premiumAmount: Number(createForm.premiumAmount),
-        coverageAmount: Number(createForm.coverageAmount),
-        deductible: Number(createForm.deductible),
+      await api.put(`/policies/${nomineesTarget.id}/nominees`, {
+        nominees: nomineeRows.map((n) => ({
+          name: n.name.trim(),
+          relationship: n.relationship.trim(),
+          dob: n.dob,
+          sharePercent: Number(n.sharePercent),
+          guardianName: n.guardianName.trim() || null,
+          phone: n.phone.trim() || null,
+        })),
       });
-      showToast("Policy created successfully");
-      setCreateOpen(false);
-      loadPolicies();
+      showToast("Nominees updated");
+      setNomineesTarget(null);
     } catch (err) {
       showToast(err.message, "error");
     } finally {
@@ -112,6 +130,22 @@ export default function PoliciesPage() {
       });
       showToast("Policy renewed successfully");
       setRenewTarget(null);
+      loadPolicies();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRevive = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await api.post(`/policies/${reviveTarget.id}/revive`, { notes: reviveNotes.trim() });
+      showToast("Revival initiated — policy is now PENDING_PAYMENT");
+      setReviveTarget(null);
+      setReviveNotes("");
       loadPolicies();
     } catch (err) {
       showToast(err.message, "error");
@@ -170,22 +204,21 @@ export default function PoliciesPage() {
     }
   };
 
+  const nomineeTotal = nomineeRows.reduce((s, n) => s + Number(n.sharePercent || 0), 0);
+
   return (
     <div>
       <div className="page-header">
         <div>
           <h2>Policies</h2>
-          <p className="page-subtitle">Issue, renew, cancel, and download PDF certificates for insurance policies.</p>
+          <p className="page-subtitle">
+            Policies are issued only from approved, KYC-verified proposals by a different Underwriter.
+          </p>
         </div>
         <div className="page-actions">
           <button type="button" className="btn btn-secondary" onClick={handleExport}>
             <DownloadIcon /> Export CSV
           </button>
-          {isUnderwriter && (
-            <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-              <PlusIcon /> Issue Policy
-            </button>
-          )}
         </div>
       </div>
 
@@ -210,7 +243,9 @@ export default function PoliciesPage() {
             }}
           >
             <option value="">All Statuses</option>
+            <option value="PENDING_PAYMENT">Pending Payment</option>
             <option value="ACTIVE">Active</option>
+            <option value="LAPSED">Lapsed</option>
             <option value="EXPIRED">Expired</option>
             <option value="CANCELLED">Cancelled</option>
           </select>
@@ -242,9 +277,8 @@ export default function PoliciesPage() {
                 <tr>
                   <th>Policy #</th>
                   <th>Policyholder</th>
-                  <th>Type</th>
                   <th>Coverage</th>
-                  <th>Premium</th>
+                  <th>Premium (incl. GST)</th>
                   <th>Term</th>
                   <th>Status</th>
                   <th>Actions</th>
@@ -259,13 +293,14 @@ export default function PoliciesPage() {
                     </td>
                     <td>
                       <div className="cell-primary">{p.customer?.user?.name}</div>
-                      <div className="cell-sub">{p.customer?.user?.email}</div>
+                      <div className="cell-sub">{p.policyType}</div>
                     </td>
-                    <td>{p.policyType}</td>
                     <td>{formatCurrency(p.coverageAmount)}</td>
                     <td>
                       {formatCurrency(p.premiumAmount)}
-                      <div className="cell-sub">{p.billingCycle}</div>
+                      <div className="cell-sub">
+                        {p.billingCycle} • GST {(p.gstRateBps || 0) / 100}%
+                      </div>
                     </td>
                     <td>
                       {formatDate(p.startDate)}
@@ -273,9 +308,15 @@ export default function PoliciesPage() {
                     </td>
                     <td><StatusBadge status={p.status} /></td>
                     <td>
-                      <div className="row-actions">
+                      <div className="row-actions" style={{ flexWrap: "wrap" }}>
                         <button type="button" className="btn btn-secondary btn-sm" onClick={() => openDetail(p.id)}>
                           View
+                        </button>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => openSchedule(p)}>
+                          Schedule
+                        </button>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => openNominees(p)}>
+                          Nominees
                         </button>
                         <button
                           type="button"
@@ -285,7 +326,19 @@ export default function PoliciesPage() {
                         >
                           PDF
                         </button>
-                        {isUnderwriter && p.status !== "CANCELLED" && (
+                        {isUnderwriter && p.status === "LAPSED" && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => {
+                              setReviveTarget(p);
+                              setReviveNotes("");
+                            }}
+                          >
+                            Revive
+                          </button>
+                        )}
+                        {isUnderwriter && p.status === "ACTIVE" && (
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
@@ -298,7 +351,7 @@ export default function PoliciesPage() {
                             <RefreshIcon />
                           </button>
                         )}
-                        {isUnderwriter && p.status === "ACTIVE" && (
+                        {isUnderwriter && (p.status === "ACTIVE" || p.status === "PENDING_PAYMENT") && (
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
@@ -322,122 +375,6 @@ export default function PoliciesPage() {
 
         <Pagination pagination={data.pagination} onPageChange={setPage} />
       </div>
-
-      {createOpen && (
-        <Modal
-          title="Issue New Policy"
-          onClose={() => setCreateOpen(false)}
-          footer={
-            <>
-              <button type="button" className="btn btn-secondary" onClick={() => setCreateOpen(false)}>
-                Cancel
-              </button>
-              <button type="submit" form="create-policy-form" className="btn btn-primary" disabled={saving}>
-                {saving ? "Issuing..." : "Issue Policy"}
-              </button>
-            </>
-          }
-        >
-          <form id="create-policy-form" onSubmit={handleCreate} className="form-grid">
-            <div className="form-field full">
-              <label>Policyholder</label>
-              <select
-                required
-                value={createForm.customerId}
-                onChange={(e) => setCreateForm((p) => ({ ...p, customerId: e.target.value }))}
-              >
-                <option value="">Select customer...</option>
-                {customers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.user?.name} ({c.user?.email})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="form-field">
-              <label>Policy Type</label>
-              <select
-                value={createForm.policyType}
-                onChange={(e) => setCreateForm((p) => ({ ...p, policyType: e.target.value }))}
-              >
-                <option>Health</option>
-                <option>Auto</option>
-                <option>Home</option>
-                <option>Life</option>
-                <option>Travel</option>
-              </select>
-            </div>
-            <div className="form-field">
-              <label>Billing Cycle</label>
-              <select
-                value={createForm.billingCycle}
-                onChange={(e) => setCreateForm((p) => ({ ...p, billingCycle: e.target.value }))}
-              >
-                <option value="ANNUAL">Annual</option>
-                <option value="QUARTERLY">Quarterly</option>
-                <option value="MONTHLY">Monthly</option>
-              </select>
-            </div>
-            <div className="form-field">
-              <label>Coverage Amount (INR)</label>
-              <input
-                type="number"
-                required
-                min="1"
-                value={createForm.coverageAmount}
-                onChange={(e) => setCreateForm((p) => ({ ...p, coverageAmount: e.target.value }))}
-              />
-            </div>
-            <div className="form-field">
-              <label>Premium Amount (INR)</label>
-              <input
-                type="number"
-                required
-                min="1"
-                step="0.01"
-                value={createForm.premiumAmount}
-                onChange={(e) => setCreateForm((p) => ({ ...p, premiumAmount: e.target.value }))}
-              />
-            </div>
-            <div className="form-field">
-              <label>Deductible (INR)</label>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={createForm.deductible}
-                onChange={(e) => setCreateForm((p) => ({ ...p, deductible: e.target.value }))}
-              />
-            </div>
-            <div className="form-field" />
-            <div className="form-field">
-              <label>Start Date</label>
-              <input
-                type="date"
-                required
-                value={createForm.startDate}
-                onChange={(e) => setCreateForm((p) => ({ ...p, startDate: e.target.value }))}
-              />
-            </div>
-            <div className="form-field">
-              <label>End Date</label>
-              <input
-                type="date"
-                required
-                value={createForm.endDate}
-                onChange={(e) => setCreateForm((p) => ({ ...p, endDate: e.target.value }))}
-              />
-            </div>
-            <div className="form-field full">
-              <label>Notes (optional)</label>
-              <textarea
-                value={createForm.notes}
-                onChange={(e) => setCreateForm((p) => ({ ...p, notes: e.target.value }))}
-              />
-            </div>
-          </form>
-        </Modal>
-      )}
 
       {detail && (
         <Modal
@@ -470,9 +407,9 @@ export default function PoliciesPage() {
               </div>
             </div>
             <div>
-              <div className="detail-item-label">Premium</div>
+              <div className="detail-item-label">Premium / GST</div>
               <div className="detail-item-value">
-                {formatCurrency(detail.premiumAmount)} ({detail.billingCycle})
+                {formatCurrency(detail.premiumAmount)} ({detail.billingCycle}, GST {(detail.gstRateBps || 0) / 100}% = {formatCurrency(detail.gstAmount || 0)})
               </div>
             </div>
             <div>
@@ -482,16 +419,128 @@ export default function PoliciesPage() {
               </div>
             </div>
           </div>
-          {detail.cancellationReason && (
-            <div className="form-error">
-              <strong>Cancelled ({formatDate(detail.cancelledAt)}):</strong> {detail.cancellationReason}
+          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+            Installments: <strong>{detail.premiumSchedules?.length || 0}</strong> • Nominees:{" "}
+            <strong>{detail.nominees?.length || 0}</strong> • Claims:{" "}
+            <strong>{detail.claims?.length || 0}</strong>
+          </div>
+        </Modal>
+      )}
+
+      {scheduleTarget && (
+        <Modal
+          title={`Premium Schedule — ${scheduleTarget.policyNumber}`}
+          size="lg"
+          onClose={() => setScheduleTarget(null)}
+        >
+          {scheduleRows.length === 0 ? (
+            <EmptyState title="No schedule rows" description="Legacy policies created before Phase 4A do not have generated schedule rows." />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Period</th>
+                    <th>Due Date</th>
+                    <th>Grace Until</th>
+                    <th>Amount</th>
+                    <th>GST</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {scheduleRows.map((row) => (
+                    <tr key={row.id}>
+                      <td>{row.installmentNo}</td>
+                      <td className="mono">{row.billingPeriod}</td>
+                      <td>{formatDate(row.dueDate)}</td>
+                      <td>{formatDate(row.graceUntil)}</td>
+                      <td>{formatCurrency(row.amount)}</td>
+                      <td>{formatCurrency(row.gstAmount)}</td>
+                      <td><StatusBadge status={row.status} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
-          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-            Claims linked: <strong>{detail.claims?.length || 0}</strong> • Payments linked:{" "}
-            <strong>{detail.premiumPayments?.length || 0}</strong> • Documents:{" "}
-            <strong>{detail.documents?.length || 0}</strong>
-          </div>
+        </Modal>
+      )}
+
+      {nomineesTarget && (
+        <Modal
+          title={`Nominees — ${nomineesTarget.policyNumber}`}
+          size="lg"
+          onClose={() => setNomineesTarget(null)}
+          footer={
+            canEditNominees && !["CANCELLED", "EXPIRED"].includes(nomineesTarget.status) ? (
+              <>
+                <button type="button" className="btn btn-secondary" onClick={() => setNomineesTarget(null)}>
+                  Cancel
+                </button>
+                <button type="submit" form="nominees-form" className="btn btn-primary" disabled={saving}>
+                  {saving ? "Saving..." : "Save Nominees"}
+                </button>
+              </>
+            ) : null
+          }
+        >
+          <form id="nominees-form" onSubmit={handleSaveNominees}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <span className="form-hint">Shares must total exactly 100% (current: <strong>{nomineeTotal}%</strong>)</span>
+              {canEditNominees && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setNomineeRows((p) => [...p, { ...EMPTY_NOMINEE, sharePercent: 0 }])}
+                >
+                  Add Nominee
+                </button>
+              )}
+            </div>
+            {nomineeRows.map((n, idx) => (
+              <div key={idx} className="form-grid" style={{ marginBottom: 10, padding: 10, background: "var(--bg-subtle)", borderRadius: 8 }}>
+                <input required placeholder="Name" value={n.name} onChange={(e) => setNomineeRows((p) => p.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)))} />
+                <input required placeholder="Relationship" value={n.relationship} onChange={(e) => setNomineeRows((p) => p.map((r, i) => (i === idx ? { ...r, relationship: e.target.value } : r)))} />
+                <input type="date" required value={n.dob} onChange={(e) => setNomineeRows((p) => p.map((r, i) => (i === idx ? { ...r, dob: e.target.value } : r)))} />
+                <input type="number" min="1" max="100" required value={n.sharePercent} onChange={(e) => setNomineeRows((p) => p.map((r, i) => (i === idx ? { ...r, sharePercent: e.target.value } : r)))} />
+                <input placeholder="Guardian (if minor)" value={n.guardianName} onChange={(e) => setNomineeRows((p) => p.map((r, i) => (i === idx ? { ...r, guardianName: e.target.value } : r)))} />
+                {canEditNominees && nomineeRows.length > 1 && (
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setNomineeRows((p) => p.filter((_, i) => i !== idx))}>
+                    Remove
+                  </button>
+                )}
+              </div>
+            ))}
+          </form>
+        </Modal>
+      )}
+
+      {reviveTarget && (
+        <Modal
+          title={`Revive Lapsed Policy ${reviveTarget.policyNumber}`}
+          onClose={() => setReviveTarget(null)}
+          footer={
+            <>
+              <button type="button" className="btn btn-secondary" onClick={() => setReviveTarget(null)}>
+                Cancel
+              </button>
+              <button type="submit" form="revive-form" className="btn btn-primary" disabled={saving}>
+                {saving ? "Reviving..." : "Initiate Revival"}
+              </button>
+            </>
+          }
+        >
+          <p className="form-hint" style={{ marginBottom: 12 }}>
+            Reviving moves the policy to <strong>PENDING_PAYMENT</strong> with a fresh grace window on lapsed installments. Verified payment is still required before reactivation.
+          </p>
+          <form id="revive-form" onSubmit={handleRevive} className="form-grid">
+            <div className="form-field full">
+              <label>Revival Notes (min 5 chars)</label>
+              <textarea required minLength={5} value={reviveNotes} onChange={(e) => setReviveNotes(e.target.value)} />
+            </div>
+          </form>
         </Modal>
       )}
 
@@ -531,9 +580,6 @@ export default function PoliciesPage() {
                 value={renewForm.premiumAmount}
                 onChange={(e) => setRenewForm((p) => ({ ...p, premiumAmount: e.target.value }))}
               />
-            </div>
-            <div className="form-field full form-hint">
-              A new ACTIVE policy record linked to {renewTarget.policyNumber} will be issued atomically.
             </div>
           </form>
         </Modal>

@@ -16,9 +16,32 @@ enum UserRole {
 }
 
 enum PolicyStatus {
+  PENDING_PAYMENT
   ACTIVE
+  LAPSED
   EXPIRED
   CANCELLED
+}
+
+enum KycStatus {
+  PENDING
+  SUBMITTED
+  VERIFIED
+  REJECTED
+}
+
+enum ScheduleStatus {
+  UPCOMING
+  DUE
+  GRACE
+  PAID
+  LAPSED
+}
+
+enum QuoteStatus {
+  ACTIVE
+  EXPIRED
+  CONVERTED
 }
 
 enum ProposalStatus {
@@ -69,12 +92,16 @@ enum NotificationType {
   POLICY_RENEWED
   POLICY_EXPIRING
   POLICY_CANCELLED
+  POLICY_LAPSED
+  POLICY_REVIVED
   PROPOSAL_SUBMITTED
   PROPOSAL_UPDATED
+  KYC_UPDATED
   CLAIM_SUBMITTED
   CLAIM_UPDATED
   PAYMENT_RECEIVED
   PAYMENT_OVERDUE
+  PAYMENT_REMINDER
   SYSTEM
 }
 
@@ -108,6 +135,9 @@ model User {
   createdInvitations   StaffInvitation[] @relation("InvitationCreator")
   acceptedInvitation   StaffInvitation?  @relation("InvitationAcceptedUser")
   commissions          Commission[]      @relation("AgentCommissions")
+  quotesCreated        Quote[]           @relation("QuoteCreator")
+  kycSubmissions       KycRecord[]       @relation("KycSubmitter")
+  kycVerifications     KycRecord[]       @relation("KycVerifier")
   updatedConfigs       SystemConfig[]    @relation("ConfigUpdater")
   notifications        Notification[]
   auditLogs            AuditLog[]
@@ -164,6 +194,8 @@ model Customer {
   agent     User?      @relation("AgentCustomers", fields: [agentId], references: [id], onDelete: SetNull)
   policies  Policy[]
   proposals Proposal[]
+  quotes    Quote[]
+  kycRecord KycRecord?
   documents Document[]
 
   createdAt DateTime @default(now())
@@ -184,10 +216,12 @@ model PolicyPlan {
   defaultDeductible Decimal  @default(0) @db.Decimal(12, 2)
   durationMonths    Int      @default(12)
   features          String[] @default([])
+  gstConfigKey      String?
   isActive          Boolean  @default(true)
 
   policies  Policy[]
   proposals Proposal[]
+  quotes    Quote[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -195,26 +229,99 @@ model PolicyPlan {
   @@index([policyType, isActive])
 }
 
+model Quote {
+  id                   Int          @id @default(autoincrement())
+  quoteNumber          String       @unique
+  customerId           Int?
+  planId               Int
+  createdById          Int?
+  policyType           String
+  coverageAmount       Decimal      @db.Decimal(12, 2)
+  deductible           Decimal      @default(0) @db.Decimal(12, 2)
+  insuredAge           Int
+  billingCycle         BillingCycle @default(ANNUAL)
+  durationMonths       Int          @default(12)
+  addOns               Json?
+  noClaimBonusBps      Int          @default(0)
+  gstRateBps           Int          @default(0)
+  basePremium          Decimal      @db.Decimal(12, 2)
+  addOnsTotal          Decimal      @default(0) @db.Decimal(12, 2)
+  discountTotal        Decimal      @default(0) @db.Decimal(12, 2)
+  ncbDiscount          Decimal      @default(0) @db.Decimal(12, 2)
+  taxableAmount        Decimal      @db.Decimal(12, 2)
+  gstAmount            Decimal      @default(0) @db.Decimal(12, 2)
+  annualPremium        Decimal      @db.Decimal(12, 2)
+  totalTermPremium     Decimal      @db.Decimal(12, 2)
+  installments         Int          @default(1)
+  perInstallmentAmount Decimal      @db.Decimal(12, 2)
+  breakdown            Json
+  status               QuoteStatus  @default(ACTIVE)
+  expiresAt            DateTime
+  createdAt            DateTime     @default(now())
+
+  customer  Customer?  @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  plan      PolicyPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+  createdBy User?      @relation("QuoteCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  proposal  Proposal?
+
+  @@index([customerId])
+  @@index([status])
+  @@index([expiresAt])
+}
+
+model KycRecord {
+  id                   Int       @id @default(autoincrement())
+  customerId           Int       @unique
+  documentType         String
+  documentNumberMasked String
+  documentId           Int?
+  status               KycStatus @default(PENDING)
+  submittedById        Int?
+  submittedAt          DateTime?
+  verifiedById         Int?
+  verifiedAt           DateTime?
+  rejectionReason      String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  customer    Customer  @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  document    Document? @relation("KycDoc", fields: [documentId], references: [id], onDelete: SetNull)
+  submittedBy User?     @relation("KycSubmitter", fields: [submittedById], references: [id], onDelete: SetNull)
+  verifiedBy  User?     @relation("KycVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
+
+  @@index([status])
+}
+
 model Proposal {
   id                Int            @id @default(autoincrement())
   proposalNumber    String         @unique
   customerId        Int
   planId            Int?
+  quoteId           Int?           @unique
   policyType        String
   requestedCoverage Decimal        @db.Decimal(12, 2)
   estimatedPremium  Decimal        @db.Decimal(12, 2)
+  netPremium        Decimal?       @db.Decimal(12, 2)
+  gstRateBps        Int            @default(0)
+  gstAmount         Decimal        @default(0) @db.Decimal(12, 2)
+  pricingBreakdown  Json?
+  declarations      Json?
   billingCycle      BillingCycle   @default(ANNUAL)
   notes             String?
   status            ProposalStatus @default(PENDING)
   createdById       Int
   reviewedById      Int?
   reviewedAt        DateTime?
+  kycVerifiedAt     DateTime?
   reviewNotes       String?
 
-  customer   Customer    @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  plan       PolicyPlan? @relation(fields: [planId], references: [id], onDelete: SetNull)
-  createdBy  User        @relation("ProposalCreator", fields: [createdById], references: [id], onDelete: Restrict)
-  reviewedBy User?       @relation("ProposalReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  customer   Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  plan       PolicyPlan?       @relation(fields: [planId], references: [id], onDelete: SetNull)
+  quote      Quote?            @relation(fields: [quoteId], references: [id], onDelete: Restrict)
+  createdBy  User              @relation("ProposalCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  reviewedBy User?             @relation("ProposalReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  nominees   ProposalNominee[]
+  policy     Policy?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -224,10 +331,73 @@ model Proposal {
   @@index([createdById])
 }
 
+model ProposalNominee {
+  id           Int      @id @default(autoincrement())
+  proposalId   Int
+  name         String
+  relationship String
+  dob          DateTime
+  sharePercent Int
+  guardianName String?
+  phone        String?
+  createdAt    DateTime @default(now())
+
+  proposal Proposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+
+  @@index([proposalId])
+}
+
+model PolicyNominee {
+  id           Int      @id @default(autoincrement())
+  policyId     Int
+  name         String
+  relationship String
+  dob          DateTime
+  sharePercent Int
+  guardianName String?
+  phone        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  policy Policy @relation(fields: [policyId], references: [id], onDelete: Restrict)
+
+  @@index([policyId])
+}
+
+model PremiumSchedule {
+  id             Int            @id @default(autoincrement())
+  policyId       Int
+  installmentNo  Int
+  billingPeriod  String
+  dueDate        DateTime
+  graceUntil     DateTime
+  amount         Decimal        @db.Decimal(12, 2)
+  gstAmount      Decimal        @default(0) @db.Decimal(12, 2)
+  status         ScheduleStatus @default(UPCOMING)
+  paidPaymentId  Int?
+  paidAt         DateTime?
+  reminderSentAt DateTime?
+  lastReminderAt DateTime?
+  reminderCount  Int            @default(0)
+  lapsedAt       DateTime?
+  revivedAt      DateTime?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  policy      Policy          @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  paidPayment PremiumPayment? @relation("SchedulePayment", fields: [paidPaymentId], references: [id], onDelete: SetNull)
+
+  @@unique([policyId, installmentNo])
+  @@unique([policyId, billingPeriod])
+  @@index([status, dueDate])
+  @@index([status, graceUntil])
+}
+
 model Policy {
   id            Int  @id @default(autoincrement())
   customerId    Int
   planId        Int?
+  proposalId    Int? @unique
   renewedFromId Int?
   createdById   Int?
   approvedById  Int?
@@ -235,6 +405,10 @@ model Policy {
   policyNumber       String       @unique
   policyType         String
   premiumAmount      Decimal      @db.Decimal(12, 2)
+  netPremium         Decimal?     @db.Decimal(12, 2)
+  gstRateBps         Int          @default(0)
+  gstAmount          Decimal      @default(0) @db.Decimal(12, 2)
+  pricingBreakdown   Json?
   coverageAmount     Decimal      @default(0) @db.Decimal(12, 2)
   deductible         Decimal      @default(0) @db.Decimal(12, 2)
   billingCycle       BillingCycle @default(ANNUAL)
@@ -245,17 +419,24 @@ model Policy {
   cancellationReason String?
   cancelledAt        DateTime?
   approvedAt         DateTime?
+  paymentConfirmedAt DateTime?
+  lapsedAt           DateTime?
+  revivedAt          DateTime?
+  revivalNotes       String?
 
-  customer        Customer         @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  plan            PolicyPlan?      @relation(fields: [planId], references: [id], onDelete: SetNull)
-  renewedFrom     Policy?          @relation("PolicyRenewals", fields: [renewedFromId], references: [id], onDelete: SetNull)
-  renewals        Policy[]         @relation("PolicyRenewals")
-  createdBy       User?            @relation("PolicyCreator", fields: [createdById], references: [id], onDelete: SetNull)
-  approvedBy      User?            @relation("PolicyApprover", fields: [approvedById], references: [id], onDelete: SetNull)
-  claims          Claim[]
-  premiumPayments PremiumPayment[]
-  commissions     Commission[]
-  documents       Document[]
+  customer         Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  plan             PolicyPlan?       @relation(fields: [planId], references: [id], onDelete: SetNull)
+  proposal         Proposal?         @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+  renewedFrom      Policy?           @relation("PolicyRenewals", fields: [renewedFromId], references: [id], onDelete: SetNull)
+  renewals         Policy[]          @relation("PolicyRenewals")
+  createdBy        User?             @relation("PolicyCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  approvedBy       User?             @relation("PolicyApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  claims           Claim[]
+  premiumPayments  PremiumPayment[]
+  premiumSchedules PremiumSchedule[]
+  nominees         PolicyNominee[]
+  commissions      Commission[]
+  documents        Document[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -340,8 +521,9 @@ model PremiumPayment {
   verifiedBy   User?        @relation("PaymentVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
   refundedBy   User?        @relation("PaymentRefunder", fields: [refundedById], references: [id], onDelete: SetNull)
   reconciledBy User?        @relation("PaymentReconciler", fields: [reconciledById], references: [id], onDelete: SetNull)
-  proofDoc     Document?    @relation("PaymentProofDoc", fields: [proofDocumentId], references: [id], onDelete: SetNull)
-  commissions  Commission[]
+  proofDoc      Document?         @relation("PaymentProofDoc", fields: [proofDocumentId], references: [id], onDelete: SetNull)
+  commissions   Commission[]
+  scheduleLinks PremiumSchedule[] @relation("SchedulePayment")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -392,6 +574,7 @@ model Document {
   claim             Claim?           @relation(fields: [claimId], references: [id], onDelete: SetNull)
   uploadedBy        User?            @relation("DocumentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
   paymentProofLinks PremiumPayment[] @relation("PaymentProofDoc")
+  kycLinks          KycRecord[]      @relation("KycDoc")
 
   @@index([customerId])
   @@index([policyId])

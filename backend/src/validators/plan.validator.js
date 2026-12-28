@@ -53,14 +53,18 @@ const updatePlanSchema = z
     message: "At least one field must be provided",
   });
 
-const quoteRequestSchema = z.object({
-  planId: z.coerce.number().int().positive(),
-  coverageAmount: positiveMoneySchema,
-  age: z.coerce.number().int().min(18).max(95).default(32),
-  billingCycle: billingCycleEnum.default("ANNUAL"),
-  durationMonths: z.coerce.number().int().min(1).max(120).default(12),
-  deductible: nonNegativeMoneySchema.optional(),
-});
+const quoteRequestSchema = z
+  .object({
+    planId: z.coerce.number().int().positive(),
+    coverageAmount: positiveMoneySchema,
+    age: z.coerce.number().int().min(18).max(95).default(32),
+    billingCycle: billingCycleEnum.default("ANNUAL"),
+    durationMonths: z.coerce.number().int().min(1).max(120).default(12),
+    deductible: nonNegativeMoneySchema.optional(),
+    addOnCodes: z.array(z.string().trim().toUpperCase().min(2).max(40)).max(6).optional(),
+    noClaimBonusBps: z.coerce.number().int().min(0).max(5000).optional(),
+  })
+  .strict();
 
 module.exports = {
   listPlansQuerySchema,

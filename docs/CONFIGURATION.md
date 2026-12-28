@@ -19,22 +19,25 @@
 | `AUTH_RATE_LIMIT_MAX` | `20` | Auth requests per window per IP |
 | `TRUST_PROXY` | `0` | Express `trust proxy` hop count |
 
-## Business Rule Configuration (`SystemConfig` DB Table — Phase 2)
-Seeded in PostgreSQL by migration `20261228130000_phase2_roles_permissions` and editable by `ADMIN` via `PATCH /api/admin/config/:key` (audit-logged as `CONFIG_UPDATED`):
+## Business Rule Configuration (`SystemConfig` DB Table)
+Seeded in PostgreSQL by migrations `20261228130000_phase2_roles_permissions` and `20261228150000_phase4a_workflows`, validated by `CONFIG_RULES` (`type`, `integer`, `min`, `max`, `ttl`), and editable by `ADMIN` via `PATCH /api/admin/config/:key` (audit-logged as `CONFIG_UPDATED`):
 
-| Key | Default | Description |
-| --- | --- | --- |
-| `claims.single_approval_limit_inr` | `50000` | Max INR approval by one `CLAIMS_OFFICER` before a second officer is required |
-| `policy.grace_days_monthly` | `15` | Grace days for monthly premium policies |
-| `policy.grace_days_other` | `30` | Grace days for quarterly/annual premium policies |
-| `policy.freelook_days_life_health` | `30` | Free-look cancellation window for individual life & health |
-| `agent.commission_rate_bps` | `1000` | Agent commission rate (`1000` bps = `10.00%`) |
-| `auth.lockout_threshold` | `5` | Failed login attempts before temporary lockout |
-| `auth.lockout_minutes` | `15` | Lockout duration in minutes |
-| `auth.access_token_ttl` | `15m` | Access token lifetime |
-| `auth.refresh_session_days` | `7` | Refresh session lifetime in days |
-| `gst.health_individual_bps` | `0` | GST for individual Health (0% exempt since 22 Sep 2025) |
-| `gst.life_individual_bps` | `0` | GST for individual Life (0% exempt since 22 Sep 2025) |
-| `gst.auto_bps` | `1800` | GST for Auto (18.00%) |
-| `gst.home_bps` | `1800` | GST for Home (18.00%) |
-| `gst.travel_bps` | `1800` | GST for Travel (18.00%) |
+| Key | Default | Bounds | Description |
+| --- | --- | --- | --- |
+| `claims.single_approval_limit_inr` | `50000` | `1000 – 10000000` | Max INR approval by one `CLAIMS_OFFICER` (snapshotted at claim creation) |
+| `policy.grace_days_monthly` | `15` | `1 – 90` | Grace days for monthly premium policies |
+| `policy.grace_days_other` | `30` | `1 – 180` | Grace days for quarterly/annual premium policies |
+| `policy.freelook_days_life_health` | `30` | `0 – 90` | Free-look cancellation window for individual life & health |
+| `policy.reminder_days_before_due` | `7` | `1 – 30` | Days before installment due date to queue reminder email |
+| `policy.revival_window_days` | `180` | `30 – 1825` | Max days after lapse during which a policy may be revived |
+| `quote.expiry_days` | `7` | `1 – 90` | Days before a saved quote expires |
+| `agent.commission_rate_bps` | `1000` | `0 – 5000` | Agent commission rate (`1000` bps = `10.00%`) |
+| `auth.lockout_threshold` | `5` | `3 – 20` | Failed login attempts before temporary lockout |
+| `auth.lockout_minutes` | `15` | `1 – 1440` | Lockout duration in minutes |
+| `auth.access_token_ttl` | `15m` | `60s – 3600s` | Access token lifetime |
+| `auth.refresh_session_days` | `7` | `1 – 90` | Refresh session lifetime in days |
+| `gst.health_individual_bps` | `0` | `0 – 2800` | GST for individual Health (0% exempt since 22 Sep 2025) |
+| `gst.life_individual_bps` | `0` | `0 – 2800` | GST for individual Life (0% exempt since 22 Sep 2025) |
+| `gst.auto_bps` | `1800` | `0 – 2800` | GST for Auto (18.00%) |
+| `gst.home_bps` | `1800` | `0 – 2800` | GST for Home (18.00%) |
+| `gst.travel_bps` | `1800` | `0 – 2800` | GST for Travel (18.00%) |

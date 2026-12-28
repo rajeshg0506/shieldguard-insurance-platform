@@ -1,27 +1,41 @@
 const prisma = require("../config/prisma");
-const { BadRequestError, NotFoundError } = require("../utils/errors");
+const { BadRequestError, ConflictError, NotFoundError } = require("../utils/errors");
 const { assertCustomerAccess, canTransitionProposal } = require("../utils/access");
 const { assertNotSelfApproval } = require("../auth/permissions");
 const { generateReference } = require("../utils/generators");
 const { formatMinorUnits, toMinorUnits, toNumber } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
+const { assertRowLockAvailable, lockProposalRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
+const { computePricingExact, getGstRateBpsForPlan } = require("./pricing.service");
 
 const PROPOSAL_INCLUDE = {
   customer: {
-    include: { user: { select: { id: true, name: true, email: true } } },
+    include: {
+      user: { select: { id: true, name: true, email: true } },
+      kycRecord: { select: { id: true, status: true, documentType: true, documentNumberMasked: true, verifiedAt: true } },
+    },
   },
   plan: { select: { id: true, code: true, name: true, policyType: true } },
+  quote: { select: { id: true, quoteNumber: true, status: true, expiresAt: true } },
+  nominees: { orderBy: { id: "asc" } },
+  policy: { select: { id: true, policyNumber: true, status: true } },
   createdBy: { select: { id: true, name: true, role: true } },
   reviewedBy: { select: { id: true, name: true, role: true } },
 };
 
 function serializeProposal(proposal) {
+  if (!proposal) return proposal;
   return {
     ...proposal,
     requestedCoverage: toNumber(proposal.requestedCoverage),
     estimatedPremium: toNumber(proposal.estimatedPremium),
+    netPremium:
+      proposal.netPremium !== null && proposal.netPremium !== undefined
+        ? toNumber(proposal.netPremium)
+        : null,
+    gstAmount: toNumber(proposal.gstAmount || 0),
   };
 }
 
@@ -78,42 +92,140 @@ async function createProposal(actor, data, context = {}) {
     throw new BadRequestError("A valid customerId is required");
   }
 
-  const customer = await prisma.customer.findUnique({
-    where: { id: customerId },
-    select: { id: true, userId: true, agentId: true },
-  });
-  if (!customer) throw new NotFoundError("Customer not found");
-  assertCustomerAccess(actor, customer);
-
-  let estimatedUnits = toMinorUnits(data.requestedCoverage) / 100n;
-  if (estimatedUnits < 10000n) estimatedUnits = 10000n;
-
-  if (data.planId) {
-    const plan = await prisma.policyPlan.findUnique({ where: { id: data.planId } });
-    if (!plan || !plan.isActive) {
-      throw new BadRequestError("Selected policy plan is invalid or inactive");
-    }
-    const baseUnits = toMinorUnits(plan.baseAnnualRate);
-    estimatedUnits = baseUnits > 0n ? baseUnits : estimatedUnits;
-  }
-
-  // Keep transaction flat (no nested includes inside PgTransaction to avoid pg@9 parallel query warning).
+  const now = new Date();
   const createdId = await prisma.$transaction(async (tx) => {
+    const customer = await tx.customer.findUnique({
+      where: { id: customerId },
+      select: { id: true, userId: true, agentId: true, dob: true },
+    });
+    if (!customer) throw new NotFoundError("Customer not found");
+    assertCustomerAccess(actor, customer);
+
+    let planId = data.planId || null;
+    let quoteId = null;
+    let policyType = data.policyType;
+    let requestedCoverageStr = data.requestedCoverage
+      ? formatMinorUnits(toMinorUnits(data.requestedCoverage))
+      : null;
+    let billingCycle = data.billingCycle || "ANNUAL";
+    let estimatedPremiumStr = null;
+    let netPremiumStr = null;
+    let gstRateBps = 0;
+    let gstAmountStr = "0.00";
+    let pricingBreakdown = null;
+
+    if (data.quoteId) {
+      if (assertRowLockAvailable(tx)) {
+        await tx.$queryRaw`SELECT id FROM "Quote" WHERE id = ${data.quoteId} FOR UPDATE`;
+      }
+      const quote = await tx.quote.findUnique({ where: { id: data.quoteId } });
+      if (!quote) throw new NotFoundError("Quote not found");
+      if (quote.status === "CONVERTED") {
+        throw new ConflictError("Quote has already been converted to a proposal");
+      }
+      if (quote.status === "EXPIRED" || new Date(quote.expiresAt) <= now) {
+        await tx.quote.update({ where: { id: quote.id }, data: { status: "EXPIRED" } });
+        throw new BadRequestError("This quote has expired. Please calculate a fresh quote.");
+      }
+      if (quote.customerId && quote.customerId !== customerId) {
+        throw new BadRequestError("Quote belongs to a different customer");
+      }
+
+      quoteId = quote.id;
+      planId = quote.planId;
+      policyType = quote.policyType;
+      billingCycle = quote.billingCycle;
+      requestedCoverageStr = formatMinorUnits(toMinorUnits(quote.coverageAmount));
+      estimatedPremiumStr = formatMinorUnits(toMinorUnits(quote.totalTermPremium));
+      netPremiumStr = formatMinorUnits(toMinorUnits(quote.taxableAmount));
+      gstRateBps = quote.gstRateBps;
+      gstAmountStr = formatMinorUnits(toMinorUnits(quote.gstAmount));
+      pricingBreakdown = quote.breakdown;
+
+      await tx.quote.update({
+        where: { id: quote.id },
+        data: { status: "CONVERTED", customerId },
+        select: { id: true },
+      });
+    } else if (planId) {
+      const plan = await tx.policyPlan.findUnique({ where: { id: planId } });
+      if (!plan || !plan.isActive) {
+        throw new BadRequestError("Selected policy plan is invalid or inactive");
+      }
+      policyType = plan.policyType;
+      const gstInfo = await getGstRateBpsForPlan(plan, tx);
+      const age = customer.dob
+        ? Math.max(
+            18,
+            Math.min(
+              95,
+              now.getUTCFullYear() - new Date(customer.dob).getUTCFullYear()
+            )
+          )
+        : 32;
+      const priced = computePricingExact(
+        plan,
+        {
+          coverageAmount: Number(requestedCoverageStr),
+          age,
+          billingCycle,
+          durationMonths: plan.durationMonths || 12,
+        },
+        gstInfo
+      );
+      estimatedPremiumStr = priced.exact.totalTermPremium;
+      netPremiumStr = priced.exact.taxableAmount;
+      gstRateBps = priced.gst.rateBps;
+      gstAmountStr = priced.exact.gstAmount;
+      pricingBreakdown = {
+        currency: "INR",
+        factors: priced.factors,
+        gst: priced.gst,
+        addOns: priced.addOns,
+        amounts: priced.exact,
+      };
+    } else {
+      const baseUnits = toMinorUnits(requestedCoverageStr) / 100n;
+      const minUnits = baseUnits < 10000n ? 10000n : baseUnits;
+      estimatedPremiumStr = formatMinorUnits(minUnits);
+      netPremiumStr = estimatedPremiumStr;
+    }
+
     const created = await tx.proposal.create({
       data: {
         proposalNumber: generateReference("PRP"),
         customerId,
-        planId: data.planId || null,
-        policyType: data.policyType,
-        requestedCoverage: formatMinorUnits(toMinorUnits(data.requestedCoverage)),
-        estimatedPremium: formatMinorUnits(estimatedUnits),
-        billingCycle: data.billingCycle || "ANNUAL",
+        planId,
+        quoteId,
+        policyType,
+        requestedCoverage: requestedCoverageStr,
+        estimatedPremium: estimatedPremiumStr,
+        netPremium: netPremiumStr,
+        gstRateBps,
+        gstAmount: gstAmountStr,
+        pricingBreakdown,
+        declarations: data.declarations || null,
+        billingCycle,
         notes: data.notes || null,
         status: "PENDING",
         createdById: actor.id,
       },
       select: { id: true, proposalNumber: true, policyType: true },
     });
+
+    if (Array.isArray(data.nominees) && data.nominees.length > 0) {
+      await tx.proposalNominee.createMany({
+        data: data.nominees.map((nom) => ({
+          proposalId: created.id,
+          name: nom.name,
+          relationship: nom.relationship,
+          dob: nom.dob,
+          sharePercent: nom.sharePercent,
+          guardianName: nom.guardianName || null,
+          phone: nom.phone || null,
+        })),
+      });
+    }
 
     await recordAudit(
       {
@@ -124,6 +236,9 @@ async function createProposal(actor, data, context = {}) {
         metadata: {
           proposalNumber: created.proposalNumber,
           policyType: created.policyType,
+          quoteId,
+          gstRateBps,
+          nomineeCount: Array.isArray(data.nominees) ? data.nominees.length : 0,
         },
         ipAddress: context.ipAddress,
       },
@@ -142,6 +257,7 @@ async function createProposal(actor, data, context = {}) {
 
 async function reviewProposal(actor, id, data, context = {}) {
   await prisma.$transaction(async (tx) => {
+    await lockProposalRow(tx, id);
     const existing = await tx.proposal.findUnique({
       where: { id },
       select: {
@@ -164,6 +280,22 @@ async function reviewProposal(actor, id, data, context = {}) {
       );
     }
 
+    let kycVerifiedAt = null;
+    if (data.status === "APPROVED") {
+      const kyc = await tx.kycRecord.findUnique({
+        where: { customerId: existing.customerId },
+        select: { status: true, verifiedAt: true },
+      });
+      if (!kyc || kyc.status !== "VERIFIED") {
+        throw new BadRequestError(
+          "Customer KYC must be VERIFIED before approving a proposal",
+          null,
+          "KYC_REQUIRED"
+        );
+      }
+      kycVerifiedAt = kyc.verifiedAt || new Date();
+    }
+
     await tx.proposal.update({
       where: { id },
       data: {
@@ -171,6 +303,7 @@ async function reviewProposal(actor, id, data, context = {}) {
         reviewNotes: data.reviewNotes || existing.reviewNotes || null,
         reviewedById: actor.id,
         reviewedAt: new Date(),
+        ...(kycVerifiedAt ? { kycVerifiedAt } : {}),
       },
       select: { id: true },
     });
