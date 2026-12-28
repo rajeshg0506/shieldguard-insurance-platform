@@ -20,6 +20,9 @@ export default function PoliciesPage() {
   const [page, setPage] = useState(1);
 
   const [detail, setDetail] = useState(null);
+  const [cisData, setCisData] = useState(null);
+  const [freelookTarget, setFreelookTarget] = useState(null);
+  const [freelookReason, setFreelookReason] = useState("");
   const [scheduleTarget, setScheduleTarget] = useState(null);
   const [scheduleRows, setScheduleRows] = useState([]);
   const [gatewayStatus, setGatewayStatus] = useState(null);
@@ -187,6 +190,40 @@ export default function PoliciesPage() {
     }
   };
 
+  const openCis = async (policy) => {
+    try {
+      const res = await api.get(`/policies/${policy.id}/cis`);
+      setCisData(res.data);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  const handleDownloadCisPdf = async (policy) => {
+    try {
+      await api.downloadFile(`/policies/${policy.id}/cis/pdf`, `cis-${policy.policyNumber}.pdf`);
+      showToast("Customer Information Sheet PDF downloaded");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  const handleFreelookSubmit = async (e) => {
+    e.preventDefault();
+    if (!freelookTarget) return;
+    setSaving(true);
+    try {
+      await api.post(`/policies/${freelookTarget.id}/freelook-cancel`, { reason: freelookReason.trim() });
+      showToast("Free-look cancellation submitted for Underwriter review");
+      setFreelookTarget(null);
+      setFreelookReason("");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const openDetail = async (id) => {
     try {
       const res = await api.get(`/policies/${id}`);
@@ -335,6 +372,24 @@ export default function PoliciesPage() {
                         <button type="button" className="btn btn-ghost btn-sm" onClick={() => openNominees(p)}>
                           Nominees
                         </button>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => openCis(p)}>
+                          CIS
+                        </button>
+                        {(user?.role === "CUSTOMER" || user?.role === "AGENT") &&
+                          ["health", "life"].includes(String(p.policyType).toLowerCase()) &&
+                          (p.status === "ACTIVE" || p.status === "PENDING_PAYMENT") && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ color: "var(--warn)" }}
+                              onClick={() => {
+                                setFreelookTarget(p);
+                                setFreelookReason("");
+                              }}
+                            >
+                              Free-Look
+                            </button>
+                          )}
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
@@ -441,6 +496,72 @@ export default function PoliciesPage() {
             <strong>{detail.nominees?.length || 0}</strong> • Claims:{" "}
             <strong>{detail.claims?.length || 0}</strong>
           </div>
+        </Modal>
+      )}
+
+      {cisData && (
+        <Modal
+          title={`Customer Information Sheet — ${cisData.policy.policyNumber}`}
+          size="lg"
+          onClose={() => setCisData(null)}
+          footer={
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => handleDownloadCisPdf(cisData.policy)}
+            >
+              <DownloadIcon /> Download CIS PDF (INR / ₹)
+            </button>
+          }
+        >
+          <div className="alert-banner" style={{ marginBottom: 12 }}>
+            <span>{cisData.demoNotice}</span>
+          </div>
+          <div className="detail-grid" style={{ marginBottom: 14 }}>
+            <div><div className="detail-item-label">Sum Insured</div><div className="detail-item-value">{formatCurrency(cisData.cover.sumInsured)}</div></div>
+            <div><div className="detail-item-label">Deductible</div><div className="detail-item-value">{formatCurrency(cisData.cover.deductible)}</div></div>
+            <div><div className="detail-item-label">Premium (incl. GST)</div><div className="detail-item-value">{formatCurrency(cisData.cover.premiumAmount)}</div></div>
+            <div><div className="detail-item-label">GST</div><div className="detail-item-value">{cisData.cover.gstRatePercent}% ({formatCurrency(cisData.cover.gstAmount)})</div></div>
+            <div><div className="detail-item-label">Grace Period</div><div className="detail-item-value">{cisData.terms.graceDays} days</div></div>
+            <div><div className="detail-item-label">Free-Look Window</div><div className="detail-item-value">{cisData.terms.freeLookDays} days</div></div>
+          </div>
+          <h4 style={{ fontSize: 13.5, marginBottom: 6 }}>Waiting Periods</h4>
+          <ul style={{ fontSize: 13, marginTop: 0, paddingLeft: 18 }}>
+            {cisData.waitingPeriods.map((w) => <li key={w}>{w}</li>)}
+          </ul>
+          <h4 style={{ fontSize: 13.5, marginBottom: 6 }}>Exclusions</h4>
+          <ul style={{ fontSize: 13, marginTop: 0, paddingLeft: 18 }}>
+            {cisData.exclusions.map((ex) => <li key={ex}>{ex}</li>)}
+          </ul>
+          <h4 style={{ fontSize: 13.5, marginBottom: 6 }}>Claim Steps</h4>
+          <ul style={{ fontSize: 13, marginTop: 0, paddingLeft: 18 }}>
+            {cisData.claimSteps.map((s) => <li key={s}>{s}</li>)}
+          </ul>
+        </Modal>
+      )}
+
+      {freelookTarget && (
+        <Modal
+          title={`Free-Look Cancellation — ${freelookTarget.policyNumber}`}
+          onClose={() => setFreelookTarget(null)}
+          footer={
+            <>
+              <button type="button" className="btn btn-secondary" onClick={() => setFreelookTarget(null)}>Cancel</button>
+              <button type="submit" form="freelook-form" className="btn btn-danger" disabled={saving}>
+                {saving ? "Submitting..." : "Request Free-Look Cancel"}
+              </button>
+            </>
+          }
+        >
+          <p className="form-hint" style={{ marginBottom: 12 }}>
+            Refund amount is computed on the server from verified PAID receipts. Underwriter reviews and Finance disburses the refund.
+          </p>
+          <form id="freelook-form" onSubmit={handleFreelookSubmit} className="form-grid">
+            <div className="form-field full">
+              <label>Reason (min 5 chars)</label>
+              <textarea required minLength={5} value={freelookReason} onChange={(e) => setFreelookReason(e.target.value)} />
+            </div>
+          </form>
         </Modal>
       )}
 

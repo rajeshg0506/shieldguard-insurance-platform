@@ -32,11 +32,15 @@ const KYC_SELECT = {
 
 function getKycHmacKey() {
   const env = getEnv();
-  if (env.KYC_HMAC_KEY && env.KYC_HMAC_KEY.length >= 16) {
+  if (env.KYC_HMAC_KEY && env.KYC_HMAC_KEY.length >= 32) {
     return env.KYC_HMAC_KEY;
   }
-  // Domain-separated subkey derived from JWT_SECRET when dedicated KYC_HMAC_KEY is not yet set.
-  return crypto.createHmac("sha256", env.JWT_SECRET).update("shieldguard:kyc-hmac-key:v1").digest();
+  if (env.NODE_ENV === "test") {
+    return env.KYC_HMAC_KEY && env.KYC_HMAC_KEY.length >= 16
+      ? env.KYC_HMAC_KEY
+      : crypto.createHmac("sha256", env.JWT_SECRET).update("shieldguard:kyc-hmac-key:test").digest();
+  }
+  throw new Error("Dedicated KYC_HMAC_KEY (32+ chars) is required outside test mode");
 }
 
 function normalizeDocumentNumber(rawNumber) {

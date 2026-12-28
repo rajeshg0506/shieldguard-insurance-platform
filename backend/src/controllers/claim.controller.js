@@ -51,6 +51,37 @@ const payout = async (req, res) => {
   });
 };
 
+const history = async (req, res) => {
+  const data = await claimService.getClaimHistory(req.user, req.validated.params.id);
+  res.json({ success: true, data });
+};
+
+const requestDocument = async (req, res) => {
+  const data = await claimService.createDocumentRequest(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.status(201).json({ success: true, message: "Document request created", data });
+};
+
+const fulfillDocument = async (req, res) => {
+  const claimId = Number(req.params.id);
+  const reqId = Number(req.params.reqId);
+  const data = await claimService.fulfillDocumentRequest(req.user, claimId, reqId, req.body, {
+    ipAddress: req.ip,
+  });
+  res.json({ success: true, message: "Requested document submitted", data });
+};
+
+const close = async (req, res) => {
+  const data = await claimService.closeClaim(req.user, req.validated.params.id, req.body, {
+    ipAddress: req.ip,
+  });
+  res.json({ success: true, message: "Claim closed", data });
+};
+
 const downloadSummary = async (req, res) => {
   const claim = await claimService.getClaimById(req.user, req.validated.params.id);
   const buffer = await generateClaimSummaryPdf(claim);
@@ -76,9 +107,13 @@ const exportCsv = async (req, res) => {
 module.exports = {
   list,
   getById,
+  history,
   create,
   review,
+  requestDocument,
+  fulfillDocument,
   payout,
+  close,
   downloadSummary,
   exportCsv,
 };

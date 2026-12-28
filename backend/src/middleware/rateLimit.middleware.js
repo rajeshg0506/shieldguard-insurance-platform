@@ -52,7 +52,18 @@ function createAuthLimiter() {
   );
 }
 
+function createWebhookLimiter() {
+  return rateLimit(
+    buildRateLimitOptions(
+      60 * 1000,
+      120,
+      "Too many webhook requests. Please retry shortly."
+    )
+  );
+}
+
 module.exports = {
   createApiLimiter,
   createAuthLimiter,
+  createWebhookLimiter,
 };

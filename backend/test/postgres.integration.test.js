@@ -280,7 +280,7 @@ describe(
       assert.deepEqual(statuses, [201, 400], `Expected [201, 400], got ${statuses}`);
 
       const claimsOnPolicy = await prisma.claim.findMany({
-        where: { policyId: activePolicyId, status: { in: ["PENDING", "UNDER_REVIEW", "APPROVED"] } },
+        where: { policyId: activePolicyId, status: { in: ["PENDING", "INTIMATED", "UNDER_REVIEW", "APPROVED"] } },
       });
       assert.equal(claimsOnPolicy.length, 2); // seeded 5000 + exactly 1 of the 30000 claims
     });

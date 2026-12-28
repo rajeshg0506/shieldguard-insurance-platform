@@ -43,6 +43,13 @@ const NAV_ITEMS = [
     roles: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
   },
   { id: "policies", label: "Policies", icon: FileTextIcon, section: "Operations" },
+  {
+    id: "cancellations",
+    label: "Free-Look",
+    icon: AlertIcon,
+    section: "Operations",
+    roles: ["ADMIN", "AGENT", "UNDERWRITER", "FINANCE", "CUSTOMER"],
+  },
   { id: "claims", label: "Claims", icon: AlertIcon, section: "Operations" },
   { id: "payments", label: "Payments", icon: CreditCardIcon, section: "Operations" },
   { id: "documents", label: "Documents", icon: FolderIcon, section: "Operations" },

@@ -17,6 +17,7 @@ const commissionRoutes = require("./commission.routes");
 const quoteRoutes = require("./quote.routes");
 const kycRoutes = require("./kyc.routes");
 const reconciliationRoutes = require("./reconciliation.routes");
+const cancellationRoutes = require("./cancellation.routes");
 
 const router = express.Router();
 
@@ -84,5 +85,6 @@ router.use("/kyc", kycRoutes);
 router.use("/proposals", proposalRoutes);
 router.use("/commissions", commissionRoutes);
 router.use("/reconciliation", reconciliationRoutes);
+router.use("/cancellations", cancellationRoutes);
 
 module.exports = router;

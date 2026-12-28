@@ -6,9 +6,29 @@ const morgan = require("morgan");
 const { getEnv } = require("./config/env");
 const routes = require("./routes");
 const { requestIdMiddleware } = require("./middleware/requestId.middleware");
-const { createApiLimiter } = require("./middleware/rateLimit.middleware");
+const { createApiLimiter, createWebhookLimiter } = require("./middleware/rateLimit.middleware");
 const { notFoundHandler, errorHandler } = require("./middleware/error.middleware");
 const webhookController = require("./controllers/webhook.controller");
+
+function preValidateRazorpayWebhook(req, res, next) {
+  const sig = req.get("x-razorpay-signature") || "";
+  const eventId = req.get("x-razorpay-event-id") || "";
+  if (!sig || !/^[a-f0-9]{64}$/i.test(sig.trim())) {
+    return res.status(401).json({
+      success: false,
+      code: "INVALID_WEBHOOK_SIGNATURE",
+      message: "Missing or malformed X-Razorpay-Signature header",
+    });
+  }
+  if (!eventId || eventId.length > 160) {
+    return res.status(400).json({
+      success: false,
+      code: "MISSING_EVENT_ID",
+      message: "Missing or invalid X-Razorpay-Event-Id header",
+    });
+  }
+  next();
+}
 
 function createApp() {
   const app = express();
@@ -54,8 +74,11 @@ function createApp() {
   }
 
   // Mount Razorpay webhook strictly BEFORE express.json() so HMAC verifies the untouched raw body.
+  // Dedicated rate limit + fast header rejection run before parsing the body.
   app.post(
     "/api/webhooks/razorpay",
+    createWebhookLimiter(),
+    preValidateRazorpayWebhook,
     express.raw({ type: "application/json", limit: "256kb" }),
     webhookController.handleRazorpayWebhook
   );

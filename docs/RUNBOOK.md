@@ -6,7 +6,12 @@
    node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
    ```
    Set `JWT_SECRET="..."` in `backend/.env`. (All existing JWTs are invalidated immediately.)
-2. **Rotate PostgreSQL password**:
+2. **Generate a separate `KYC_HMAC_KEY`** (64 hex chars — required outside `test`; never reuse `JWT_SECRET`):
+   ```powershell
+   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+   ```
+   Set `KYC_HMAC_KEY="..."` in `backend/.env`. (Changing this key changes duplicate-detection HMAC hashes for future submissions.)
+3. **Rotate PostgreSQL password**:
    ```sql
    ALTER USER postgres WITH PASSWORD '<strong-random-password>';
    ```

@@ -66,19 +66,28 @@ export function statusVariant(status) {
   switch (status) {
     case "ACTIVE":
     case "APPROVED":
+    case "PARTIALLY_APPROVED":
     case "PAID":
+    case "REFUND_PAID":
     case "VERIFIED":
     case "CONVERTED":
     case "EARNED":
     case "SETTLED":
       return "success";
     case "UNDER_REVIEW":
+    case "ASSESSMENT":
     case "INFO_REQUESTED":
     case "SUBMITTED":
     case "UPCOMING":
+    case "CLOSED":
       return "info";
     case "PENDING":
+    case "INTIMATED":
+    case "DOCUMENTS_PENDING":
+    case "PENDING_REVIEW":
     case "PENDING_PAYMENT":
+    case "PAYOUT_PENDING":
+    case "APPROVED_PENDING_PAYOUT":
     case "DUE":
     case "SECOND_APPROVAL_REQUIRED":
     case "GRACE":

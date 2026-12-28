@@ -85,6 +85,16 @@ function getEnv() {
         "Invalid environment configuration: BCRYPT_SALT_ROUNDS must be at least 12 outside test mode"
       );
     }
+    if (!parsed.data.KYC_HMAC_KEY || parsed.data.KYC_HMAC_KEY.length < 32) {
+      throw new Error(
+        "Invalid environment configuration: KYC_HMAC_KEY must be at least 32 characters outside test mode"
+      );
+    }
+    if (isWeakJwtSecret(parsed.data.KYC_HMAC_KEY)) {
+      throw new Error(
+        "Invalid environment configuration: KYC_HMAC_KEY is too weak or uses a known placeholder value"
+      );
+    }
   }
 
   const corsOrigins = parsed.data.CORS_ORIGIN.split(",")

@@ -1,5 +1,6 @@
 const policyService = require("../services/policy.service");
-const { generatePolicyCertificatePdf, sendPdf } = require("../utils/pdf");
+const cisService = require("../services/cis.service");
+const { generateCisPdf, generatePolicyCertificatePdf, sendPdf } = require("../utils/pdf");
 const { sendCsv } = require("../utils/csv");
 
 const list = async (req, res) => {
@@ -110,6 +111,19 @@ const downloadCertificate = async (req, res) => {
   sendPdf(res, `policy-${policy.policyNumber}.pdf`, buffer);
 };
 
+const getCis = async (req, res) => {
+  const policy = await policyService.getPolicyById(req.user, req.validated.params.id);
+  const cis = await cisService.buildCustomerInformationSheet(policy);
+  res.json({ success: true, data: cis });
+};
+
+const downloadCisPdf = async (req, res) => {
+  const policy = await policyService.getPolicyById(req.user, req.validated.params.id);
+  const cis = await cisService.buildCustomerInformationSheet(policy);
+  const buffer = await generateCisPdf(cis);
+  sendPdf(res, `cis-${policy.policyNumber}.pdf`, buffer);
+};
+
 const exportCsv = async (req, res) => {
   const rows = await policyService.exportPolicies(req.user, req.validated.query);
   sendCsv(res, "policies-export.csv", rows, [
@@ -141,5 +155,7 @@ module.exports = {
   putNominees,
   cancel,
   downloadCertificate,
+  getCis,
+  downloadCisPdf,
   exportCsv,
 };

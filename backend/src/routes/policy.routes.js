@@ -1,5 +1,6 @@
 const express = require("express");
 const policyController = require("../controllers/policy.controller");
+const cancellationController = require("../controllers/cancellation.controller");
 const { authenticate } = require("../middleware/auth.middleware");
 const { requirePermission } = require("../auth/permissions");
 const { validate } = require("../middleware/validate.middleware");
@@ -14,6 +15,7 @@ const {
   expiringQuerySchema,
 } = require("../validators/policy.validator");
 const { putNomineesSchema } = require("../validators/nominee.validator");
+const { requestFreelookSchema } = require("../validators/cancellation.validator");
 
 const router = express.Router();
 
@@ -54,6 +56,24 @@ router.get(
   requirePermission("policy:read"),
   validate({ params: idParamSchema }),
   policyController.downloadCertificate
+);
+router.get(
+  "/:id/cis",
+  requirePermission("policy:read"),
+  validate({ params: idParamSchema }),
+  policyController.getCis
+);
+router.get(
+  "/:id/cis/pdf",
+  requirePermission("policy:read"),
+  validate({ params: idParamSchema }),
+  policyController.downloadCisPdf
+);
+router.post(
+  "/:id/freelook-cancel",
+  requirePermission("cancellation:create"),
+  validate({ params: idParamSchema, body: requestFreelookSchema }),
+  cancellationController.requestFreelook
 );
 router.get(
   "/:id/schedule",

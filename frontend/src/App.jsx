@@ -17,6 +17,7 @@ import PlansPage from "./pages/PlansPage";
 import KycPage from "./pages/KycPage";
 import ProposalsPage from "./pages/ProposalsPage";
 import PoliciesPage from "./pages/PoliciesPage";
+import CancellationsPage from "./pages/CancellationsPage";
 import ClaimsPage from "./pages/ClaimsPage";
 import PaymentsPage from "./pages/PaymentsPage";
 import DocumentsPage from "./pages/DocumentsPage";
@@ -33,6 +34,7 @@ const PAGE_ROLES = {
   kyc: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
   proposals: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
   policies: null,
+  cancellations: ["ADMIN", "AGENT", "UNDERWRITER", "FINANCE", "CUSTOMER"],
   claims: null,
   payments: null,
   documents: null,
@@ -140,6 +142,8 @@ function AppShell() {
         return <ProposalsPage />;
       case "policies":
         return <PoliciesPage />;
+      case "cancellations":
+        return <CancellationsPage />;
       case "claims":
         return <ClaimsPage />;
       case "payments":

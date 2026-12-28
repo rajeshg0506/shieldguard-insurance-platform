@@ -19,16 +19,26 @@ async function runDailyReconciliation(actorId = null, now = new Date()) {
     },
   });
 
-  // 2. Inspect PAID PaymentAttempts against linked PremiumPayment and PremiumSchedule.
+  // 2. Inspect PAID PaymentAttempts against linked PremiumPayment, PremiumSchedule, and Policy status.
   const paidAttempts = await prisma.paymentAttempt.findMany({
     where: { status: "PAID" },
     include: {
       payment: { select: { id: true, amount: true, paymentStatus: true, transactionRef: true } },
       schedule: { select: { id: true, amount: true, status: true, paidPaymentId: true } },
+      policy: { select: { id: true, status: true } },
     },
   });
 
   for (const att of paidAttempts) {
+    if (att.policy && (att.policy.status === "PENDING_PAYMENT" || att.policy.status === "LAPSED")) {
+      mismatches.push({
+        entityType: "Policy",
+        entityId: att.policy.id,
+        reason: "PAID_ATTEMPT_POLICY_NOT_ACTIVE",
+        expectedAmount: formatMinorUnits(toMinorUnits(att.amount)),
+        actualAmount: null,
+      });
+    }
     if (!att.payment || att.payment.paymentStatus !== "PAID") {
       mismatches.push({
         entityType: "PaymentAttempt",
@@ -66,10 +76,17 @@ async function runDailyReconciliation(actorId = null, now = new Date()) {
     }
   }
 
-  // 3. Inspect PAID PremiumPayments missing transactionRef.
+  // 3. Inspect PAID PremiumPayments missing transactionRef OR missing any PAID attempt/schedule source.
   const paidPayments = await prisma.premiumPayment.findMany({
     where: { paymentStatus: "PAID" },
-    select: { id: true, amount: true, transactionRef: true },
+    select: {
+      id: true,
+      amount: true,
+      transactionRef: true,
+      scheduleId: true,
+      paymentAttempts: { where: { status: "PAID" }, select: { id: true } },
+      schedule: { select: { id: true, status: true } },
+    },
   });
   for (const pay of paidPayments) {
     if (!pay.transactionRef) {
@@ -77,6 +94,17 @@ async function runDailyReconciliation(actorId = null, now = new Date()) {
         entityType: "PremiumPayment",
         entityId: pay.id,
         reason: "MISSING_TRANSACTION_REF",
+        expectedAmount: formatMinorUnits(toMinorUnits(pay.amount)),
+        actualAmount: formatMinorUnits(toMinorUnits(pay.amount)),
+      });
+    }
+    const hasPaidAttempt = pay.paymentAttempts.length > 0;
+    const hasPaidSchedule = pay.schedule?.status === "PAID";
+    if (!hasPaidAttempt && !hasPaidSchedule) {
+      mismatches.push({
+        entityType: "PremiumPayment",
+        entityId: pay.id,
+        reason: "RECEIPT_WITHOUT_PAID_SOURCE",
         expectedAmount: formatMinorUnits(toMinorUnits(pay.amount)),
         actualAmount: formatMinorUnits(toMinorUnits(pay.amount)),
       });

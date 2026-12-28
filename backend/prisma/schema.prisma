@@ -68,9 +68,23 @@ enum BillingCycle {
 
 enum ClaimStatus {
   PENDING
+  INTIMATED
+  DOCUMENTS_PENDING
+  ASSESSMENT
   UNDER_REVIEW
   SECOND_APPROVAL_REQUIRED
   APPROVED
+  PARTIALLY_APPROVED
+  PAYOUT_PENDING
+  PAID
+  CLOSED
+  REJECTED
+}
+
+enum CancellationStatus {
+  PENDING_REVIEW
+  APPROVED_PENDING_PAYOUT
+  REFUND_PAID
   REJECTED
 }
 
@@ -132,9 +146,15 @@ model User {
   reviewedProposals    Proposal[]        @relation("ProposalReviewer")
   createdClaims        Claim[]           @relation("ClaimCreator")
   reviewedClaims       Claim[]           @relation("ClaimReviewer")
-  firstApprovedClaims  Claim[]           @relation("ClaimFirstApprover")
-  secondApprovedClaims Claim[]           @relation("ClaimSecondApprover")
-  paidClaims           Claim[]           @relation("ClaimPayer")
+  firstApprovedClaims  Claim[]                  @relation("ClaimFirstApprover")
+  secondApprovedClaims Claim[]                  @relation("ClaimSecondApprover")
+  paidClaims           Claim[]                  @relation("ClaimPayer")
+  closedClaims         Claim[]                  @relation("ClaimCloser")
+  claimHistoryChanges  ClaimStatusHistory[]     @relation("ClaimHistoryActor")
+  claimDocRequests     ClaimDocumentRequest[]   @relation("ClaimDocRequester")
+  cancellationsReq     CancellationRequest[]    @relation("CancelRequester")
+  cancellationsRev     CancellationRequest[]    @relation("CancelReviewer")
+  cancellationsPaid    CancellationRequest[]    @relation("CancelPayer")
   createdPayments      PremiumPayment[]  @relation("PaymentCreator")
   recordedPayments     PremiumPayment[]  @relation("PaymentRecorder")
   verifiedPayments     PremiumPayment[]  @relation("PaymentVerifier")
@@ -452,6 +472,7 @@ model Policy {
   paymentAttempts  PaymentAttempt[]
   premiumSchedules PremiumSchedule[]
   nominees         PolicyNominee[]
+  cancellations    CancellationRequest[]
   commissions      Commission[]
   documents        Document[]
 
@@ -469,34 +490,44 @@ model Claim {
   policyId Int
 
   claimNumber      String      @unique
-  claimAmount      Decimal     @db.Decimal(12, 2)
-  approvedAmount   Decimal?    @db.Decimal(12, 2)
-  reason           String
-  status           ClaimStatus @default(PENDING)
-  incidentDate     DateTime?
-  submissionDate   DateTime    @default(now())
+  claimAmount           Decimal     @db.Decimal(12, 2)
+  approvedAmount        Decimal?    @db.Decimal(12, 2)
+  deductibleApplied     Decimal     @default(0) @db.Decimal(12, 2)
+  netApprovedAmount     Decimal?    @db.Decimal(12, 2)
+  reason                String
+  status                ClaimStatus @default(PENDING)
+  incidentDate          DateTime?
+  submissionDate        DateTime    @default(now())
   createdById           Int?
-  approvalLimitSnapshot Decimal?  @db.Decimal(12, 2)
+  approvalLimitSnapshot Decimal?    @db.Decimal(12, 2)
+  isPotentialDuplicate  Boolean     @default(false)
+  duplicateOfClaimId    Int?
+  duplicateFlags        Json?
   reviewNotes           String?
   reviewedById          Int?
   reviewedAt            DateTime?
   firstApproverId       Int?
-  firstApprovedAmount   Decimal?  @db.Decimal(12, 2)
+  firstApprovedAmount   Decimal?    @db.Decimal(12, 2)
   firstApprovedAt       DateTime?
   secondApproverId      Int?
-  secondApprovedAmount  Decimal?  @db.Decimal(12, 2)
+  secondApprovedAmount  Decimal?    @db.Decimal(12, 2)
   secondApprovedAt      DateTime?
-  paidById         Int?
-  paidAt           DateTime?
-  payoutRef        String?
+  paidById              Int?
+  paidAt                DateTime?
+  payoutRef             String?
+  closedById            Int?
+  closedAt              DateTime?
 
-  policy         Policy     @relation(fields: [policyId], references: [id], onDelete: Restrict)
-  createdBy      User?      @relation("ClaimCreator", fields: [createdById], references: [id], onDelete: SetNull)
-  reviewedBy     User?      @relation("ClaimReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
-  firstApprover  User?      @relation("ClaimFirstApprover", fields: [firstApproverId], references: [id], onDelete: SetNull)
-  secondApprover User?      @relation("ClaimSecondApprover", fields: [secondApproverId], references: [id], onDelete: SetNull)
-  paidBy         User?      @relation("ClaimPayer", fields: [paidById], references: [id], onDelete: SetNull)
-  documents      Document[]
+  policy           Policy                 @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  createdBy        User?                  @relation("ClaimCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  reviewedBy       User?                  @relation("ClaimReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  firstApprover    User?                  @relation("ClaimFirstApprover", fields: [firstApproverId], references: [id], onDelete: SetNull)
+  secondApprover   User?                  @relation("ClaimSecondApprover", fields: [secondApproverId], references: [id], onDelete: SetNull)
+  paidBy           User?                  @relation("ClaimPayer", fields: [paidById], references: [id], onDelete: SetNull)
+  closedBy         User?                  @relation("ClaimCloser", fields: [closedById], references: [id], onDelete: SetNull)
+  documents        Document[]
+  statusHistory    ClaimStatusHistory[]
+  documentRequests ClaimDocumentRequest[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -504,6 +535,69 @@ model Claim {
   @@index([policyId])
   @@index([status])
   @@index([submissionDate])
+  @@index([isPotentialDuplicate])
+}
+
+model ClaimStatusHistory {
+  id          Int      @id @default(autoincrement())
+  claimId     Int
+  fromStatus  String?
+  toStatus    String
+  changedById Int?
+  note        String?
+  createdAt   DateTime @default(now())
+
+  claim     Claim @relation(fields: [claimId], references: [id], onDelete: Restrict)
+  changedBy User? @relation("ClaimHistoryActor", fields: [changedById], references: [id], onDelete: SetNull)
+
+  @@index([claimId, createdAt])
+}
+
+model ClaimDocumentRequest {
+  id            Int       @id @default(autoincrement())
+  claimId       Int
+  requestedById Int
+  title         String
+  description   String?
+  status        String    @default("OPEN")
+  documentId    Int?
+  createdAt     DateTime  @default(now())
+  fulfilledAt   DateTime?
+
+  claim       Claim     @relation(fields: [claimId], references: [id], onDelete: Restrict)
+  requestedBy User      @relation("ClaimDocRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  document    Document? @relation("ClaimDocRequestLink", fields: [documentId], references: [id], onDelete: SetNull)
+
+  @@index([claimId, status])
+}
+
+model CancellationRequest {
+  id                Int                @id @default(autoincrement())
+  requestNumber     String             @unique
+  policyId          Int
+  requestedById     Int
+  cancellationType  String             @default("FREE_LOOK")
+  reason            String
+  eligibleUntil     DateTime
+  policyPremiumPaid Decimal            @db.Decimal(12, 2)
+  refundAmount      Decimal            @db.Decimal(12, 2)
+  status            CancellationStatus @default(PENDING_REVIEW)
+  reviewedById      Int?
+  reviewedAt        DateTime?
+  reviewNotes       String?
+  payoutById        Int?
+  payoutAt          DateTime?
+  payoutRef         String?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  policy      Policy @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  requestedBy User   @relation("CancelRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  reviewedBy  User?  @relation("CancelReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  payoutBy    User?  @relation("CancelPayer", fields: [payoutById], references: [id], onDelete: SetNull)
+
+  @@index([policyId])
+  @@index([status])
 }
 
 model PremiumPayment {
@@ -680,8 +774,9 @@ model Document {
   policy            Policy?          @relation(fields: [policyId], references: [id], onDelete: SetNull)
   claim             Claim?           @relation(fields: [claimId], references: [id], onDelete: SetNull)
   uploadedBy        User?            @relation("DocumentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
-  paymentProofLinks PremiumPayment[] @relation("PaymentProofDoc")
-  kycLinks          KycRecord[]      @relation("KycDoc")
+  paymentProofLinks PremiumPayment[]       @relation("PaymentProofDoc")
+  kycLinks          KycRecord[]            @relation("KycDoc")
+  claimDocRequests  ClaimDocumentRequest[] @relation("ClaimDocRequestLink")
 
   @@index([customerId])
   @@index([policyId])

@@ -27,8 +27,12 @@ Status legend: **Done** | **Partial** | **Planned (Phase X)**
 | Authorization | KYC maker-checker (`actor != submittedById`), masked ID + keyed HMAC | **Done (Phase 4A / 4B)** | Full number discarded immediately; duplicate PAN/ID blocked via `documentNumberHmac` |
 | Data Integrity | Policy starts `PENDING_PAYMENT`, activates only on verified payment | **Done (Phase 4A / 4B)** | Unified `settleVerifiedSchedulePayment` for Razorpay & two-person offline |
 | Payments | `PaymentAttempt` tied to `PremiumSchedule`, one open attempt (`openScheduleId UNIQUE`) | **Done (Phase 4B)** | Failed/expired attempts release slot; partial/tampered/wrong-currency rejected |
-| Payments | Razorpay TEST raw-body HMAC webhook + `timingSafeEqual` + event-ID idempotency | **Done (Phase 4B)** | SHA-256 hash stored only (no PII body); live keys blocked; disabled until keys set |
-| Payments | Receipts only for `PAID` + daily reconciliation mismatch alerts | **Done (Phase 4B)** | `RECEIPT_NOT_AVAILABLE` for unpaid; `ReconciliationRun` / `ReconciliationMismatch` |
+| Payments | Razorpay TEST raw-body HMAC webhook + `timingSafeEqual` + atomic event-ID tx | **Done (Phase 4B)** | Dedicated webhook rate limit + pre-parser header check; `WebhookEvent` inserted inside settlement tx so mid-way failures roll back cleanly |
+| Payments | Receipts only for `PAID` + extended daily reconciliation alerts | **Done (Phase 4B)** | Checks missing ref, `RECEIPT_WITHOUT_PAID_SOURCE`, and `PAID_ATTEMPT_POLICY_NOT_ACTIVE` |
+| Secrets | Dedicated `KYC_HMAC_KEY` required (32+ chars, non-weak) outside `test` | **Done (Phase 4B)** | Server refuses to boot without separate `KYC_HMAC_KEY` |
+| Claims | Full lifecycle (`INTIMATED → CLOSED`), deductible, duplicate flag, doc requests | **Done (Phase 4C-1)** | Exact `BigInt` deductible math; `ClaimStatusHistory` turnaround trail |
+| Cancellations | Free-look cancellation with Underwriter review & Finance refund payout | **Done (Phase 4C-1)** | Refund derived strictly from verified `PAID` receipts; maker-checker enforced |
+| Documents | Customer Information Sheet JSON & PDF with embedded `₹` font glyph | **Done (Phase 4C-1)** | Falls back to `"INR "` when no `U+20B9` TTF font is available |
 | Data Integrity | Server-priced `PENDING` payments, no `/pay`, DB unique `(policyId, billingPeriod)` | **Done (Phase 1)** | Verified under parallel load on real PostgreSQL |
 | Data Integrity | Fail-closed row lock helper (`lockPolicyRow`) | **Done (Step 0)** | Throws outside `test` if `$queryRaw` missing |
 | Data Integrity | Flat `$transaction` bodies with post-commit hydration (no `pg@9` concurrent client query warning) | **Done (Phase 3)** | `policy`, `customer`, `proposal`, `claim`, `payment`, `config` services |

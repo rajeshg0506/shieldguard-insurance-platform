@@ -846,6 +846,11 @@ async function verifyRazorpayCallback(actor, data, context = {}) {
   return { ...settled, payment: serializePayment(payment) };
 }
 
+let beforeWebhookCommitHook = null;
+function setBeforeWebhookCommitHookForTesting(fn) {
+  beforeWebhookCommitHook = typeof fn === "function" ? fn : null;
+}
+
 async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context = {}) {
   const sigValid = razorpayService.verifyWebhookSignature(rawBodyBuffer, signature);
   if (!sigValid) {
@@ -866,163 +871,175 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
   const refundEntity = payload?.payload?.refund?.entity || null;
   const orderId = entity.order_id || payload?.payload?.order?.entity?.id || null;
   const paymentRef = entity.id || refundEntity?.payment_id || null;
+  const now = new Date();
 
   try {
-    await prisma.webhookEvent.create({
-      data: {
-        provider: "RAZORPAY",
-        eventId,
-        eventType,
-        payloadHash,
-        status: "RECEIVED",
-        orderId,
-        paymentId: paymentRef,
-      },
+    // WebhookEvent insert + settlement happen atomically in ONE transaction:
+    // if settlement throws mid-way, the WebhookEvent row rolls back so retries succeed.
+    const txOut = await prisma.$transaction(async (tx) => {
+      await tx.webhookEvent.create({
+        data: {
+          provider: "RAZORPAY",
+          eventId,
+          eventType,
+          payloadHash,
+          status: "RECEIVED",
+          orderId,
+          paymentId: paymentRef,
+        },
+      });
+
+      const finish = async (status, note, extra = {}) => {
+        if (beforeWebhookCommitHook) {
+          await beforeWebhookCommitHook({ eventId, eventType, tx });
+        }
+        await tx.webhookEvent.update({
+          where: { eventId },
+          data: { status, note: note || null, processedAt: new Date() },
+        });
+        return { duplicate: false, eventId, status, ...extra };
+      };
+
+      if (eventType === "payment.captured" || eventType === "order.paid") {
+        if (!orderId) {
+          return {
+            error: new BadRequestError("Webhook event missing order_id"),
+            ...(await finish("FAILED", "Missing order_id in event")),
+          };
+        }
+
+        const attempt = await tx.paymentAttempt.findUnique({
+          where: { razorpayOrderId: orderId },
+          select: {
+            id: true,
+            policyId: true,
+            scheduleId: true,
+            amount: true,
+            currency: true,
+            status: true,
+            expiresAt: true,
+            paymentId: true,
+          },
+        });
+        if (!attempt) {
+          return {
+            error: new NotFoundError("Order not found for webhook"),
+            ...(await finish("FAILED", "Unknown order_id")),
+          };
+        }
+
+        if (attempt.status === "PAID") {
+          return finish("PROCESSED", "Already PAID", {
+            alreadySettled: true,
+            paymentId: attempt.paymentId,
+            policyActivated: false,
+          });
+        }
+        if (attempt.status === "EXPIRED" || new Date(attempt.expiresAt) <= now) {
+          await tx.paymentAttempt.update({
+            where: { id: attempt.id },
+            data: { status: "EXPIRED", openScheduleId: null, failureReason: "Webhook arrived after order expiry" },
+          });
+          return {
+            error: new BadRequestError("Order expired", null, "ORDER_EXPIRED"),
+            ...(await finish("FAILED", "Order expired")),
+          };
+        }
+
+        const webhookCurrency = String(entity.currency || "").toUpperCase();
+        if (webhookCurrency !== "INR" || webhookCurrency !== attempt.currency.toUpperCase()) {
+          return {
+            error: new BadRequestError("Currency mismatch", null, "CURRENCY_MISMATCH"),
+            ...(await finish("FAILED", `Currency mismatch: ${webhookCurrency}`)),
+          };
+        }
+
+        const webhookPaise = BigInt(Math.round(Number(entity.amount)));
+        const expectedPaise = toMinorUnits(attempt.amount);
+        if (!Number.isFinite(Number(entity.amount)) || webhookPaise !== expectedPaise) {
+          return {
+            error: new BadRequestError("Amount mismatch", null, "AMOUNT_MISMATCH"),
+            ...(await finish("FAILED", `Amount mismatch: expected ${expectedPaise}, got ${webhookPaise}`)),
+          };
+        }
+
+        const settled = await settleVerifiedSchedulePayment(tx, {
+          policyId: attempt.policyId,
+          scheduleId: attempt.scheduleId,
+          attemptId: attempt.id,
+          amountUnits: webhookPaise,
+          currency: webhookCurrency,
+          transactionRef: paymentRef || orderId,
+          paymentMethod: "CARD",
+          isOffline: false,
+          actorId: null,
+          ipAddress: context.ipAddress,
+        });
+        return finish("PROCESSED", "Settled", settled);
+      }
+
+      if (eventType === "payment.failed") {
+        if (!orderId) {
+          return finish("IGNORED", "payment.failed missing order_id");
+        }
+        const attempt = await tx.paymentAttempt.findUnique({
+          where: { razorpayOrderId: orderId },
+          select: { id: true, status: true },
+        });
+        if (!attempt) {
+          return finish("IGNORED", "Unknown order_id");
+        }
+        // Out-of-order safety: never downgrade a PAID attempt.
+        if (attempt.status === "PAID") {
+          return finish("IGNORED", "Ignored out-of-order payment.failed for already PAID attempt", {
+            reason: "OUT_OF_ORDER_IGNORED",
+          });
+        }
+        await tx.paymentAttempt.update({
+          where: { id: attempt.id },
+          data: {
+            status: "FAILED",
+            openScheduleId: null,
+            failureReason: String(entity.error_description || "Payment failed at gateway").slice(0, 300),
+          },
+        });
+        return finish("PROCESSED", "Marked FAILED", { attemptStatus: "FAILED" });
+      }
+
+      if (eventType === "refund.processed" && refundEntity?.payment_id) {
+        const payment = await tx.premiumPayment.findFirst({
+          where: { transactionRef: refundEntity.payment_id },
+          select: { id: true, amount: true, refundedAmount: true },
+        });
+        if (payment) {
+          const refUnits = BigInt(Math.round(Number(refundEntity.amount || 0)));
+          const maxUnits = toMinorUnits(payment.amount);
+          const nextUnits = refUnits > maxUnits ? maxUnits : refUnits;
+          await tx.premiumPayment.update({
+            where: { id: payment.id },
+            data: {
+              refundedAmount: formatMinorUnits(nextUnits),
+              refundRef: refundEntity.id || payment.id.toString(),
+              refundedAt: new Date(),
+            },
+          });
+          return finish("PROCESSED", "Refund synchronized", { refunded: true });
+        }
+      }
+
+      return finish("IGNORED", `Unhandled event type: ${eventType}`);
     });
+
+    if (txOut.error) {
+      throw txOut.error;
+    }
+    return txOut;
   } catch (err) {
     if (err?.code === "P2002") {
       return { duplicate: true, eventId, status: "IGNORED_DUPLICATE" };
     }
     throw err;
   }
-
-  const markEvent = async (status, note) => {
-    await prisma.webhookEvent.update({
-      where: { eventId },
-      data: { status, note: note || null, processedAt: new Date() },
-    });
-  };
-
-  if (eventType === "payment.captured" || eventType === "order.paid") {
-    if (!orderId) {
-      await markEvent("FAILED", "Missing order_id in event");
-      throw new BadRequestError("Webhook event missing order_id");
-    }
-
-    const now = new Date();
-    const result = await prisma.$transaction(async (tx) => {
-      const attempt = await tx.paymentAttempt.findUnique({
-        where: { razorpayOrderId: orderId },
-        select: {
-          id: true,
-          policyId: true,
-          scheduleId: true,
-          amount: true,
-          currency: true,
-          status: true,
-          expiresAt: true,
-          paymentId: true,
-        },
-      });
-      if (!attempt) {
-        return { error: new NotFoundError("Order not found for webhook"), note: "Unknown order_id" };
-      }
-
-      if (attempt.status === "PAID") {
-        return { alreadySettled: true, paymentId: attempt.paymentId, policyActivated: false, note: "Already PAID" };
-      }
-      if (attempt.status === "EXPIRED" || new Date(attempt.expiresAt) <= now) {
-        await tx.paymentAttempt.update({
-          where: { id: attempt.id },
-          data: { status: "EXPIRED", openScheduleId: null, failureReason: "Webhook arrived after order expiry" },
-        });
-        return { error: new BadRequestError("Order expired", null, "ORDER_EXPIRED"), note: "Order expired" };
-      }
-
-      const webhookCurrency = String(entity.currency || "").toUpperCase();
-      if (webhookCurrency !== "INR" || webhookCurrency !== attempt.currency.toUpperCase()) {
-        return {
-          error: new BadRequestError("Currency mismatch", null, "CURRENCY_MISMATCH"),
-          note: `Currency mismatch: ${webhookCurrency}`,
-        };
-      }
-
-      const webhookPaise = BigInt(Math.round(Number(entity.amount)));
-      const expectedPaise = toMinorUnits(attempt.amount);
-      if (!Number.isFinite(Number(entity.amount)) || webhookPaise !== expectedPaise) {
-        return {
-          error: new BadRequestError("Amount mismatch", null, "AMOUNT_MISMATCH"),
-          note: `Amount mismatch: expected ${expectedPaise}, got ${webhookPaise}`,
-        };
-      }
-
-      const settled = await settleVerifiedSchedulePayment(tx, {
-        policyId: attempt.policyId,
-        scheduleId: attempt.scheduleId,
-        attemptId: attempt.id,
-        amountUnits: webhookPaise,
-        currency: webhookCurrency,
-        transactionRef: paymentRef || orderId,
-        paymentMethod: "CARD",
-        isOffline: false,
-        actorId: null,
-        ipAddress: context.ipAddress,
-      });
-      return { ...settled, note: "Settled" };
-    });
-
-    if (result.error) {
-      await markEvent("FAILED", result.note);
-      throw result.error;
-    }
-    await markEvent("PROCESSED", result.note);
-    return { duplicate: false, eventId, status: "PROCESSED", ...result };
-  }
-
-  if (eventType === "payment.failed") {
-    if (!orderId) {
-      await markEvent("IGNORED", "payment.failed missing order_id");
-      return { duplicate: false, eventId, status: "IGNORED" };
-    }
-    const attempt = await prisma.paymentAttempt.findUnique({
-      where: { razorpayOrderId: orderId },
-      select: { id: true, status: true },
-    });
-    if (!attempt) {
-      await markEvent("IGNORED", "Unknown order_id");
-      return { duplicate: false, eventId, status: "IGNORED" };
-    }
-    // Out-of-order safety: never downgrade a PAID attempt.
-    if (attempt.status === "PAID") {
-      await markEvent("IGNORED", "Ignored out-of-order payment.failed for already PAID attempt");
-      return { duplicate: false, eventId, status: "IGNORED", reason: "OUT_OF_ORDER_IGNORED" };
-    }
-    await prisma.paymentAttempt.update({
-      where: { id: attempt.id },
-      data: {
-        status: "FAILED",
-        openScheduleId: null,
-        failureReason: String(entity.error_description || "Payment failed at gateway").slice(0, 300),
-      },
-    });
-    await markEvent("PROCESSED", "Marked FAILED");
-    return { duplicate: false, eventId, status: "PROCESSED", attemptStatus: "FAILED" };
-  }
-
-  if (eventType === "refund.processed" && refundEntity?.payment_id) {
-    const payment = await prisma.premiumPayment.findFirst({
-      where: { transactionRef: refundEntity.payment_id },
-      select: { id: true, amount: true, refundedAmount: true },
-    });
-    if (payment) {
-      const refUnits = BigInt(Math.round(Number(refundEntity.amount || 0)));
-      const maxUnits = toMinorUnits(payment.amount);
-      const nextUnits = refUnits > maxUnits ? maxUnits : refUnits;
-      await prisma.premiumPayment.update({
-        where: { id: payment.id },
-        data: {
-          refundedAmount: formatMinorUnits(nextUnits),
-          refundRef: refundEntity.id || payment.id.toString(),
-          refundedAt: new Date(),
-        },
-      });
-      await markEvent("PROCESSED", "Refund synchronized");
-      return { duplicate: false, eventId, status: "PROCESSED", refunded: true };
-    }
-  }
-
-  await markEvent("IGNORED", `Unhandled event type: ${eventType}`);
-  return { duplicate: false, eventId, status: "IGNORED" };
 }
 
 async function listPaymentAttempts(user, query = {}) {
@@ -1455,6 +1472,7 @@ module.exports = {
   createRazorpayOrder,
   verifyRazorpayCallback,
   processRazorpayWebhook,
+  setBeforeWebhookCommitHookForTesting,
   listPaymentAttempts,
   recordOfflinePayment,
   verifyOfflinePayment,

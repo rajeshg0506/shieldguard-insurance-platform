@@ -289,7 +289,11 @@ async function getClaimsOfficerDashboard(user) {
   const now = new Date();
   const [openClaims, singleApprovalLimit, unreadNotifications] = await Promise.all([
     prisma.claim.findMany({
-      where: { status: { in: ["PENDING", "UNDER_REVIEW", "SECOND_APPROVAL_REQUIRED"] } },
+      where: {
+        status: {
+          in: ["PENDING", "INTIMATED", "DOCUMENTS_PENDING", "ASSESSMENT", "UNDER_REVIEW", "SECOND_APPROVAL_REQUIRED"],
+        },
+      },
       orderBy: [{ submissionDate: "asc" }, { claimAmount: "desc" }],
       take: 30,
       select: {
@@ -299,6 +303,7 @@ async function getClaimsOfficerDashboard(user) {
         claimAmount: true,
         approvedAmount: true,
         approvalLimitSnapshot: true,
+        isPotentialDuplicate: true,
         incidentDate: true,
         submissionDate: true,
         policyId: true,
@@ -340,6 +345,7 @@ async function getClaimsOfficerDashboard(user) {
     }
     if (cov > 0 && amt >= cov * 0.85) fraudFlags.push("NEAR_COVERAGE_LIMIT");
     if (amt > limit) fraudFlags.push("ABOVE_DUAL_APPROVAL_LIMIT");
+    if (c.isPotentialDuplicate) fraudFlags.push("POTENTIAL_DUPLICATE_CLAIM");
 
     return {
       id: c.id,
@@ -397,7 +403,7 @@ async function getFinanceDashboard(user) {
       },
     }),
     prisma.claim.findMany({
-      where: { status: "APPROVED", paidAt: null },
+      where: { status: { in: ["APPROVED", "PARTIALLY_APPROVED", "PAYOUT_PENDING"] }, paidAt: null },
       orderBy: { reviewedAt: "asc" },
       take: 20,
       select: {

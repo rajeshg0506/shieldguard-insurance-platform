@@ -12,6 +12,7 @@ export default function ClaimsPage() {
   const canCreate = user?.role === "CUSTOMER" || user?.role === "AGENT";
   const isClaimsOfficer = user?.role === "CLAIMS_OFFICER";
   const isFinance = user?.role === "FINANCE";
+  const canClose = isClaimsOfficer || isFinance;
   const canExport = ["ADMIN", "AGENT", "CLAIMS_OFFICER"].includes(user?.role);
 
   const [data, setData] = useState({ items: [], pagination: null });
@@ -19,6 +20,10 @@ export default function ClaimsPage() {
   const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState({ search: "", status: "" });
   const [page, setPage] = useState(1);
+
+  const [historyTarget, setHistoryTarget] = useState(null);
+  const [docReqTarget, setDocReqTarget] = useState(null);
+  const [docReqForm, setDocReqForm] = useState({ title: "", description: "" });
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm, setCreateForm] = useState({
@@ -148,6 +153,48 @@ export default function ClaimsPage() {
     }
   };
 
+  const openHistory = async (claim) => {
+    try {
+      const res = await api.get(`/claims/${claim.id}/history`);
+      setHistoryTarget(res.data);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  const handleRequestDocument = async (e) => {
+    e.preventDefault();
+    if (!docReqTarget) return;
+    setSaving(true);
+    try {
+      await api.post(`/claims/${docReqTarget.id}/document-requests`, {
+        title: docReqForm.title.trim(),
+        description: docReqForm.description.trim() || undefined,
+      });
+      showToast("Document requested — claim moved to DOCUMENTS_PENDING");
+      setDocReqTarget(null);
+      setDocReqForm({ title: "", description: "" });
+      loadClaims();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCloseClaim = async (claim) => {
+    setSaving(true);
+    try {
+      await api.post(`/claims/${claim.id}/close`, { note: "Closed after payout" });
+      showToast("Claim closed");
+      loadClaims();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleDownloadPdf = async (claim) => {
     try {
       await api.downloadFile(`/claims/${claim.id}/summary`, `claim-${claim.claimNumber}.pdf`);
@@ -220,10 +267,17 @@ export default function ClaimsPage() {
             }}
           >
             <option value="">All Statuses</option>
-            <option value="PENDING">Pending</option>
-            <option value="UNDER_REVIEW">Under Review</option>
+            <option value="INTIMATED">Intimated</option>
+            <option value="DOCUMENTS_PENDING">Documents Pending</option>
+            <option value="ASSESSMENT">Assessment</option>
+            <option value="PENDING">Pending (Legacy)</option>
+            <option value="UNDER_REVIEW">Under Review (Legacy)</option>
             <option value="SECOND_APPROVAL_REQUIRED">Second Approval Required</option>
             <option value="APPROVED">Approved</option>
+            <option value="PARTIALLY_APPROVED">Partially Approved</option>
+            <option value="PAYOUT_PENDING">Payout Pending</option>
+            <option value="PAID">Paid</option>
+            <option value="CLOSED">Closed</option>
             <option value="REJECTED">Rejected</option>
           </select>
         </div>
@@ -253,15 +307,29 @@ export default function ClaimsPage() {
                 {data.items.map((c) => {
                   const canReview =
                     isClaimsOfficer &&
-                    (c.status === "PENDING" ||
-                      c.status === "UNDER_REVIEW" ||
-                      c.status === "SECOND_APPROVAL_REQUIRED");
-                  const canPayout = isFinance && c.status === "APPROVED" && !c.paidAt;
+                    [
+                      "INTIMATED",
+                      "DOCUMENTS_PENDING",
+                      "ASSESSMENT",
+                      "PENDING",
+                      "UNDER_REVIEW",
+                      "SECOND_APPROVAL_REQUIRED",
+                      "APPROVED",
+                      "PARTIALLY_APPROVED",
+                    ].includes(c.status);
+                  const canPayout =
+                    isFinance &&
+                    ["APPROVED", "PARTIALLY_APPROVED", "PAYOUT_PENDING"].includes(c.status) &&
+                    !c.paidAt;
+                  const canCloseThis = canClose && c.status === "PAID";
                   return (
                     <tr key={c.id}>
                       <td>
                         <div className="cell-primary mono">{c.claimNumber}</div>
                         <div className="cell-sub">{formatDate(c.submissionDate)}</div>
+                        {c.isPotentialDuplicate && (
+                          <span className="badge badge-danger" style={{ marginTop: 4 }}>DUPLICATE FLAG</span>
+                        )}
                       </td>
                       <td>
                         <div className="cell-primary">{c.policy?.customer?.user?.name}</div>
@@ -269,8 +337,11 @@ export default function ClaimsPage() {
                       </td>
                       <td>
                         <div>{formatCurrency(c.claimAmount)}</div>
-                        {c.approvalLimitSnapshot != null && (
-                          <div className="cell-sub">Limit: {formatCurrency(c.approvalLimitSnapshot)}</div>
+                        {c.deductibleApplied > 0 && (
+                          <div className="cell-sub">Deductible: -{formatCurrency(c.deductibleApplied)}</div>
+                        )}
+                        {c.netApprovedAmount != null && (
+                          <div className="cell-sub">Net: <strong>{formatCurrency(c.netApprovedAmount)}</strong></div>
                         )}
                       </td>
                       <td style={{ fontSize: 12 }}>
@@ -326,6 +397,35 @@ export default function ClaimsPage() {
                               }}
                             >
                               Payout
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => openHistory(c)}
+                          >
+                            History
+                          </button>
+                          {isClaimsOfficer && !["PAID", "CLOSED", "REJECTED"].includes(c.status) && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => {
+                                setDocReqTarget(c);
+                                setDocReqForm({ title: "", description: "" });
+                              }}
+                            >
+                              Req Doc
+                            </button>
+                          )}
+                          {canCloseThis && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={saving}
+                              onClick={() => handleCloseClaim(c)}
+                            >
+                              Close
                             </button>
                           )}
                           <button
@@ -466,14 +566,17 @@ export default function ClaimsPage() {
                 value={reviewForm.status}
                 onChange={(e) => setReviewForm((p) => ({ ...p, status: e.target.value }))}
               >
-                {reviewTarget.status === "PENDING" && <option value="UNDER_REVIEW">Move to Under Review</option>}
-                <option value="APPROVED">Approve Claim</option>
-                <option value="REJECTED">Reject Claim</option>
+                <option value="ASSESSMENT">Move to Assessment</option>
+                <option value="DOCUMENTS_PENDING">Documents Pending</option>
+                <option value="APPROVED">Approve Claim (deductible applied server-side)</option>
+                <option value="PARTIALLY_APPROVED">Partially Approve (reason required)</option>
+                <option value="PAYOUT_PENDING">Move to Payout Pending</option>
+                <option value="REJECTED">Reject Claim (reason required)</option>
               </select>
             </div>
-            {reviewForm.status === "APPROVED" && (
+            {(reviewForm.status === "APPROVED" || reviewForm.status === "PARTIALLY_APPROVED") && (
               <div className="form-field">
-                <label>Approved Amount (INR)</label>
+                <label>Gross Approved Amount (INR)</label>
                 <input
                   type="number"
                   min="0.01"
@@ -486,14 +589,76 @@ export default function ClaimsPage() {
               </div>
             )}
             <div className="form-field full">
-              <label>Reviewer Notes {reviewForm.status === "REJECTED" ? "(required)" : "(optional)"}</label>
+              <label>
+                Reviewer Notes{" "}
+                {reviewForm.status === "REJECTED" || reviewForm.status === "PARTIALLY_APPROVED"
+                  ? "(required)"
+                  : "(optional)"}
+              </label>
               <textarea
-                required={reviewForm.status === "REJECTED"}
-                minLength={reviewForm.status === "REJECTED" ? 5 : 0}
+                required={reviewForm.status === "REJECTED" || reviewForm.status === "PARTIALLY_APPROVED"}
+                minLength={
+                  reviewForm.status === "REJECTED" || reviewForm.status === "PARTIALLY_APPROVED" ? 5 : 0
+                }
                 value={reviewForm.reviewNotes}
                 onChange={(e) => setReviewForm((p) => ({ ...p, reviewNotes: e.target.value }))}
                 placeholder="Add underwriting or adjudication notes..."
               />
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {historyTarget && (
+        <Modal title={`Claim History — ${historyTarget.claimNumber}`} size="lg" onClose={() => setHistoryTarget(null)}>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Stage</th>
+                  <th>Actor</th>
+                  <th>Turnaround</th>
+                  <th>Note</th>
+                  <th>When</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(historyTarget.history || []).map((h) => (
+                  <tr key={h.id}>
+                    <td><StatusBadge status={h.toStatus} /></td>
+                    <td>{h.changedBy?.name || "System"}</td>
+                    <td>{h.hoursInPreviousStage}h</td>
+                    <td>{h.note || "—"}</td>
+                    <td style={{ fontSize: 12 }}>{formatDate(h.createdAt)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Modal>
+      )}
+
+      {docReqTarget && (
+        <Modal
+          title={`Request Document — ${docReqTarget.claimNumber}`}
+          onClose={() => setDocReqTarget(null)}
+          footer={
+            <>
+              <button type="button" className="btn btn-secondary" onClick={() => setDocReqTarget(null)}>Cancel</button>
+              <button type="submit" form="doc-req-form" className="btn btn-primary" disabled={saving}>
+                {saving ? "Sending..." : "Request Document"}
+              </button>
+            </>
+          }
+        >
+          <form id="doc-req-form" onSubmit={handleRequestDocument} className="form-grid">
+            <div className="form-field full">
+              <label>Document Title</label>
+              <input required minLength={3} value={docReqForm.title} onChange={(e) => setDocReqForm((p) => ({ ...p, title: e.target.value }))} placeholder="e.g. Hospital Discharge Summary" />
+            </div>
+            <div className="form-field full">
+              <label>Description (optional)</label>
+              <textarea value={docReqForm.description} onChange={(e) => setDocReqForm((p) => ({ ...p, description: e.target.value }))} />
             </div>
           </form>
         </Modal>

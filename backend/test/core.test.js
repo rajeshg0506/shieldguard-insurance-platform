@@ -65,10 +65,12 @@ describe("Environment validation", () => {
     const prevEnv = process.env.NODE_ENV;
     const prevRounds = process.env.BCRYPT_SALT_ROUNDS;
     const prevSecret = process.env.JWT_SECRET;
+    const prevHmac = process.env.KYC_HMAC_KEY;
     try {
       process.env.NODE_ENV = "development";
       process.env.BCRYPT_SALT_ROUNDS = "10";
       process.env.JWT_SECRET = "x9K!mP2$vL8@nR4#wQ7&yT1^zB5*cD3%eF6+gH0=jM";
+      process.env.KYC_HMAC_KEY = "k7L#pQ9$rS2@tU4&vW6^xY8*zA1!bC3%dE5+fG7=hJ";
       resetEnvCache();
       assert.throws(() => getEnv(), /at least 12/);
 
@@ -83,16 +85,20 @@ describe("Environment validation", () => {
       if (prevRounds !== undefined) process.env.BCRYPT_SALT_ROUNDS = prevRounds;
       else delete process.env.BCRYPT_SALT_ROUNDS;
       process.env.JWT_SECRET = prevSecret;
+      if (prevHmac !== undefined) process.env.KYC_HMAC_KEY = prevHmac;
+      else delete process.env.KYC_HMAC_KEY;
       resetEnvCache();
     }
   });
 
-  it("rejects short or known weak JWT secrets in development and production", () => {
+  it("rejects short or known weak JWT secrets and missing/weak KYC_HMAC_KEY outside test", () => {
     const prevEnv = process.env.NODE_ENV;
     const prevSecret = process.env.JWT_SECRET;
+    const prevHmac = process.env.KYC_HMAC_KEY;
     try {
       for (const envName of ["development", "production"]) {
         process.env.NODE_ENV = envName;
+        process.env.KYC_HMAC_KEY = "k7L#pQ9$rS2@tU4&vW6^xY8*zA1!bC3%dE5+fG7=hJ";
 
         process.env.JWT_SECRET = "too-short-secret-31-characters!";
         resetEnvCache();
@@ -107,12 +113,23 @@ describe("Environment validation", () => {
         assert.throws(() => getEnv(), /too weak|placeholder/i);
 
         process.env.JWT_SECRET = "x9K!mP2$vL8@nR4#wQ7&yT1^zB5*cD3%eF6+gH0=jM";
+        process.env.KYC_HMAC_KEY = "";
+        resetEnvCache();
+        assert.throws(() => getEnv(), /KYC_HMAC_KEY/i);
+
+        process.env.KYC_HMAC_KEY = "replace-with-placeholder-hmac-key-long-enough-123";
+        resetEnvCache();
+        assert.throws(() => getEnv(), /KYC_HMAC_KEY.*weak|placeholder/i);
+
+        process.env.KYC_HMAC_KEY = "k7L#pQ9$rS2@tU4&vW6^xY8*zA1!bC3%dE5+fG7=hJ";
         resetEnvCache();
         assert.doesNotThrow(() => getEnv());
       }
     } finally {
       process.env.NODE_ENV = prevEnv;
       process.env.JWT_SECRET = prevSecret;
+      if (prevHmac !== undefined) process.env.KYC_HMAC_KEY = prevHmac;
+      else delete process.env.KYC_HMAC_KEY;
       resetEnvCache();
     }
   });

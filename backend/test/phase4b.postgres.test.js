@@ -204,9 +204,17 @@ describe("Phase 4B real-PostgreSQL Razorpay TEST, webhooks, offline activation &
     });
     assert.equal(ordDisabled.status, 503);
 
+    // Fast rejection before body parser for malformed signature header
+    const malformedSig = await api("/api/webhooks/razorpay", {
+      method: "POST",
+      headers: { "X-Razorpay-Event-Id": "evt_bad_hdr", "X-Razorpay-Signature": "not-64-hex" },
+      body: JSON.stringify({ event: "payment.captured" }),
+    });
+    assert.equal(malformedSig.status, 401);
+
     const whDisabled = await api("/api/webhooks/razorpay", {
       method: "POST",
-      headers: { "X-Razorpay-Event-Id": "evt_disabled", "X-Razorpay-Signature": "abcd" },
+      headers: { "X-Razorpay-Event-Id": "evt_disabled", "X-Razorpay-Signature": "a".repeat(64) },
       body: JSON.stringify({ event: "payment.captured" }),
     });
     assert.equal(whDisabled.status, 503);
@@ -511,6 +519,80 @@ describe("Phase 4B real-PostgreSQL Razorpay TEST, webhooks, offline activation &
       },
     });
 
+    // 4B Check #1: Force mid-settlement failure inside webhook tx -> WebhookEvent rolls back & retry succeeds!
+    const paymentService = require("../src/services/payment.service");
+    const policyAtom = await prisma.policy.create({
+      data: {
+        customerId: custA.id,
+        policyNumber: `POL-P4B-ATOM-${Date.now()}`,
+        policyType: "Health",
+        premiumAmount: "6000.00",
+        coverageAmount: "200000.00",
+        deductible: "0.00",
+        billingCycle: "ANNUAL",
+        startDate: new Date("2026-01-01"),
+        endDate: new Date("2027-01-01"),
+        status: "PENDING_PAYMENT",
+      },
+    });
+    const schedAtom = await prisma.premiumSchedule.create({
+      data: {
+        policyId: policyAtom.id,
+        installmentNo: 1,
+        billingPeriod: "2026",
+        dueDate: new Date("2026-01-01"),
+        graceUntil: new Date("2027-01-31"),
+        amount: "6000.00",
+        gstAmount: "0.00",
+        status: "DUE",
+      },
+    });
+    const atomOrdRes = await api("/api/payments/razorpay/order", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokens.custA}` },
+      body: JSON.stringify({ scheduleId: schedAtom.id }),
+    });
+    const atomOrd = (await atomOrdRes.json()).data;
+    const atomRaw = JSON.stringify({
+      event: "payment.captured",
+      payload: { payment: { entity: { id: "pay_atom_1", order_id: atomOrd.razorpayOrderId, amount: 600000, currency: "INR" } } },
+    });
+    const atomEvtId = "evt_atom_retry_1";
+
+    paymentService.setBeforeWebhookCommitHookForTesting(() => {
+      throw new Error("Simulated mid-settlement DB failure");
+    });
+    try {
+      const failWh = await api("/api/webhooks/razorpay", {
+        method: "POST",
+        headers: { "X-Razorpay-Event-Id": atomEvtId, "X-Razorpay-Signature": signWebhook(atomRaw) },
+        body: atomRaw,
+      });
+      assert.equal(failWh.status, 500);
+    } finally {
+      paymentService.setBeforeWebhookCommitHookForTesting(null);
+    }
+
+    // MUST leave NO WebhookEvent row and keep policy/schedule unchanged
+    assert.equal(await prisma.webhookEvent.findUnique({ where: { eventId: atomEvtId } }), null);
+    assert.equal((await prisma.policy.findUnique({ where: { id: policyAtom.id } })).status, "PENDING_PAYMENT");
+    assert.equal((await prisma.premiumSchedule.findUnique({ where: { id: schedAtom.id } })).status, "DUE");
+
+    // Retrying the EXACT SAME eventId succeeds atomically!
+    const retryWh = await api("/api/webhooks/razorpay", {
+      method: "POST",
+      headers: { "X-Razorpay-Event-Id": atomEvtId, "X-Razorpay-Signature": signWebhook(atomRaw) },
+      body: atomRaw,
+    });
+    assert.equal(retryWh.status, 200);
+    const retryData = (await retryWh.json()).data;
+    assert.equal(retryData.duplicate, false);
+    assert.equal(retryData.status, "PROCESSED");
+    assert.equal((await prisma.policy.findUnique({ where: { id: policyAtom.id } })).status, "ACTIVE");
+
+    // 4B Check #4: Reconciliation catches RECEIPT_WITHOUT_PAID_SOURCE & PAID_ATTEMPT_POLICY_NOT_ACTIVE
+    await prisma.policy.update({ where: { id: policyAtom.id }, data: { status: "PENDING_PAYMENT" } });
+
     const runRes = await api("/api/reconciliation/run", {
       method: "POST",
       headers: { Authorization: `Bearer ${tokens.fin1}` },
@@ -520,6 +602,10 @@ describe("Phase 4B real-PostgreSQL Razorpay TEST, webhooks, offline activation &
     const run = (await runRes.json()).data;
     assert.equal(run.status, "MISMATCHES_FOUND");
     assert.ok(run.mismatchCount >= 1);
+    const reasons = new Set(run.mismatches.map((m) => m.reason));
+    assert.ok(reasons.has("MISSING_TRANSACTION_REF"));
+    assert.ok(reasons.has("RECEIPT_WITHOUT_PAID_SOURCE"));
+    assert.ok(reasons.has("PAID_ATTEMPT_POLICY_NOT_ACTIVE"));
 
     // Finance dashboard surfaces the mismatch alert
     const dashRes = await api("/api/dashboard/finance", {

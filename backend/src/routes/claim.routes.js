@@ -9,6 +9,9 @@ const {
   createClaimSchema,
   reviewClaimSchema,
   payoutClaimSchema,
+  closeClaimSchema,
+  createDocumentRequestSchema,
+  fulfillDocumentRequestSchema,
 } = require("../validators/claim.validator");
 
 const router = express.Router();
@@ -45,6 +48,24 @@ router.get(
   validate({ params: idParamSchema }),
   claimController.downloadSummary
 );
+router.get(
+  "/:id/history",
+  requirePermission("claim:read"),
+  validate({ params: idParamSchema }),
+  claimController.history
+);
+router.post(
+  "/:id/document-requests",
+  requirePermission("claim:review"),
+  validate({ params: idParamSchema, body: createDocumentRequestSchema }),
+  claimController.requestDocument
+);
+router.patch(
+  "/:id/document-requests/:reqId",
+  requirePermission("claim:create"),
+  validate({ body: fulfillDocumentRequestSchema }),
+  claimController.fulfillDocument
+);
 router.patch(
   "/:id/review",
   requirePermission("claim:review"),
@@ -56,6 +77,12 @@ router.post(
   requirePermission("claim:payout"),
   validate({ params: idParamSchema, body: payoutClaimSchema }),
   claimController.payout
+);
+router.post(
+  "/:id/close",
+  requirePermission("claim:close"),
+  validate({ params: idParamSchema, body: closeClaimSchema }),
+  claimController.close
 );
 
 module.exports = router;
