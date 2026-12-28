@@ -3,7 +3,7 @@ import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { CheckIcon, ShieldIcon } from "../components/Icons";
 
-export default function AuthPage() {
+export default function AuthPage({ onAcceptInvite }) {
   const { login, register } = useAuth();
   const { showToast } = useToast();
   const [mode, setMode] = useState("login");
@@ -230,6 +230,18 @@ export default function AuthPage() {
               </button>
             </div>
           </form>
+
+          {onAcceptInvite && (
+            <div style={{ marginTop: 16, textAlign: "center", fontSize: 13 }}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={onAcceptInvite}
+              >
+                Have a staff invitation token? Activate account
+              </button>
+            </div>
+          )}
         </div>
       </section>
     </div>

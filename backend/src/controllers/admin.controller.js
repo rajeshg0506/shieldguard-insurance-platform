@@ -20,6 +20,20 @@ const setUserStatus = async (req, res) => {
   });
 };
 
+const setUserRole = async (req, res) => {
+  const data = await adminService.setUserRole(
+    req.user,
+    req.validated.params.id,
+    req.body.role,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: `User role updated to ${data.role}. Active sessions revoked.`,
+    data,
+  });
+};
+
 const listInvitations = async (_req, res) => {
   const data = await adminService.listInvitations();
   res.json({ success: true, data });
@@ -59,6 +73,7 @@ const updateConfig = async (req, res) => {
 module.exports = {
   listUsers,
   setUserStatus,
+  setUserRole,
   listInvitations,
   createInvitation,
   revokeInvitation,

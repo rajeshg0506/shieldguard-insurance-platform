@@ -159,6 +159,11 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
               }
             : null;
         },
+        count: async ({ where } = {}) => {
+          let list = state.users.filter((u) => u.customer);
+          if (where?.agentId === null) list = list.filter((u) => u.customer.agentId === null);
+          return list.length;
+        },
         findMany: async ({ where }) => {
           let list = state.users.filter((u) => u.customer);
           if (where?.agentId === null) list = list.filter((u) => u.customer.agentId === null);
@@ -200,9 +205,10 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
         },
       },
       claim: {
-        findMany: async ({ where }) => {
+        findMany: async ({ where } = {}) => {
           let list = state.claims;
           if (where?.policyId) list = list.filter((c) => c.policyId === where.policyId);
+          if (where?.status) list = list.filter((c) => c.status === where.status);
           return list.map((c) => ({
             ...c,
             policy: attachCustomer(state.policies.find((p) => p.id === c.policyId)),
@@ -248,11 +254,22 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
             ) || null
           );
         },
-        findMany: async () =>
-          state.payments.map((pay) => ({
+        findUnique: async ({ where }) => {
+          const pay = state.payments.find((x) => x.id === where.id);
+          if (!pay) return null;
+          return {
             ...pay,
             policy: attachCustomer(state.policies.find((p) => p.id === pay.policyId)),
-          })),
+          };
+        },
+        findMany: async ({ where } = {}) => {
+          let list = state.payments;
+          if (where?.paymentStatus) list = list.filter((pay) => pay.paymentStatus === where.paymentStatus);
+          return list.map((pay) => ({
+            ...pay,
+            policy: attachCustomer(state.policies.find((p) => p.id === pay.policyId)),
+          }));
+        },
         count: async () => state.payments.length,
         create: async ({ data }) => {
           const pay = { id: state.nextPaymentId++, ...data };
@@ -274,11 +291,15 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
         },
         count: async () => state.notifications.length,
       },
+      staffInvitation: {
+        count: async () => 0,
+      },
       auditLog: {
         create: async ({ data }) => {
           state.audits.push(data);
           return { id: state.audits.length, ...data };
         },
+        findMany: async () => state.audits,
       },
     };
 
@@ -674,9 +695,14 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
     });
     assert.equal(c3.status, 201);
 
-    // Verify dashboard KPIs work cleanly for admin & agent
+    // Verify role-specific ADMIN dashboard returns only admin fields (no cross-role fields)
     const dash = await api("/api/dashboard", { headers: { Authorization: `Bearer ${adminToken}` } });
     assert.equal(dash.status, 200);
-    assert.equal((await dash.json()).data.summary.totalApprovedPayout, 20000);
+    const dashData = (await dash.json()).data;
+    assert.equal(dashData.role, "ADMIN");
+    assert.equal(dashData.businessTotals.approvedPayouts, 20000);
+    assert.equal("claimQueue" in dashData, false);
+    assert.equal("proposalQueue" in dashData, false);
+    assert.equal("pendingVerificationQueue" in dashData, false);
   });
 });

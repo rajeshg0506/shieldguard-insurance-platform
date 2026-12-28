@@ -10,13 +10,41 @@ const { recordAudit } = require("./audit.service");
 const { createNotification, notifyStaff } = require("./notification.service");
 const { getConfigNumber } = require("./config.service");
 
+const CLAIM_INCLUDE = {
+  policy: {
+    include: {
+      customer: {
+        include: { user: { select: { id: true, name: true, email: true } } },
+      },
+    },
+  },
+  reviewedBy: { select: { id: true, name: true, email: true } },
+  firstApprover: { select: { id: true, name: true, email: true } },
+  secondApprover: { select: { id: true, name: true, email: true } },
+  paidBy: { select: { id: true, name: true, email: true } },
+  _count: { select: { documents: true } },
+};
+
 function serializeClaim(claim) {
+  if (!claim) return claim;
   return {
     ...claim,
     claimAmount: toNumber(claim.claimAmount),
     approvedAmount:
       claim.approvedAmount !== null && claim.approvedAmount !== undefined
         ? toNumber(claim.approvedAmount)
+        : null,
+    approvalLimitSnapshot:
+      claim.approvalLimitSnapshot !== null && claim.approvalLimitSnapshot !== undefined
+        ? toNumber(claim.approvalLimitSnapshot)
+        : null,
+    firstApprovedAmount:
+      claim.firstApprovedAmount !== null && claim.firstApprovedAmount !== undefined
+        ? toNumber(claim.firstApprovedAmount)
+        : null,
+    secondApprovedAmount:
+      claim.secondApprovedAmount !== null && claim.secondApprovedAmount !== undefined
+        ? toNumber(claim.secondApprovedAmount)
         : null,
     policy: claim.policy
       ? {
@@ -43,8 +71,6 @@ function toUtcDateOnlyMs(date) {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
 }
 
-// Count each claim once: approved amount for APPROVED / SECOND_APPROVAL_REQUIRED,
-// claimed amount for open (PENDING / UNDER_REVIEW), 0 for REJECTED.
 function computeUsedCoverageUnits(claims, excludeClaimId = null) {
   let total = 0n;
   for (const c of claims) {
@@ -58,7 +84,6 @@ function computeUsedCoverageUnits(claims, excludeClaimId = null) {
     } else if (c.status === "PENDING" || c.status === "UNDER_REVIEW") {
       total += toMinorUnits(c.claimAmount);
     }
-    // REJECTED contributes 0
   }
   return total;
 }
@@ -123,17 +148,7 @@ async function listClaims(user, query = {}) {
       skip,
       take: limit,
       orderBy: { submissionDate: "desc" },
-      include: {
-        policy: {
-          include: {
-            customer: {
-              include: { user: { select: { id: true, name: true, email: true } } },
-            },
-          },
-        },
-        reviewedBy: { select: { id: true, name: true, email: true } },
-        _count: { select: { documents: true } },
-      },
+      include: CLAIM_INCLUDE,
     }),
     prisma.claim.count({ where }),
   ]);
@@ -145,14 +160,7 @@ async function getClaimById(user, id) {
   const claim = await prisma.claim.findUnique({
     where: { id },
     include: {
-      policy: {
-        include: {
-          customer: {
-            include: { user: { select: { id: true, name: true, email: true } } },
-          },
-        },
-      },
-      reviewedBy: { select: { id: true, name: true, email: true } },
+      ...CLAIM_INCLUDE,
       documents: { orderBy: { uploadedAt: "desc" } },
     },
   });
@@ -164,30 +172,35 @@ async function getClaimById(user, id) {
   assertCustomerAccess(user, claim.policy.customer);
 
   const serialized = serializeClaim(claim);
-  serialized.documents = claim.documents.map(({ filePath, ...doc }) => doc);
+  serialized.documents = (claim.documents || []).map(({ filePath, ...doc }) => doc);
   return serialized;
 }
 
 async function createClaim(actor, data, context = {}) {
-  const { claim, policy } = await prisma.$transaction(async (tx) => {
+  // Keep transaction flat (no nested includes) to avoid concurrent queries on one pg.Client.
+  const txResult = await prisma.$transaction(async (tx) => {
     await lockPolicyRow(tx, data.policyId);
 
     const foundPolicy = await tx.policy.findUnique({
       where: { id: data.policyId },
-      include: {
-        customer: {
-          include: { user: { select: { id: true, name: true, email: true } } },
-        },
+      select: {
+        id: true,
+        policyNumber: true,
+        status: true,
+        startDate: true,
+        endDate: true,
+        coverageAmount: true,
+        customerId: true,
       },
     });
+    if (!foundPolicy) throw new NotFoundError("Policy not found");
 
-    if (!foundPolicy) {
-      throw new NotFoundError("Policy not found");
-    }
+    const customer = await tx.customer.findUnique({
+      where: { id: foundPolicy.customerId },
+      select: { id: true, userId: true, agentId: true },
+    });
+    assertCustomerAccess(actor, customer);
 
-    assertCustomerAccess(actor, foundPolicy.customer);
-
-    // Check policy status AND dates directly without relying on statusSync job having run.
     const todayMs = toUtcDateOnlyMs(new Date());
     const policyStartMs = toUtcDateOnlyMs(foundPolicy.startDate);
     const policyEndMs = toUtcDateOnlyMs(foundPolicy.endDate);
@@ -219,6 +232,10 @@ async function createClaim(actor, data, context = {}) {
       );
     }
 
+    // Snapshot the approval limit at claim creation so future config changes only affect new claims.
+    const limitAtCreation = await getConfigNumber("claims.single_approval_limit_inr", 50000, tx);
+    const limitSnapshot = formatMinorUnits(toMinorUnits(limitAtCreation));
+
     const created = await tx.claim.create({
       data: {
         policyId: data.policyId,
@@ -228,16 +245,9 @@ async function createClaim(actor, data, context = {}) {
         incidentDate: data.incidentDate,
         status: "PENDING",
         createdById: actor.id,
+        approvalLimitSnapshot: limitSnapshot,
       },
-      include: {
-        policy: {
-          include: {
-            customer: {
-              include: { user: { select: { id: true, name: true, email: true } } },
-            },
-          },
-        },
-      },
+      select: { id: true, claimNumber: true },
     });
 
     await recordAudit(
@@ -249,7 +259,8 @@ async function createClaim(actor, data, context = {}) {
         metadata: {
           claimNumber: created.claimNumber,
           policyNumber: foundPolicy.policyNumber,
-          claimAmount: data.claimAmount,
+          claimAmount: formatMinorUnits(requestedUnits),
+          approvalLimitSnapshot: limitSnapshot,
           incidentDate: data.incidentDate.toISOString(),
         },
         ipAddress: context.ipAddress,
@@ -257,30 +268,36 @@ async function createClaim(actor, data, context = {}) {
       tx
     );
 
-    await createNotification(
-      {
-        userId: foundPolicy.customer.userId,
-        type: "CLAIM_SUBMITTED",
-        title: "Claim Submitted",
-        message: `Claim ${created.claimNumber} for policy ${foundPolicy.policyNumber} has been submitted for review.`,
-        entityType: "Claim",
-        entityId: created.id,
-      },
-      tx
-    );
+    if (customer?.userId) {
+      await createNotification(
+        {
+          userId: customer.userId,
+          type: "CLAIM_SUBMITTED",
+          title: "Claim Submitted",
+          message: `Claim ${created.claimNumber} for policy ${foundPolicy.policyNumber} has been submitted for review.`,
+          entityType: "Claim",
+          entityId: created.id,
+        },
+        tx
+      );
+    }
 
-    return { claim: created, policy: foundPolicy };
+    return { claimId: created.id, claimNumber: created.claimNumber, policyNumber: foundPolicy.policyNumber };
   });
 
   await notifyStaff({
     type: "CLAIM_SUBMITTED",
     title: "New Claim Pending Review",
-    message: `${policy.customer.user.name} submitted claim ${claim.claimNumber} (${policy.policyNumber}).`,
+    message: `Claim ${txResult.claimNumber} (${txResult.policyNumber}) is awaiting review.`,
     entityType: "Claim",
-    entityId: claim.id,
+    entityId: txResult.claimId,
   });
 
-  return serializeClaim(claim);
+  const hydrated = await prisma.claim.findUnique({
+    where: { id: txResult.claimId },
+    include: CLAIM_INCLUDE,
+  });
+  return serializeClaim(hydrated);
 }
 
 async function reviewClaim(actor, id, data, context = {}) {
@@ -288,27 +305,38 @@ async function reviewClaim(actor, id, data, context = {}) {
     throw new ForbiddenError("Only CLAIMS_OFFICER can review or decide claims");
   }
 
-  const updated = await prisma.$transaction(async (tx) => {
+  let approvalRestarted = false;
+
+  await prisma.$transaction(async (tx) => {
     const existing = await tx.claim.findUnique({
       where: { id },
-      include: {
-        policy: {
-          include: {
-            customer: {
-              include: { user: { select: { id: true, name: true, email: true } } },
-            },
-          },
-        },
+      select: {
+        id: true,
+        claimNumber: true,
+        policyId: true,
+        claimAmount: true,
+        approvedAmount: true,
+        approvalLimitSnapshot: true,
+        status: true,
+        createdById: true,
+        reviewNotes: true,
+        firstApproverId: true,
+        firstApprovedAmount: true,
       },
     });
-
-    if (!existing) {
-      throw new NotFoundError("Claim not found");
-    }
+    if (!existing) throw new NotFoundError("Claim not found");
 
     await lockPolicyRow(tx, existing.policyId);
 
-    // Nobody (including ADMIN or officers) may approve their own claim.
+    const policy = await tx.policy.findUnique({
+      where: { id: existing.policyId },
+      select: { id: true, coverageAmount: true, customerId: true },
+    });
+    const customer = await tx.customer.findUnique({
+      where: { id: policy.customerId },
+      select: { userId: true },
+    });
+
     assertNotSelfApproval(actor.id, existing.createdById, "this claim");
 
     if (!canTransitionClaim(existing.status, data.status)) {
@@ -320,7 +348,12 @@ async function reviewClaim(actor, id, data, context = {}) {
     const requestedUnits = toMinorUnits(existing.claimAmount);
     const now = new Date();
     let targetStatus = data.status;
-    let approvedAmount = existing.approvedAmount !== null ? formatMinorUnits(toMinorUnits(existing.approvedAmount)) : null;
+    let auditAction = `CLAIM_${targetStatus}`;
+    let approvedAmount =
+      existing.approvedAmount !== null && existing.approvedAmount !== undefined
+        ? formatMinorUnits(toMinorUnits(existing.approvedAmount))
+        : null;
+
     const updateData = {
       reviewNotes: data.reviewNotes || existing.reviewNotes || null,
       reviewedById: actor.id,
@@ -328,13 +361,18 @@ async function reviewClaim(actor, id, data, context = {}) {
     };
 
     if (data.status === "APPROVED") {
-      const limitInr = await getConfigNumber("claims.single_approval_limit_inr", 50000, tx);
-      const limitUnits = toMinorUnits(limitInr);
+      // Use the limit snapshot captured when the claim was created (fallback only for legacy rows).
+      const effectiveLimitInr =
+        existing.approvalLimitSnapshot !== null && existing.approvalLimitSnapshot !== undefined
+          ? existing.approvalLimitSnapshot
+          : await getConfigNumber("claims.single_approval_limit_inr", 50000, tx);
+      const limitUnits = toMinorUnits(effectiveLimitInr);
+
       const approvedUnits =
         data.approvedAmount !== null && data.approvedAmount !== undefined
           ? toMinorUnits(data.approvedAmount)
-          : existing.status === "SECOND_APPROVAL_REQUIRED" && existing.approvedAmount !== null
-            ? toMinorUnits(existing.approvedAmount)
+          : existing.status === "SECOND_APPROVAL_REQUIRED" && existing.firstApprovedAmount !== null
+            ? toMinorUnits(existing.firstApprovedAmount)
             : requestedUnits;
 
       if (approvedUnits <= 0n) {
@@ -346,12 +384,11 @@ async function reviewClaim(actor, id, data, context = {}) {
         );
       }
 
-      // Re-verify remaining coverage excluding this claim so each claim is counted exactly once.
       const policyClaims = await tx.claim.findMany({
         where: { policyId: existing.policyId },
         select: { id: true, status: true, claimAmount: true, approvedAmount: true },
       });
-      const coverageUnits = toMinorUnits(existing.policy.coverageAmount);
+      const coverageUnits = toMinorUnits(policy.coverageAmount);
       const usedExcludingSelf = computeUsedCoverageUnits(policyClaims, existing.id);
       const remainingUnits = coverageUnits - usedExcludingSelf;
       if (coverageUnits > 0n && approvedUnits > remainingUnits) {
@@ -365,22 +402,39 @@ async function reviewClaim(actor, id, data, context = {}) {
       updateData.approvedAmount = approvedAmount;
 
       if (existing.status === "SECOND_APPROVAL_REQUIRED") {
-        // Above-limit claims require a second, DIFFERENT CLAIMS_OFFICER.
         assertNotSelfApproval(
           actor.id,
           existing.firstApproverId,
           "a second-level claim approval you already gave"
         );
-        targetStatus = "APPROVED";
-        updateData.secondApproverId = actor.id;
-        updateData.secondApprovedAt = now;
+
+        const firstUnits = toMinorUnits(existing.firstApprovedAmount ?? existing.approvedAmount);
+        if (approvedUnits !== firstUnits) {
+          // Second approver changed the amount: restart two-person approval with this officer as first approver.
+          approvalRestarted = true;
+          auditAction = "CLAIM_APPROVAL_RESTARTED";
+          targetStatus = "SECOND_APPROVAL_REQUIRED";
+          updateData.firstApproverId = actor.id;
+          updateData.firstApprovedAmount = approvedAmount;
+          updateData.firstApprovedAt = now;
+          updateData.secondApproverId = null;
+          updateData.secondApprovedAmount = null;
+          updateData.secondApprovedAt = null;
+        } else {
+          targetStatus = "APPROVED";
+          updateData.secondApproverId = actor.id;
+          updateData.secondApprovedAmount = approvedAmount;
+          updateData.secondApprovedAt = now;
+        }
       } else if (approvedUnits > limitUnits) {
         targetStatus = "SECOND_APPROVAL_REQUIRED";
         updateData.firstApproverId = actor.id;
+        updateData.firstApprovedAmount = approvedAmount;
         updateData.firstApprovedAt = now;
       } else {
         targetStatus = "APPROVED";
         updateData.firstApproverId = actor.id;
+        updateData.firstApprovedAmount = approvedAmount;
         updateData.firstApprovedAt = now;
       }
     } else if (data.status === "REJECTED") {
@@ -397,27 +451,16 @@ async function reviewClaim(actor, id, data, context = {}) {
 
     updateData.status = targetStatus;
 
-    const result = await tx.claim.update({
+    await tx.claim.update({
       where: { id },
       data: updateData,
-      include: {
-        policy: {
-          include: {
-            customer: {
-              include: { user: { select: { id: true, name: true, email: true } } },
-            },
-          },
-        },
-        reviewedBy: { select: { id: true, name: true, email: true } },
-        firstApprover: { select: { id: true, name: true, email: true } },
-        secondApprover: { select: { id: true, name: true, email: true } },
-      },
+      select: { id: true },
     });
 
     await recordAudit(
       {
         actorId: actor.id,
-        action: `CLAIM_${targetStatus}`,
+        action: auditAction,
         entityType: "Claim",
         entityId: id,
         metadata: {
@@ -425,28 +468,40 @@ async function reviewClaim(actor, id, data, context = {}) {
           fromStatus: existing.status,
           toStatus: targetStatus,
           approvedAmount,
+          approvalRestarted,
+          previousFirstApprovedAmount: existing.firstApprovedAmount
+            ? formatMinorUnits(toMinorUnits(existing.firstApprovedAmount))
+            : null,
         },
         ipAddress: context.ipAddress,
       },
       tx
     );
 
-    await createNotification(
-      {
-        userId: existing.policy.customer.userId,
-        type: "CLAIM_UPDATED",
-        title: `Claim ${targetStatus.replace(/_/g, " ")}`,
-        message: `Your claim ${existing.claimNumber} status is now ${targetStatus.replace(/_/g, " ")}.`,
-        entityType: "Claim",
-        entityId: id,
-      },
-      tx
-    );
-
-    return result;
+    if (customer?.userId) {
+      await createNotification(
+        {
+          userId: customer.userId,
+          type: "CLAIM_UPDATED",
+          title: approvalRestarted
+            ? "Claim Approval Restarted"
+            : `Claim ${targetStatus.replace(/_/g, " ")}`,
+          message: approvalRestarted
+            ? `Claim ${existing.claimNumber} amount was revised to ${approvedAmount} and requires confirmation by another officer.`
+            : `Your claim ${existing.claimNumber} status is now ${targetStatus.replace(/_/g, " ")}.`,
+          entityType: "Claim",
+          entityId: id,
+        },
+        tx
+      );
+    }
   });
 
-  return serializeClaim(updated);
+  const hydrated = await prisma.claim.findUnique({
+    where: { id },
+    include: CLAIM_INCLUDE,
+  });
+  return { ...serializeClaim(hydrated), approvalRestarted };
 }
 
 async function payoutClaim(actor, id, data, context = {}) {
@@ -454,15 +509,21 @@ async function payoutClaim(actor, id, data, context = {}) {
     throw new ForbiddenError("Only FINANCE can execute claim payouts");
   }
 
-  const updated = await prisma.$transaction(async (tx) => {
+  await prisma.$transaction(async (tx) => {
     const existing = await tx.claim.findUnique({
       where: { id },
-      include: {
-        policy: {
-          include: {
-            customer: { include: { user: { select: { id: true, name: true } } } },
-          },
-        },
+      select: {
+        id: true,
+        claimNumber: true,
+        policyId: true,
+        status: true,
+        paidAt: true,
+        claimAmount: true,
+        approvedAmount: true,
+        reviewNotes: true,
+        createdById: true,
+        firstApproverId: true,
+        secondApproverId: true,
       },
     });
     if (!existing) throw new NotFoundError("Claim not found");
@@ -480,22 +541,17 @@ async function payoutClaim(actor, id, data, context = {}) {
     assertNotSelfApproval(actor.id, existing.firstApproverId, "payout for a claim you approved");
     assertNotSelfApproval(actor.id, existing.secondApproverId, "payout for a claim you approved");
 
-    const result = await tx.claim.update({
+    await tx.claim.update({
       where: { id },
       data: {
         paidById: actor.id,
         paidAt: new Date(),
         payoutRef: data.payoutRef,
-        reviewNotes: data.notes ? `${existing.reviewNotes || ""}\nPayout: ${data.notes}`.trim() : existing.reviewNotes,
+        reviewNotes: data.notes
+          ? `${existing.reviewNotes || ""}\nPayout: ${data.notes}`.trim()
+          : existing.reviewNotes,
       },
-      include: {
-        policy: {
-          include: {
-            customer: { include: { user: { select: { id: true, name: true, email: true } } } },
-          },
-        },
-        paidBy: { select: { id: true, name: true, email: true } },
-      },
+      select: { id: true },
     });
 
     await recordAudit(
@@ -513,11 +569,13 @@ async function payoutClaim(actor, id, data, context = {}) {
       },
       tx
     );
-
-    return result;
   });
 
-  return serializeClaim(updated);
+  const hydrated = await prisma.claim.findUnique({
+    where: { id },
+    include: CLAIM_INCLUDE,
+  });
+  return serializeClaim(hydrated);
 }
 
 async function exportClaims(user, query = {}) {

@@ -2,22 +2,83 @@ const prisma = require("../config/prisma");
 const { BadRequestError, NotFoundError } = require("../utils/errors");
 const { recordAudit } = require("./audit.service");
 
-const DEFAULT_CONFIGS = {
-  "claims.single_approval_limit_inr": "50000",
-  "policy.grace_days_monthly": "15",
-  "policy.grace_days_other": "30",
-  "policy.freelook_days_life_health": "30",
-  "agent.commission_rate_bps": "1000",
-  "auth.lockout_threshold": "5",
-  "auth.lockout_minutes": "15",
-  "auth.access_token_ttl": "15m",
-  "auth.refresh_session_days": "7",
-  "gst.health_individual_bps": "0",
-  "gst.life_individual_bps": "0",
-  "gst.auto_bps": "1800",
-  "gst.home_bps": "1800",
-  "gst.travel_bps": "1800",
-};
+const ALLOWED_TTL_RE = /^\d+[smhd]$/;
+
+const CONFIG_RULES = Object.freeze({
+  "claims.single_approval_limit_inr": { type: "number", integer: false, min: 1000, max: 10_000_000, default: "50000" },
+  "policy.grace_days_monthly": { type: "number", integer: true, min: 1, max: 90, default: "15" },
+  "policy.grace_days_other": { type: "number", integer: true, min: 1, max: 180, default: "30" },
+  "policy.freelook_days_life_health": { type: "number", integer: true, min: 0, max: 90, default: "30" },
+  "agent.commission_rate_bps": { type: "number", integer: true, min: 0, max: 5000, default: "1000" },
+  "auth.lockout_threshold": { type: "number", integer: true, min: 3, max: 20, default: "5" },
+  "auth.lockout_minutes": { type: "number", integer: true, min: 1, max: 1440, default: "15" },
+  "auth.access_token_ttl": { type: "ttl", minSeconds: 60, maxSeconds: 3600, default: "15m" },
+  "auth.refresh_session_days": { type: "number", integer: true, min: 1, max: 90, default: "7" },
+  "gst.health_individual_bps": { type: "number", integer: true, min: 0, max: 2800, default: "0" },
+  "gst.life_individual_bps": { type: "number", integer: true, min: 0, max: 2800, default: "0" },
+  "gst.auto_bps": { type: "number", integer: true, min: 0, max: 2800, default: "1800" },
+  "gst.home_bps": { type: "number", integer: true, min: 0, max: 2800, default: "1800" },
+  "gst.travel_bps": { type: "number", integer: true, min: 0, max: 2800, default: "1800" },
+});
+
+const DEFAULT_CONFIGS = Object.fromEntries(
+  Object.entries(CONFIG_RULES).map(([k, rule]) => [k, rule.default])
+);
+
+function parseTtlSeconds(raw) {
+  if (!ALLOWED_TTL_RE.test(raw)) return null;
+  const num = Number(raw.slice(0, -1));
+  const unit = raw.slice(-1);
+  if (!Number.isInteger(num) || num <= 0) return null;
+  const mult = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3600 : 86400;
+  return num * mult;
+}
+
+function validateConfigValue(key, rawValue) {
+  const rule = CONFIG_RULES[key];
+  if (!rule) {
+    throw new NotFoundError(`Configuration key '${key}' is not recognized`);
+  }
+  const strValue = String(rawValue ?? "").trim();
+  if (!strValue) {
+    throw new BadRequestError(`Configuration '${key}' cannot be empty`);
+  }
+
+  if (rule.type === "number") {
+    const num = Number(strValue);
+    if (!Number.isFinite(num)) {
+      throw new BadRequestError(`Configuration '${key}' must be a valid number`);
+    }
+    if (rule.integer && !Number.isInteger(num)) {
+      throw new BadRequestError(`Configuration '${key}' must be a whole integer`);
+    }
+    if (num < rule.min || num > rule.max) {
+      throw new BadRequestError(
+        `Configuration '${key}' must be between ${rule.min} and ${rule.max}`
+      );
+    }
+    return strValue;
+  }
+
+  if (rule.type === "ttl") {
+    const seconds = parseTtlSeconds(strValue);
+    if (seconds === null || seconds < rule.minSeconds || seconds > rule.maxSeconds) {
+      throw new BadRequestError(
+        `Configuration '${key}' must be a duration between ${rule.minSeconds}s and ${rule.maxSeconds}s (e.g. 15m)`
+      );
+    }
+    return strValue;
+  }
+
+  if (rule.type === "boolean") {
+    if (strValue !== "true" && strValue !== "false") {
+      throw new BadRequestError(`Configuration '${key}' must be 'true' or 'false'`);
+    }
+    return strValue;
+  }
+
+  return strValue;
+}
 
 async function getConfigValue(key, client = prisma) {
   if (client?.systemConfig && typeof client.systemConfig.findUnique === "function") {
@@ -35,42 +96,29 @@ async function getConfigNumber(key, fallback, client = prisma) {
 }
 
 async function listConfigs() {
-  return prisma.systemConfig.findMany({
+  const rows = await prisma.systemConfig.findMany({
     orderBy: { key: "asc" },
     include: {
       updatedBy: { select: { id: true, name: true, email: true } },
     },
   });
+  return rows.map((row) => ({
+    ...row,
+    constraints: CONFIG_RULES[row.key] || null,
+  }));
 }
 
 async function updateConfig(actor, key, value, context = {}) {
+  const strValue = validateConfigValue(key, value);
   const existing = await prisma.systemConfig.findUnique({ where: { key } });
   if (!existing) {
     throw new NotFoundError(`Configuration key '${key}' not found`);
   }
 
-  const strValue = String(value).trim();
-  if (existing.valueType === "number") {
-    const num = Number(strValue);
-    if (!Number.isFinite(num) || num < 0) {
-      throw new BadRequestError(`Configuration '${key}' must be a non-negative number`);
-    }
-    if (key.endsWith("_bps") && num > 10000) {
-      throw new BadRequestError(`Basis-point rate '${key}' cannot exceed 10000 (100%)`);
-    }
-  } else if (existing.valueType === "boolean") {
-    if (strValue !== "true" && strValue !== "false") {
-      throw new BadRequestError(`Configuration '${key}' must be 'true' or 'false'`);
-    }
-  } else if (!strValue) {
-    throw new BadRequestError(`Configuration '${key}' cannot be empty`);
-  }
-
-  const updated = await prisma.$transaction(async (tx) => {
-    const row = await tx.systemConfig.update({
+  await prisma.$transaction(async (tx) => {
+    await tx.systemConfig.update({
       where: { key },
       data: { value: strValue, updatedById: actor.id },
-      include: { updatedBy: { select: { id: true, name: true, email: true } } },
     });
 
     await recordAudit(
@@ -83,15 +131,23 @@ async function updateConfig(actor, key, value, context = {}) {
       },
       tx
     );
-
-    return row;
   });
 
-  return updated;
+  const hydrated = await prisma.systemConfig.findUnique({
+    where: { key },
+    include: { updatedBy: { select: { id: true, name: true, email: true } } },
+  });
+
+  return {
+    ...hydrated,
+    constraints: CONFIG_RULES[key] || null,
+  };
 }
 
 module.exports = {
+  CONFIG_RULES,
   DEFAULT_CONFIGS,
+  validateConfigValue,
   getConfigValue,
   getConfigNumber,
   listConfigs,

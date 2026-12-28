@@ -8,6 +8,15 @@ const { parsePagination, buildPaginatedResponse } = require("../utils/pagination
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 
+const PROPOSAL_INCLUDE = {
+  customer: {
+    include: { user: { select: { id: true, name: true, email: true } } },
+  },
+  plan: { select: { id: true, code: true, name: true, policyType: true } },
+  createdBy: { select: { id: true, name: true, role: true } },
+  reviewedBy: { select: { id: true, name: true, role: true } },
+};
+
 function serializeProposal(proposal) {
   return {
     ...proposal,
@@ -45,14 +54,7 @@ async function listProposals(user, query = {}) {
       skip,
       take: limit,
       orderBy: { createdAt: "desc" },
-      include: {
-        customer: {
-          include: { user: { select: { id: true, name: true, email: true } } },
-        },
-        plan: { select: { id: true, code: true, name: true, policyType: true } },
-        createdBy: { select: { id: true, name: true, role: true } },
-        reviewedBy: { select: { id: true, name: true, role: true } },
-      },
+      include: PROPOSAL_INCLUDE,
     }),
     prisma.proposal.count({ where }),
   ]);
@@ -63,14 +65,7 @@ async function listProposals(user, query = {}) {
 async function getProposalById(user, id) {
   const proposal = await prisma.proposal.findUnique({
     where: { id },
-    include: {
-      customer: {
-        include: { user: { select: { id: true, name: true, email: true } } },
-      },
-      plan: { select: { id: true, code: true, name: true, policyType: true } },
-      createdBy: { select: { id: true, name: true, role: true } },
-      reviewedBy: { select: { id: true, name: true, role: true } },
-    },
+    include: PROPOSAL_INCLUDE,
   });
   if (!proposal) throw new NotFoundError("Proposal not found");
   assertCustomerAccess(user, proposal.customer);
@@ -85,7 +80,7 @@ async function createProposal(actor, data, context = {}) {
 
   const customer = await prisma.customer.findUnique({
     where: { id: customerId },
-    include: { user: { select: { id: true, name: true, email: true } } },
+    select: { id: true, userId: true, agentId: true },
   });
   if (!customer) throw new NotFoundError("Customer not found");
   assertCustomerAccess(actor, customer);
@@ -102,7 +97,8 @@ async function createProposal(actor, data, context = {}) {
     estimatedUnits = baseUnits > 0n ? baseUnits : estimatedUnits;
   }
 
-  const proposal = await prisma.$transaction(async (tx) => {
+  // Keep transaction flat (no nested includes inside PgTransaction to avoid pg@9 parallel query warning).
+  const createdId = await prisma.$transaction(async (tx) => {
     const created = await tx.proposal.create({
       data: {
         proposalNumber: generateReference("PRP"),
@@ -116,13 +112,7 @@ async function createProposal(actor, data, context = {}) {
         status: "PENDING",
         createdById: actor.id,
       },
-      include: {
-        customer: {
-          include: { user: { select: { id: true, name: true, email: true } } },
-        },
-        plan: { select: { id: true, code: true, name: true, policyType: true } },
-        createdBy: { select: { id: true, name: true, role: true } },
-      },
+      select: { id: true, proposalNumber: true, policyType: true },
     });
 
     await recordAudit(
@@ -140,18 +130,27 @@ async function createProposal(actor, data, context = {}) {
       tx
     );
 
-    return created;
+    return created.id;
   });
 
-  return serializeProposal(proposal);
+  const hydrated = await prisma.proposal.findUnique({
+    where: { id: createdId },
+    include: PROPOSAL_INCLUDE,
+  });
+  return serializeProposal(hydrated);
 }
 
 async function reviewProposal(actor, id, data, context = {}) {
-  const updated = await prisma.$transaction(async (tx) => {
+  await prisma.$transaction(async (tx) => {
     const existing = await tx.proposal.findUnique({
       where: { id },
-      include: {
-        customer: { include: { user: { select: { id: true, name: true } } } },
+      select: {
+        id: true,
+        proposalNumber: true,
+        status: true,
+        createdById: true,
+        reviewNotes: true,
+        customerId: true,
       },
     });
     if (!existing) throw new NotFoundError("Proposal not found");
@@ -165,7 +164,7 @@ async function reviewProposal(actor, id, data, context = {}) {
       );
     }
 
-    const result = await tx.proposal.update({
+    await tx.proposal.update({
       where: { id },
       data: {
         status: data.status,
@@ -173,14 +172,12 @@ async function reviewProposal(actor, id, data, context = {}) {
         reviewedById: actor.id,
         reviewedAt: new Date(),
       },
-      include: {
-        customer: {
-          include: { user: { select: { id: true, name: true, email: true } } },
-        },
-        plan: { select: { id: true, code: true, name: true, policyType: true } },
-        createdBy: { select: { id: true, name: true, role: true } },
-        reviewedBy: { select: { id: true, name: true, role: true } },
-      },
+      select: { id: true },
+    });
+
+    const customer = await tx.customer.findUnique({
+      where: { id: existing.customerId },
+      select: { userId: true },
     });
 
     await recordAudit(
@@ -199,22 +196,26 @@ async function reviewProposal(actor, id, data, context = {}) {
       tx
     );
 
-    await createNotification(
-      {
-        userId: existing.customer.userId,
-        type: "PROPOSAL_UPDATED",
-        title: `Proposal ${data.status.replace("_", " ")}`,
-        message: `Proposal ${existing.proposalNumber} has been updated to ${data.status.replace("_", " ")}.`,
-        entityType: "Proposal",
-        entityId: id,
-      },
-      tx
-    );
-
-    return result;
+    if (customer?.userId) {
+      await createNotification(
+        {
+          userId: customer.userId,
+          type: "PROPOSAL_UPDATED",
+          title: `Proposal ${data.status.replace("_", " ")}`,
+          message: `Proposal ${existing.proposalNumber} has been updated to ${data.status.replace("_", " ")}.`,
+          entityType: "Proposal",
+          entityId: id,
+        },
+        tx
+      );
+    }
   });
 
-  return serializeProposal(updated);
+  const hydrated = await prisma.proposal.findUnique({
+    where: { id },
+    include: PROPOSAL_INCLUDE,
+  });
+  return serializeProposal(hydrated);
 }
 
 module.exports = {

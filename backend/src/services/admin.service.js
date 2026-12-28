@@ -11,6 +11,7 @@ const { bumpPasswordVersion } = require("../utils/session");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { MAX_PASSWORD_BYTES } = require("../validators/auth.validator");
 const { recordAudit } = require("./audit.service");
+const { sendStaffInvitation } = require("../utils/mailer");
 
 function hashInviteToken(rawToken) {
   return crypto.createHash("sha256").update(String(rawToken)).digest("hex");
@@ -50,6 +51,21 @@ async function listUsers(query = {}) {
   return buildPaginatedResponse(items, total, page, limit);
 }
 
+async function assertNotLastActiveAdmin(tx, targetUserId) {
+  if (typeof tx.$queryRaw === "function") {
+    await tx.$queryRaw`SELECT id FROM "User" WHERE role = 'ADMIN' AND "isActive" = true FOR UPDATE`;
+  } else if (process.env.NODE_ENV !== "test") {
+    throw new Error("Row locking is required when checking active ADMIN count");
+  }
+  const activeAdmins = await tx.user.count({
+    where: { role: "ADMIN", isActive: true },
+  });
+  if (activeAdmins <= 1) {
+    throw new BadRequestError("Cannot deactivate or demote the last active ADMIN account");
+  }
+  void targetUserId;
+}
+
 async function setUserStatus(actor, userId, isActive, context = {}) {
   if (actor.id === userId && !isActive) {
     throw new BadRequestError("You cannot deactivate your own admin account");
@@ -64,6 +80,10 @@ async function setUserStatus(actor, userId, isActive, context = {}) {
   }
 
   const updated = await prisma.$transaction(async (tx) => {
+    if (!isActive && existing.isActive && existing.role === "ADMIN") {
+      await assertNotLastActiveAdmin(tx, userId);
+    }
+
     const user = await tx.user.update({
       where: { id: userId },
       data: { isActive },
@@ -87,6 +107,58 @@ async function setUserStatus(actor, userId, isActive, context = {}) {
         entityType: "User",
         entityId: userId,
         metadata: { role: existing.role, previousIsActive: existing.isActive },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    return user;
+  });
+
+  return updated;
+}
+
+async function setUserRole(actor, userId, nextRole, context = {}) {
+  if (nextRole === "CUSTOMER") {
+    throw new BadRequestError("Cannot demote a staff user to CUSTOMER");
+  }
+
+  const existing = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, role: true, isActive: true },
+  });
+  if (!existing) {
+    throw new NotFoundError("User not found");
+  }
+  if (existing.role === "CUSTOMER") {
+    throw new BadRequestError("Customers cannot be promoted directly; use staff invitations");
+  }
+  if (existing.role === nextRole) {
+    return prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, name: true, email: true, role: true, isActive: true, lastLoginAt: true },
+    });
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    if (existing.role === "ADMIN" && nextRole !== "ADMIN" && existing.isActive) {
+      await assertNotLastActiveAdmin(tx, userId);
+    }
+
+    const user = await tx.user.update({
+      where: { id: userId },
+      data: { role: nextRole },
+      select: { id: true, name: true, email: true, role: true, isActive: true, lastLoginAt: true },
+    });
+    await bumpPasswordVersion(userId, tx);
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "USER_ROLE_CHANGED",
+        entityType: "User",
+        entityId: userId,
+        metadata: { previousRole: existing.role, nextRole },
         ipAddress: context.ipAddress,
       },
       tx
@@ -154,6 +226,15 @@ async function createInvitation(actor, data, context = {}) {
     );
 
     return created;
+  });
+
+  // Hand off to pluggable mail adapter; adapter never logs the raw token.
+  await sendStaffInvitation({
+    to: invitation.email,
+    name: invitation.name,
+    role: invitation.role,
+    expiresAt: invitation.expiresAt,
+    inviteToken: rawToken,
   });
 
   // Raw token is returned ONCE on creation; only SHA-256 hash is persisted in PostgreSQL.
@@ -285,6 +366,7 @@ module.exports = {
   hashInviteToken,
   listUsers,
   setUserStatus,
+  setUserRole,
   createInvitation,
   listInvitations,
   revokeInvitation,

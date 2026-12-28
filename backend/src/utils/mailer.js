@@ -1,0 +1,50 @@
+const logger = require("./logger");
+
+// Pluggable mail adapter. In development/test it records delivery metadata without logging
+// secrets or raw tokens. Replace sendMail() with SMTP/SES/Resend in production deployments.
+async function sendMail({ to, subject, template, metadata = {} }) {
+  const maskedTo = maskEmail(to);
+  logger.info("Mail queued via adapter", {
+    to: maskedTo,
+    subject,
+    template,
+    provider: process.env.MAIL_PROVIDER || "console-safe",
+    metadata,
+  });
+  return { queued: true, provider: process.env.MAIL_PROVIDER || "console-safe" };
+}
+
+function maskEmail(email) {
+  const str = String(email || "");
+  const [local, domain] = str.split("@");
+  if (!domain) return "[redacted]";
+  const prefix = local.slice(0, 2);
+  return `${prefix}***@${domain}`;
+}
+
+async function sendStaffInvitation({ to, name, role, expiresAt, inviteToken }) {
+  const hasToken = Boolean(inviteToken);
+  const provider = process.env.MAIL_PROVIDER || "console-safe";
+
+  // When a real mail provider (SMTP/SES/Resend) is wired in, pass inviteToken strictly
+  // to the transport layer here. NEVER include inviteToken in logger metadata or logs.
+  void inviteToken;
+
+  return sendMail({
+    to,
+    subject: `ShieldGuard staff invitation (${role})`,
+    template: "staff-invitation",
+    metadata: {
+      name,
+      role,
+      expiresAt: expiresAt instanceof Date ? expiresAt.toISOString() : String(expiresAt),
+      tokenAttachedForProvider: hasToken && provider !== "console-safe",
+    },
+  });
+}
+
+module.exports = {
+  sendMail,
+  sendStaffInvitation,
+  maskEmail,
+};

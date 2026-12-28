@@ -8,6 +8,13 @@ const { parsePagination, buildPaginatedResponse } = require("../utils/pagination
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 
+const POLICY_INCLUDE = {
+  customer: {
+    include: { user: { select: { id: true, name: true, email: true } } },
+  },
+  plan: { select: { id: true, code: true, name: true, policyType: true } },
+};
+
 function serializePolicy(policy) {
   const isPastTerm = policy.endDate ? new Date(policy.endDate) < new Date() : false;
   return {
@@ -203,7 +210,7 @@ async function createPolicy(actor, data, context = {}) {
   const now = new Date();
   const status = data.endDate < now ? "EXPIRED" : "ACTIVE";
 
-  const policy = await prisma.$transaction(async (tx) => {
+  const policyId = await prisma.$transaction(async (tx) => {
     const created = await tx.policy.create({
       data: {
         customerId: data.customerId,
@@ -219,10 +226,6 @@ async function createPolicy(actor, data, context = {}) {
         status,
         notes: data.notes || null,
         createdById: actor.id,
-      },
-      include: {
-        customer: { include: { user: { select: { id: true, name: true, email: true } } } },
-        plan: { select: { id: true, code: true, name: true, policyType: true } },
       },
     });
 
@@ -254,7 +257,12 @@ async function createPolicy(actor, data, context = {}) {
       tx
     );
 
-    return created;
+    return created.id;
+  });
+
+  const policy = await prisma.policy.findUnique({
+    where: { id: policyId },
+    include: POLICY_INCLUDE,
   });
 
   return serializePolicy(policy);
@@ -290,14 +298,10 @@ async function updatePolicy(actor, id, data, context = {}) {
     throw new BadRequestError("No editable policy fields were provided");
   }
 
-  const updated = await prisma.$transaction(async (tx) => {
+  await prisma.$transaction(async (tx) => {
     const result = await tx.policy.update({
       where: { id },
       data: allowedUpdate,
-      include: {
-        customer: { include: { user: { select: { id: true, name: true, email: true } } } },
-        plan: { select: { id: true, code: true, name: true, policyType: true } },
-      },
     });
 
     await recordAudit(
@@ -311,8 +315,11 @@ async function updatePolicy(actor, id, data, context = {}) {
       },
       tx
     );
+  });
 
-    return result;
+  const updated = await prisma.policy.findUnique({
+    where: { id },
+    include: POLICY_INCLUDE,
   });
 
   return serializePolicy(updated);
@@ -343,7 +350,7 @@ async function renewPolicy(actor, id, data, context = {}) {
   const newStart = existing.endDate > now ? new Date(existing.endDate) : now;
   const newEnd = addMonths(newStart, data.durationMonths || 12);
 
-  const renewed = await prisma.$transaction(async (tx) => {
+  const renewedId = await prisma.$transaction(async (tx) => {
     if (existing.status === "ACTIVE" && existing.endDate < now) {
       await tx.policy.update({
         where: { id: existing.id },
@@ -369,10 +376,6 @@ async function renewPolicy(actor, id, data, context = {}) {
         status: "ACTIVE",
         notes: data.notes || `Renewed from policy ${existing.policyNumber}`,
         createdById: actor.id,
-      },
-      include: {
-        customer: { include: { user: { select: { id: true, name: true, email: true } } } },
-        plan: { select: { id: true, code: true, name: true, policyType: true } },
       },
     });
 
@@ -404,7 +407,12 @@ async function renewPolicy(actor, id, data, context = {}) {
       tx
     );
 
-    return created;
+    return created.id;
+  });
+
+  const renewed = await prisma.policy.findUnique({
+    where: { id: renewedId },
+    include: POLICY_INCLUDE,
   });
 
   return serializePolicy(renewed);
@@ -430,17 +438,13 @@ async function cancelPolicy(actor, id, data, context = {}) {
     throw new BadRequestError(`Policy in status '${existing.status}' cannot be cancelled`);
   }
 
-  const updated = await prisma.$transaction(async (tx) => {
+  await prisma.$transaction(async (tx) => {
     const result = await tx.policy.update({
       where: { id },
       data: {
         status: "CANCELLED",
         cancellationReason: data.reason,
         cancelledAt: new Date(),
-      },
-      include: {
-        customer: { include: { user: { select: { id: true, name: true, email: true } } } },
-        plan: { select: { id: true, code: true, name: true, policyType: true } },
       },
     });
 
@@ -467,8 +471,11 @@ async function cancelPolicy(actor, id, data, context = {}) {
       },
       tx
     );
+  });
 
-    return result;
+  const updated = await prisma.policy.findUnique({
+    where: { id },
+    include: POLICY_INCLUDE,
   });
 
   return serializePolicy(updated);

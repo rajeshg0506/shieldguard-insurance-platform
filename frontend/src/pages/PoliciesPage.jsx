@@ -379,7 +379,7 @@ export default function PoliciesPage() {
               </select>
             </div>
             <div className="form-field">
-              <label>Coverage Amount ($)</label>
+              <label>Coverage Amount (INR)</label>
               <input
                 type="number"
                 required
@@ -389,7 +389,7 @@ export default function PoliciesPage() {
               />
             </div>
             <div className="form-field">
-              <label>Premium Amount ($)</label>
+              <label>Premium Amount (INR)</label>
               <input
                 type="number"
                 required
@@ -400,7 +400,7 @@ export default function PoliciesPage() {
               />
             </div>
             <div className="form-field">
-              <label>Deductible ($)</label>
+              <label>Deductible (INR)</label>
               <input
                 type="number"
                 min="0"
@@ -523,7 +523,7 @@ export default function PoliciesPage() {
               />
             </div>
             <div className="form-field">
-              <label>New Term Premium ($)</label>
+              <label>New Term Premium (INR)</label>
               <input
                 type="number"
                 min="1"

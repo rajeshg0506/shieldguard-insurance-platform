@@ -18,6 +18,12 @@ const updateUserStatusSchema = z
   })
   .strict();
 
+const updateUserRoleSchema = z
+  .object({
+    role: staffRoleEnum,
+  })
+  .strict();
+
 const createInvitationSchema = z
   .object({
     email: z.string().trim().toLowerCase().email("Valid email address is required").max(180),
@@ -40,6 +46,7 @@ const configKeyParamSchema = z.object({
 module.exports = {
   listUsersQuerySchema,
   updateUserStatusSchema,
+  updateUserRoleSchema,
   createInvitationSchema,
   updateConfigSchema,
   configKeyParamSchema,

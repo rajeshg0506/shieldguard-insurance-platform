@@ -21,17 +21,44 @@ import {
 
 const NAV_ITEMS = [
   { id: "dashboard", label: "Dashboard", icon: DashboardIcon, section: "Overview" },
-  { id: "plans", label: "Plans & Quotes", icon: CalculatorIcon, section: "Overview" },
-  { id: "policies", label: "Policies", icon: FileTextIcon, section: "Management" },
-  { id: "claims", label: "Claims", icon: AlertIcon, section: "Management" },
-  { id: "payments", label: "Payments", icon: CreditCardIcon, section: "Management" },
-  { id: "documents", label: "Documents", icon: FolderIcon, section: "Management" },
+  {
+    id: "plans",
+    label: "Plans & Quotes",
+    icon: CalculatorIcon,
+    section: "Overview",
+    roles: ["ADMIN", "AGENT", "UNDERWRITER", "CLAIMS_OFFICER", "FINANCE", "CUSTOMER"],
+  },
+  {
+    id: "proposals",
+    label: "Proposals",
+    icon: FileTextIcon,
+    section: "Operations",
+    roles: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
+  },
+  { id: "policies", label: "Policies", icon: FileTextIcon, section: "Operations" },
+  { id: "claims", label: "Claims", icon: AlertIcon, section: "Operations" },
+  { id: "payments", label: "Payments", icon: CreditCardIcon, section: "Operations" },
+  { id: "documents", label: "Documents", icon: FolderIcon, section: "Operations" },
+  {
+    id: "commissions",
+    label: "Commissions",
+    icon: CreditCardIcon,
+    section: "Finance",
+    roles: ["AGENT", "FINANCE", "ADMIN"],
+  },
   {
     id: "customers",
     label: "Customers",
     icon: UsersIcon,
     section: "Administration",
-    roles: ["ADMIN", "AGENT"],
+    roles: ["ADMIN", "AGENT", "UNDERWRITER", "CLAIMS_OFFICER", "FINANCE"],
+  },
+  {
+    id: "admin",
+    label: "Users & Config",
+    icon: ShieldIcon,
+    section: "Administration",
+    roles: ["ADMIN"],
   },
   {
     id: "audit",
@@ -74,7 +101,7 @@ export default function Layout({ activePage, onNavigate, unreadCount, children }
     (item) => !item.roles || item.roles.includes(user?.role)
   );
   const sections = [...new Set(visibleItems.map((i) => i.section))];
-  const currentItem = visibleItems.find((i) => i.id === activePage) || visibleItems[0];
+  const currentItem = visibleItems.find((i) => i.id === activePage) || { label: "ShieldGuard" };
 
   const handleNav = (id) => {
     onNavigate(id);
@@ -164,10 +191,11 @@ export default function Layout({ activePage, onNavigate, unreadCount, children }
             >
               <MenuIcon />
             </button>
-            <h1 className="topbar-title">{currentItem?.label || "ShieldGuard"}</h1>
+            <h1 className="topbar-title">{currentItem.label}</h1>
           </div>
 
           <div className="topbar-actions">
+            <span className="badge badge-warn" title="Demonstration instance only">DEMO • INR</span>
             <div className="health-pill" title="Backend API and PostgreSQL database readiness">
               <span className={`health-dot ${health === "up" ? "up" : health === "down" ? "down" : ""}`} />
               <span>

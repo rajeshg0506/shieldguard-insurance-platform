@@ -3,6 +3,8 @@ const SENSITIVE_KEYS = new Set([
   "currentpassword",
   "newpassword",
   "token",
+  "invitetoken",
+  "inviteurl",
   "authorization",
   "secret",
   "jwt_secret",

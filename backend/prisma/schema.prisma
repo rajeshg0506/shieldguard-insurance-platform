@@ -277,14 +277,17 @@ model Claim {
   status           ClaimStatus @default(PENDING)
   incidentDate     DateTime?
   submissionDate   DateTime    @default(now())
-  createdById      Int?
-  reviewNotes      String?
-  reviewedById     Int?
-  reviewedAt       DateTime?
-  firstApproverId  Int?
-  firstApprovedAt  DateTime?
-  secondApproverId Int?
-  secondApprovedAt DateTime?
+  createdById           Int?
+  approvalLimitSnapshot Decimal?  @db.Decimal(12, 2)
+  reviewNotes           String?
+  reviewedById          Int?
+  reviewedAt            DateTime?
+  firstApproverId       Int?
+  firstApprovedAmount   Decimal?  @db.Decimal(12, 2)
+  firstApprovedAt       DateTime?
+  secondApproverId      Int?
+  secondApprovedAmount  Decimal?  @db.Decimal(12, 2)
+  secondApprovedAt      DateTime?
   paidById         Int?
   paidAt           DateTime?
   payoutRef        String?

@@ -7,6 +7,7 @@ const { idParamSchema } = require("../validators/common.validator");
 const {
   listUsersQuerySchema,
   updateUserStatusSchema,
+  updateUserRoleSchema,
   createInvitationSchema,
   updateConfigSchema,
   configKeyParamSchema,
@@ -27,6 +28,12 @@ router.patch(
   requirePermission("admin:users"),
   validate({ params: idParamSchema, body: updateUserStatusSchema }),
   adminController.setUserStatus
+);
+router.patch(
+  "/users/:id/role",
+  requirePermission("admin:users"),
+  validate({ params: idParamSchema, body: updateUserRoleSchema }),
+  adminController.setUserRole
 );
 
 router.get(

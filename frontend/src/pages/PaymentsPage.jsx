@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { formatCurrency, formatDate } from "../utils/format";
 import { CreditCardIcon, DownloadIcon, PlusIcon, SearchIcon } from "../components/Icons";
@@ -13,10 +14,15 @@ function computeInstallmentPreview(policy) {
 }
 
 export default function PaymentsPage() {
+  const { user } = useAuth();
   const { showToast } = useToast();
+  const canRequestPayment = user?.role === "CUSTOMER" || user?.role === "AGENT";
+  const isFinance = user?.role === "FINANCE";
+  const canExport = ["ADMIN", "AGENT", "FINANCE"].includes(user?.role);
 
   const [data, setData] = useState({ items: [], pagination: null });
   const [policies, setPolicies] = useState([]);
+  const [documents, setDocuments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState({ search: "", paymentStatus: "" });
   const [page, setPage] = useState(1);
@@ -28,6 +34,22 @@ export default function PaymentsPage() {
     paymentMethod: "BANK_TRANSFER",
     notes: "",
   });
+
+  const [offlineOpen, setOfflineOpen] = useState(false);
+  const [offlineForm, setOfflineForm] = useState({
+    policyId: "",
+    billingPeriod: "",
+    paymentMethod: "BANK_TRANSFER",
+    transactionRef: "",
+    proofDocumentId: "",
+    notes: "",
+  });
+
+  const [verifyTarget, setVerifyTarget] = useState(null);
+  const [verifyNotes, setVerifyNotes] = useState("");
+
+  const [refundTarget, setRefundTarget] = useState(null);
+  const [refundForm, setRefundForm] = useState({ amount: "", refundRef: "", notes: "" });
   const [saving, setSaving] = useState(false);
 
   const [reloadKey, setReloadKey] = useState(0);
@@ -38,19 +60,26 @@ export default function PaymentsPage() {
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
+    const reqs = [
       api.get("/payments", {
         page,
         limit: 15,
         search: filters.search,
         paymentStatus: filters.paymentStatus,
       }),
-      api.get("/policies", { status: "ACTIVE", limit: 100 }),
-    ])
-      .then(([res, pRes]) => {
+    ];
+    if (canRequestPayment || isFinance) {
+      reqs.push(api.get("/policies", { status: "ACTIVE", limit: 100 }));
+    }
+    if (isFinance) {
+      reqs.push(api.get("/documents", { limit: 100 }));
+    }
+    Promise.all(reqs)
+      .then(([res, pRes, dRes]) => {
         if (cancelled) return;
         setData(res.data);
-        setPolicies(pRes.data?.items || []);
+        if (pRes) setPolicies(pRes.data?.items || []);
+        if (dRes) setDocuments(dRes.data?.items || []);
       })
       .catch((err) => {
         if (!cancelled) showToast(err.message, "error");
@@ -61,9 +90,13 @@ export default function PaymentsPage() {
     return () => {
       cancelled = true;
     };
-  }, [filters, page, reloadKey, showToast]);
+  }, [canRequestPayment, filters, isFinance, page, reloadKey, showToast]);
 
   const selectedPolicy = policies.find((p) => String(p.id) === String(form.policyId)) || null;
+  const offlinePolicy = policies.find((p) => String(p.id) === String(offlineForm.policyId)) || null;
+  const offlineProofDocs = offlinePolicy
+    ? documents.filter((d) => d.customerId === offlinePolicy.customerId)
+    : [];
 
   const handleCreate = async (e) => {
     e.preventDefault();
@@ -85,6 +118,88 @@ export default function PaymentsPage() {
       showToast(err.message, "error");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRecordOffline = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const payload = {
+        policyId: Number(offlineForm.policyId),
+        paymentMethod: offlineForm.paymentMethod,
+        transactionRef: offlineForm.transactionRef.trim(),
+        proofDocumentId: Number(offlineForm.proofDocumentId),
+      };
+      if (offlineForm.billingPeriod.trim()) payload.billingPeriod = offlineForm.billingPeriod.trim();
+      if (offlineForm.notes.trim()) payload.notes = offlineForm.notes.trim();
+
+      await api.post("/payments/offline", payload);
+      showToast("Offline payment recorded. A different Finance user must verify it.");
+      setOfflineOpen(false);
+      setOfflineForm({
+        policyId: "",
+        billingPeriod: "",
+        paymentMethod: "BANK_TRANSFER",
+        transactionRef: "",
+        proofDocumentId: "",
+        notes: "",
+      });
+      loadPayments();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleVerifyOffline = async (e) => {
+    e.preventDefault();
+    if (!verifyTarget) return;
+    setSaving(true);
+    try {
+      await api.post(`/payments/${verifyTarget.id}/verify-offline`, {
+        notes: verifyNotes.trim() || undefined,
+      });
+      showToast("Offline payment verified as PAID");
+      setVerifyTarget(null);
+      setVerifyNotes("");
+      loadPayments();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRefund = async (e) => {
+    e.preventDefault();
+    if (!refundTarget) return;
+    setSaving(true);
+    try {
+      await api.post(`/payments/${refundTarget.id}/refund`, {
+        amount: Number(refundForm.amount),
+        refundRef: refundForm.refundRef.trim(),
+        notes: refundForm.notes.trim() || undefined,
+      });
+      showToast("Refund recorded");
+      setRefundTarget(null);
+      setRefundForm({ amount: "", refundRef: "", notes: "" });
+      loadPayments();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReconcile = async (payment) => {
+    try {
+      await api.post(`/payments/${payment.id}/reconcile`, {});
+      showToast("Payment marked reconciled");
+      loadPayments();
+    } catch (err) {
+      showToast(err.message, "error");
     }
   };
 
@@ -118,24 +233,33 @@ export default function PaymentsPage() {
         <div>
           <h2>Premium Payments</h2>
           <p className="page-subtitle">
-            View premium requests, due periods, and verified payment receipts.
+            View premium requests, due periods, two-person offline verifications, refunds, and reconciliation.
           </p>
         </div>
         <div className="page-actions">
-          <button type="button" className="btn btn-secondary" onClick={handleExport}>
-            <DownloadIcon /> Export CSV
-          </button>
-          <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-            <PlusIcon /> Request Payment
-          </button>
+          {canExport && (
+            <button type="button" className="btn btn-secondary" onClick={handleExport}>
+              <DownloadIcon /> Export CSV
+            </button>
+          )}
+          {isFinance && (
+            <button type="button" className="btn btn-primary" onClick={() => setOfflineOpen(true)}>
+              <PlusIcon /> Record Offline
+            </button>
+          )}
+          {canRequestPayment && (
+            <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+              <PlusIcon /> Request Payment
+            </button>
+          )}
         </div>
       </div>
 
       <div className="alert-banner">
         <span>
-          <strong>Online payment coming soon.</strong> New payment requests are always created as{" "}
-          <strong>PENDING</strong> using the server-calculated installment amount. Manual marking
-          as paid is disabled.
+          <strong>Online payment coming soon.</strong> Standard requests remain <strong>PENDING</strong>{" "}
+          at the server-calculated installment amount. Offline cheque/bank payments require one Finance
+          user to record and a <strong>different</strong> Finance user to verify.
         </span>
       </div>
 
@@ -172,7 +296,7 @@ export default function PaymentsPage() {
           <EmptyState
             icon={<CreditCardIcon size={32} />}
             title="No payments found"
-            description="Create a pending payment request or adjust your filters."
+            description="No payments match your current filter."
           />
         ) : (
           <div className="table-wrap">
@@ -183,44 +307,95 @@ export default function PaymentsPage() {
                   <th>Policy / Customer</th>
                   <th>Period</th>
                   <th>Amount</th>
-                  <th>Method</th>
-                  <th>Date / Due</th>
+                  <th>Method / Trail</th>
                   <th>Status</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {data.items.map((pay) => (
-                  <tr key={pay.id}>
-                    <td>
-                      <div className="cell-primary mono">{pay.receiptNumber}</div>
-                      {pay.transactionRef && <div className="cell-sub mono">{pay.transactionRef}</div>}
-                    </td>
-                    <td>
-                      <div className="cell-primary">{pay.policy?.customer?.user?.name}</div>
-                      <div className="cell-sub mono">{pay.policy?.policyNumber}</div>
-                    </td>
-                    <td className="mono">{pay.billingPeriod || "—"}</td>
-                    <td style={{ fontWeight: 700 }}>{formatCurrency(pay.amount)}</td>
-                    <td>{String(pay.paymentMethod).replace(/_/g, " ")}</td>
-                    <td>
-                      {formatDate(pay.paymentDate)}
-                      {pay.dueDate && <div className="cell-sub">Due: {formatDate(pay.dueDate)}</div>}
-                    </td>
-                    <td><StatusBadge status={pay.paymentStatus} /></td>
-                    <td>
-                      <div className="row-actions">
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => handleDownloadPdf(pay)}
-                        >
-                          Summary PDF
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {data.items.map((pay) => {
+                  const canVerify = isFinance && pay.isOffline && pay.paymentStatus !== "PAID";
+                  const isOwnRecorded = pay.recordedById === user?.id || pay.createdById === user?.id;
+                  const canRefund = isFinance && pay.paymentStatus === "PAID";
+                  const isOwnVerified = pay.verifiedById === user?.id;
+                  const canReconcile = isFinance && pay.paymentStatus === "PAID" && !pay.reconciledAt;
+                  return (
+                    <tr key={pay.id}>
+                      <td>
+                        <div className="cell-primary mono">{pay.receiptNumber}</div>
+                        {pay.transactionRef && <div className="cell-sub mono">{pay.transactionRef}</div>}
+                      </td>
+                      <td>
+                        <div className="cell-primary">{pay.policy?.customer?.user?.name}</div>
+                        <div className="cell-sub mono">{pay.policy?.policyNumber}</div>
+                      </td>
+                      <td className="mono">{pay.billingPeriod || "—"}</td>
+                      <td style={{ fontWeight: 700 }}>
+                        {formatCurrency(pay.amount)}
+                        {pay.refundedAmount > 0 && (
+                          <div className="cell-sub" style={{ color: "var(--danger)" }}>
+                            Refunded: {formatCurrency(pay.refundedAmount)}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        <div>{String(pay.paymentMethod).replace(/_/g, " ")}{pay.isOffline ? " (Offline)" : ""}</div>
+                        {pay.recordedBy && <div className="cell-sub">Rec: {pay.recordedBy.name}</div>}
+                        {pay.verifiedBy && <div className="cell-sub">Ver: {pay.verifiedBy.name}</div>}
+                        {pay.reconciledAt && <div className="cell-sub">Reconciled {formatDate(pay.reconciledAt)}</div>}
+                      </td>
+                      <td><StatusBadge status={pay.paymentStatus} /></td>
+                      <td>
+                        <div className="row-actions" style={{ flexWrap: "wrap" }}>
+                          {canVerify && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={isOwnRecorded}
+                              title={isOwnRecorded ? "A different FINANCE user must verify" : "Verify offline payment"}
+                              onClick={() => {
+                                setVerifyTarget(pay);
+                                setVerifyNotes("");
+                              }}
+                            >
+                              Verify
+                            </button>
+                          )}
+                          {canReconcile && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => handleReconcile(pay)}
+                            >
+                              Reconcile
+                            </button>
+                          )}
+                          {canRefund && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              disabled={isOwnVerified}
+                              title={isOwnVerified ? "A different FINANCE user must issue refund" : "Record refund"}
+                              onClick={() => {
+                                setRefundTarget(pay);
+                                setRefundForm({ amount: "", refundRef: "", notes: "" });
+                              }}
+                            >
+                              Refund
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => handleDownloadPdf(pay)}
+                          >
+                            PDF
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -299,6 +474,190 @@ export default function PaymentsPage() {
                 value={form.notes}
                 onChange={(e) => setForm((p) => ({ ...p, notes: e.target.value }))}
                 placeholder="Optional reference note..."
+              />
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {offlineOpen && (
+        <Modal
+          title="Record Offline Payment (Maker Step)"
+          onClose={() => setOfflineOpen(false)}
+          footer={
+            <>
+              <button type="button" className="btn btn-secondary" onClick={() => setOfflineOpen(false)}>
+                Cancel
+              </button>
+              <button type="submit" form="offline-payment-form" className="btn btn-primary" disabled={saving}>
+                {saving ? "Recording..." : "Record Pending Offline Payment"}
+              </button>
+            </>
+          }
+        >
+          <p className="form-hint" style={{ marginBottom: 14 }}>
+            Only documents belonging to the selected policyholder may be attached as proof. A second
+            FINANCE user must verify this record before it becomes PAID.
+          </p>
+          <form id="offline-payment-form" onSubmit={handleRecordOffline} className="form-grid">
+            <div className="form-field full">
+              <label>Active Policy</label>
+              <select
+                required
+                value={offlineForm.policyId}
+                onChange={(e) =>
+                  setOfflineForm((p) => ({ ...p, policyId: e.target.value, proofDocumentId: "" }))
+                }
+              >
+                <option value="">Select active policy...</option>
+                {policies.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.policyNumber} — {p.customer?.user?.name} ({p.billingCycle})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="form-field">
+              <label>Method</label>
+              <select
+                value={offlineForm.paymentMethod}
+                onChange={(e) => setOfflineForm((p) => ({ ...p, paymentMethod: e.target.value }))}
+              >
+                <option value="BANK_TRANSFER">Bank Transfer</option>
+                <option value="CHECK">Check / Cheque</option>
+              </select>
+            </div>
+            <div className="form-field">
+              <label>Billing Period (optional)</label>
+              <input
+                value={offlineForm.billingPeriod}
+                onChange={(e) => setOfflineForm((p) => ({ ...p, billingPeriod: e.target.value }))}
+                placeholder="YYYY, YYYY-MM, or YYYY-Q1"
+              />
+            </div>
+            <div className="form-field full">
+              <label>Bank / Cheque Reference #</label>
+              <input
+                required
+                minLength={4}
+                className="mono"
+                value={offlineForm.transactionRef}
+                onChange={(e) => setOfflineForm((p) => ({ ...p, transactionRef: e.target.value }))}
+                placeholder="UTR / NEFT / cheque number"
+              />
+            </div>
+            <div className="form-field full">
+              <label>Proof Document (same customer only)</label>
+              <select
+                required
+                value={offlineForm.proofDocumentId}
+                onChange={(e) => setOfflineForm((p) => ({ ...p, proofDocumentId: e.target.value }))}
+                disabled={!offlinePolicy}
+              >
+                <option value="">
+                  {offlinePolicy
+                    ? offlineProofDocs.length
+                      ? "Select proof document..."
+                      : "No documents uploaded for this customer"
+                    : "Select a policy first..."}
+                </option>
+                {offlineProofDocs.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    #{d.id} — {d.fileName} ({d.category})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="form-field full">
+              <label>Notes (optional)</label>
+              <textarea
+                value={offlineForm.notes}
+                onChange={(e) => setOfflineForm((p) => ({ ...p, notes: e.target.value }))}
+              />
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {verifyTarget && (
+        <Modal
+          title={`Verify Offline Payment ${verifyTarget.receiptNumber}`}
+          onClose={() => setVerifyTarget(null)}
+          footer={
+            <>
+              <button type="button" className="btn btn-secondary" onClick={() => setVerifyTarget(null)}>
+                Cancel
+              </button>
+              <button type="submit" form="verify-offline-form" className="btn btn-primary" disabled={saving}>
+                {saving ? "Verifying..." : "Confirm & Mark PAID"}
+              </button>
+            </>
+          }
+        >
+          <p style={{ fontSize: 13.5, marginBottom: 14, color: "var(--text-secondary)" }}>
+            Amount: <strong>{formatCurrency(verifyTarget.amount)}</strong> • Ref:{" "}
+            <span className="mono">{verifyTarget.transactionRef}</span> • Recorded by{" "}
+            <strong>{verifyTarget.recordedBy?.name || "Maker"}</strong>.
+          </p>
+          <form id="verify-offline-form" onSubmit={handleVerifyOffline} className="form-grid">
+            <div className="form-field full">
+              <label>Verification Notes (optional)</label>
+              <textarea
+                value={verifyNotes}
+                onChange={(e) => setVerifyNotes(e.target.value)}
+                placeholder="Confirm bank statement / cheque clearing match..."
+              />
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {refundTarget && (
+        <Modal
+          title={`Record Refund — ${refundTarget.receiptNumber}`}
+          onClose={() => setRefundTarget(null)}
+          footer={
+            <>
+              <button type="button" className="btn btn-secondary" onClick={() => setRefundTarget(null)}>
+                Cancel
+              </button>
+              <button type="submit" form="refund-form" className="btn btn-danger" disabled={saving}>
+                {saving ? "Saving..." : "Record Refund"}
+              </button>
+            </>
+          }
+        >
+          <p style={{ fontSize: 13.5, marginBottom: 14, color: "var(--text-secondary)" }}>
+            Paid amount: <strong>{formatCurrency(refundTarget.amount)}</strong>
+            {refundTarget.refundedAmount > 0 && ` • Already refunded: ${formatCurrency(refundTarget.refundedAmount)}`}
+          </p>
+          <form id="refund-form" onSubmit={handleRefund} className="form-grid">
+            <div className="form-field">
+              <label>Refund Amount (INR)</label>
+              <input
+                type="number"
+                required
+                min="0.01"
+                step="0.01"
+                value={refundForm.amount}
+                onChange={(e) => setRefundForm((p) => ({ ...p, amount: e.target.value }))}
+              />
+            </div>
+            <div className="form-field">
+              <label>Refund Reference</label>
+              <input
+                required
+                minLength={4}
+                className="mono"
+                value={refundForm.refundRef}
+                onChange={(e) => setRefundForm((p) => ({ ...p, refundRef: e.target.value }))}
+              />
+            </div>
+            <div className="form-field full">
+              <label>Notes (optional)</label>
+              <textarea
+                value={refundForm.notes}
+                onChange={(e) => setRefundForm((p) => ({ ...p, notes: e.target.value }))}
               />
             </div>
           </form>

@@ -222,7 +222,7 @@ export default function PlansPage({ onNavigate }) {
               </div>
 
               <div className="form-field">
-                <label htmlFor="quote-deductible">Deductible ($)</label>
+                <label htmlFor="quote-deductible">Deductible (INR)</label>
                 <input
                   id="quote-deductible"
                   type="number"

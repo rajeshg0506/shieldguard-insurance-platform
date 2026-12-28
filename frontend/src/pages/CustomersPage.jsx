@@ -22,6 +22,7 @@ export default function CustomersPage() {
   const { user } = useAuth();
   const { showToast } = useToast();
   const isAdmin = user?.role === "ADMIN";
+  const canManageCustomers = user?.role === "ADMIN" || user?.role === "AGENT";
 
   const [data, setData] = useState({ items: [], pagination: null });
   const [agents, setAgents] = useState([]);
@@ -48,14 +49,15 @@ export default function CustomersPage() {
   useEffect(() => {
     let cancelled = false;
     const endpoint = isAdmin && unassignedOnly ? "/customers/unassigned" : "/customers";
-    Promise.all([
-      api.get(endpoint, { page, limit: 15, search }),
-      api.get("/customers/agents"),
-    ])
+    const reqs = [api.get(endpoint, { page, limit: 15, search })];
+    if (canManageCustomers) {
+      reqs.push(api.get("/customers/agents"));
+    }
+    Promise.all(reqs)
       .then(([res, agentRes]) => {
         if (cancelled) return;
         setData(res.data);
-        setAgents(agentRes.data || []);
+        if (agentRes) setAgents(agentRes.data || []);
       })
       .catch((err) => {
         if (!cancelled) showToast(err.message, "error");
@@ -66,7 +68,7 @@ export default function CustomersPage() {
     return () => {
       cancelled = true;
     };
-  }, [isAdmin, page, reloadKey, search, showToast, unassignedOnly]);
+  }, [canManageCustomers, isAdmin, page, reloadKey, search, showToast, unassignedOnly]);
 
   const handleAssignAgent = async (customerId, agentIdValue) => {
     try {
@@ -178,12 +180,16 @@ export default function CustomersPage() {
           <p className="page-subtitle">Manage policyholder profiles, agent assignments, and linked policies.</p>
         </div>
         <div className="page-actions">
-          <button type="button" className="btn btn-secondary" onClick={handleExport}>
-            <DownloadIcon /> Export CSV
-          </button>
-          <button type="button" className="btn btn-primary" onClick={openCreate}>
-            <PlusIcon /> Add Customer
-          </button>
+          {canManageCustomers && (
+            <>
+              <button type="button" className="btn btn-secondary" onClick={handleExport}>
+                <DownloadIcon /> Export CSV
+              </button>
+              <button type="button" className="btn btn-primary" onClick={openCreate}>
+                <PlusIcon /> Add Customer
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -272,9 +278,11 @@ export default function CustomersPage() {
                         <button type="button" className="btn btn-secondary btn-sm" onClick={() => openDetail(c.id)}>
                           View
                         </button>
-                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEdit(c)}>
-                          Edit
-                        </button>
+                        {canManageCustomers && (
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEdit(c)}>
+                            Edit
+                          </button>
+                        )}
                         {isAdmin && c.user?.isActive && (
                           <button
                             type="button"

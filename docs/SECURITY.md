@@ -9,7 +9,7 @@ Status legend: **Done** | **Partial** | **Planned (Phase X)**
 | Auth & Passwords | Min 12 chars + breached-password check | Planned (Phase 5) | Currently min 8 chars + letter & number |
 | Auth & Enumeration | Dummy bcrypt compare on unknown email, generic login error | **Done (Step 0)** | Unknown/wrong/deactivated all return `401 Invalid email or password` |
 | Auth & Enumeration | Anti-enumeration registration (`202` generic response) | **Done (Step 0)** | No email-existence oracle on `POST /api/auth/register` |
-| Sessions | `passwordVersion` revocation on password change, logout, deactivation | **Done (Phase 1 / Step 0)** | `utils/session.js`; legacy unversioned tokens rejected |
+| Sessions | `passwordVersion` revocation on password change, logout, deactivation, role change | **Done (Phase 1 / 2 / 3)** | `utils/session.js`; legacy unversioned tokens rejected |
 | Sessions | 15m access token default (`JWT_EXPIRES_IN=15m`) | **Done (Step 0)** | Still in `localStorage` until Phase 5 cookie migration |
 | Sessions | Rotating refresh cookie (HttpOnly/Secure/SameSite), Session table, CSRF | Planned (Phase 5) |  |
 | Secrets | Reject `JWT_SECRET < 32` or weak/placeholder outside `test` | **Done (Step 0)** | Verified against `backend/.env` |
@@ -17,13 +17,17 @@ Status legend: **Done** | **Partial** | **Planned (Phase X)**
 | Lockout / Rate Limit | IP rate limits on API & auth routes | **Partial** | In-memory; PG-backed shared store + per-account lockout in Phase 5 |
 | Authorization | Agent scoped strictly to assigned customers | **Done (Phase 1)** | Verified on real PostgreSQL |
 | Authorization | Central 6-role matrix + maker-checker (`actor != creator`) | **Done (Phase 2)** | `backend/src/auth/permissions.js`; ADMIN excluded from daily approvals |
-| Authorization | Staff invitations (SHA-256 single-use expiring token) | **Done (Phase 2)** | Atomic claim prevents concurrent acceptance |
-| Authorization | Dual claim approval above configurable limit | **Done (Phase 2)** | `claims.single_approval_limit_inr` in `SystemConfig` |
-| Authorization | Two-person FINANCE offline payment verification | **Done (Phase 2)** | Mandatory reference & proof doc; recorder != verifier |
+| Authorization | Last active ADMIN protected from deactivation & demotion | **Done (Phase 3)** | Row-locked `FOR UPDATE` check in `admin.service.js` |
+| Authorization | Staff invitations (SHA-256 single-use expiring token, never logged, mail adapter) | **Done (Phase 2 / 3)** | Atomic claim; `mailer.js` masks emails & never logs raw token |
+| Authorization | Dual claim approval above snapshotted limit; restart if 2nd approver edits amount | **Done (Phase 2 / 3)** | `approvalLimitSnapshot`, `firstApprovedAmount`, `secondApprovedAmount` |
+| Authorization | Two-person FINANCE offline payment verification with same-customer proof doc | **Done (Phase 2 / 3)** | Mandatory ref & same-customer proof doc; recorder != verifier |
+| Authorization | Isolated role dashboard APIs & React 403 guards | **Done (Phase 3)** | Exact key sets verified on real PostgreSQL; cross-role returns `403` |
+| Configuration | Typed min/max/TTL validation + audit logging on `SystemConfig` | **Done (Phase 3)** | `CONFIG_RULES` in `config.service.js` |
 | Data Integrity | Server-priced `PENDING` payments, no `/pay`, DB unique `(policyId, billingPeriod)` | **Done (Phase 1)** | Verified under parallel load on real PostgreSQL |
 | Data Integrity | Fail-closed row lock helper (`lockPolicyRow`) | **Done (Step 0)** | Throws outside `test` if `$queryRaw` missing |
+| Data Integrity | Flat `$transaction` bodies with post-commit hydration (no `pg@9` concurrent client query warning) | **Done (Phase 3)** | `policy`, `customer`, `proposal`, `claim`, `payment`, `config` services |
 | Data Retention | `ON DELETE RESTRICT` on financial/document FKs, soft deactivation | **Done (Step 0)** | Migration `20261228120000_step0_restrict_deletes` |
-| Input Validation | `.strict()` on auth, policy, claim, payment writes | **Partial** | Complete all remaining write schemas in Phase 5 |
+| Input Validation | `.strict()` on auth, policy, claim, payment, admin, proposal writes | **Partial** | Complete all remaining write schemas in Phase 5 |
 | Uploads | MIME/ext allowlist, UUID names, traversal check | **Partial** | Magic bytes, malware hook, private storage outside `src/`, count limits in Phase 5 |
 | Encryption | AES-256-GCM for national ID & bank details + masking | Planned (Phase 5) |  |
 | Headers / CORS | Helmet, body limit `1mb`, explicit CORS check | **Partial** | Strict CSP, HSTS, reject `*` with credentials in Phase 5 |

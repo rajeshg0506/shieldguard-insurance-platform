@@ -26,6 +26,8 @@ const {
 const { resolveSafeUploadPath, UPLOAD_DIR } = require("../src/middleware/upload.middleware");
 const { mapPrismaError } = require("../src/middleware/error.middleware");
 const { calculateQuoteBreakdown } = require("../src/services/plan.service");
+const { validateConfigValue } = require("../src/services/config.service");
+const { maskEmail, sendStaffInvitation } = require("../src/utils/mailer");
 const { redact } = require("../src/utils/logger");
 const {
   generatePolicyCertificatePdf,
@@ -243,12 +245,50 @@ describe("Security & data integrity utilities", () => {
     const out = redact({
       email: "user@example.com",
       password: "secretPassword",
-      nested: { authorization: "Bearer token", ok: true },
+      inviteToken: "abc123secret",
+      nested: { authorization: "Bearer token", inviteUrl: "https://x?token=1", ok: true },
     });
     assert.equal(out.email, "user@example.com");
     assert.equal(out.password, "[REDACTED]");
+    assert.equal(out.inviteToken, "[REDACTED]");
     assert.equal(out.nested.authorization, "[REDACTED]");
+    assert.equal(out.nested.inviteUrl, "[REDACTED]");
     assert.equal(out.nested.ok, true);
+  });
+
+  it("validates SystemConfig bounds, types, integers, and TTLs", () => {
+    assert.equal(validateConfigValue("claims.single_approval_limit_inr", "75000"), "75000");
+    assert.throws(() => validateConfigValue("claims.single_approval_limit_inr", "50"), /between/);
+    assert.throws(() => validateConfigValue("claims.single_approval_limit_inr", "abc"), /valid number/);
+    assert.throws(() => validateConfigValue("policy.grace_days_monthly", "12.5"), /whole integer/);
+    assert.equal(validateConfigValue("auth.access_token_ttl", "15m"), "15m");
+    assert.throws(() => validateConfigValue("auth.access_token_ttl", "99h"), /duration/);
+    assert.throws(() => validateConfigValue("unknown.config.key", "1"), /not recognized/);
+  });
+
+  it("masks recipient emails and never logs raw staff invitation tokens", async () => {
+    assert.equal(maskEmail("alice.smith@example.com"), "al***@example.com");
+    assert.equal(maskEmail("invalid"), "[redacted]");
+
+    const secretToken = "deadbeef".repeat(8);
+    const lines = [];
+    const origLog = console.log;
+    console.log = (msg) => lines.push(String(msg));
+    try {
+      const res = await sendStaffInvitation({
+        to: "new.staff@example.com",
+        name: "New Staff",
+        role: "UNDERWRITER",
+        expiresAt: new Date("2027-01-01T00:00:00Z"),
+        inviteToken: secretToken,
+      });
+      assert.equal(res.queued, true);
+    } finally {
+      console.log = origLog;
+    }
+    const combined = lines.join("\n");
+    assert.equal(combined.includes(secretToken), false);
+    assert.equal(combined.includes("new.staff@example.com"), false);
   });
 
   it("generates unique collision-resistant references and safe filenames", () => {

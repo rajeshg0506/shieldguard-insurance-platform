@@ -9,7 +9,10 @@ import { EmptyState, LoadingState, Modal, Pagination, StatusBadge } from "../com
 export default function ClaimsPage() {
   const { user } = useAuth();
   const { showToast } = useToast();
+  const canCreate = user?.role === "CUSTOMER" || user?.role === "AGENT";
   const isClaimsOfficer = user?.role === "CLAIMS_OFFICER";
+  const isFinance = user?.role === "FINANCE";
+  const canExport = ["ADMIN", "AGENT", "CLAIMS_OFFICER"].includes(user?.role);
 
   const [data, setData] = useState({ items: [], pagination: null });
   const [policies, setPolicies] = useState([]);
@@ -31,6 +34,9 @@ export default function ClaimsPage() {
     approvedAmount: "",
     reviewNotes: "",
   });
+
+  const [payoutTarget, setPayoutTarget] = useState(null);
+  const [payoutForm, setPayoutForm] = useState({ payoutRef: "", notes: "" });
   const [saving, setSaving] = useState(false);
 
   const [reloadKey, setReloadKey] = useState(0);
@@ -41,19 +47,22 @@ export default function ClaimsPage() {
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
+    const reqs = [
       api.get("/claims", {
         page,
         limit: 15,
         search: filters.search,
         status: filters.status,
       }),
-      api.get("/policies", { status: "ACTIVE", limit: 100 }),
-    ])
+    ];
+    if (canCreate) {
+      reqs.push(api.get("/policies", { status: "ACTIVE", limit: 100 }));
+    }
+    Promise.all(reqs)
       .then(([res, pRes]) => {
         if (cancelled) return;
         setData(res.data);
-        setPolicies(pRes.data?.items || []);
+        if (pRes) setPolicies(pRes.data?.items || []);
       })
       .catch((err) => {
         if (!cancelled) showToast(err.message, "error");
@@ -64,7 +73,7 @@ export default function ClaimsPage() {
     return () => {
       cancelled = true;
     };
-  }, [filters, page, reloadKey, showToast]);
+  }, [canCreate, filters, page, reloadKey, showToast]);
 
   const handleCreate = async (e) => {
     e.preventDefault();
@@ -97,7 +106,7 @@ export default function ClaimsPage() {
     if (!reviewTarget) return;
     setSaving(true);
     try {
-      await api.patch(`/claims/${reviewTarget.id}/review`, {
+      const res = await api.patch(`/claims/${reviewTarget.id}/review`, {
         status: reviewForm.status,
         approvedAmount:
           reviewForm.status === "APPROVED" && reviewForm.approvedAmount !== ""
@@ -105,8 +114,32 @@ export default function ClaimsPage() {
             : undefined,
         reviewNotes: reviewForm.reviewNotes || undefined,
       });
-      showToast(`Claim updated to ${reviewForm.status}`);
+      if (res.data?.approvalRestarted) {
+        showToast("Amount changed — two-person approval restarted for another officer", "info");
+      } else {
+        showToast(`Claim updated to ${res.data?.status || reviewForm.status}`);
+      }
       setReviewTarget(null);
+      loadClaims();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handlePayout = async (e) => {
+    e.preventDefault();
+    if (!payoutTarget) return;
+    setSaving(true);
+    try {
+      await api.post(`/claims/${payoutTarget.id}/payout`, {
+        payoutRef: payoutForm.payoutRef.trim(),
+        notes: payoutForm.notes.trim() || undefined,
+      });
+      showToast("Claim payout recorded");
+      setPayoutTarget(null);
+      setPayoutForm({ payoutRef: "", notes: "" });
       loadClaims();
     } catch (err) {
       showToast(err.message, "error");
@@ -136,20 +169,33 @@ export default function ClaimsPage() {
     }
   };
 
+  const isSecondApprovalStep = reviewTarget?.status === "SECOND_APPROVAL_REQUIRED";
+  const amountChangedInSecondStep =
+    isSecondApprovalStep &&
+    reviewForm.status === "APPROVED" &&
+    reviewTarget?.firstApprovedAmount != null &&
+    Number(reviewForm.approvedAmount) !== Number(reviewTarget.firstApprovedAmount);
+
   return (
     <div>
       <div className="page-header">
         <div>
           <h2>Claims</h2>
-          <p className="page-subtitle">Submit claims against active policies and track adjudication decisions.</p>
+          <p className="page-subtitle">
+            Submit claims, review dual-approval decisions (limit snapshotted at submission), and disburse Finance payouts.
+          </p>
         </div>
         <div className="page-actions">
-          <button type="button" className="btn btn-secondary" onClick={handleExport}>
-            <DownloadIcon /> Export CSV
-          </button>
-          <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-            <PlusIcon /> Submit Claim
-          </button>
+          {canExport && (
+            <button type="button" className="btn btn-secondary" onClick={handleExport}>
+              <DownloadIcon /> Export CSV
+            </button>
+          )}
+          {canCreate && (
+            <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+              <PlusIcon /> Submit Claim
+            </button>
+          )}
         </div>
       </div>
 
@@ -176,6 +222,7 @@ export default function ClaimsPage() {
             <option value="">All Statuses</option>
             <option value="PENDING">Pending</option>
             <option value="UNDER_REVIEW">Under Review</option>
+            <option value="SECOND_APPROVAL_REQUIRED">Second Approval Required</option>
             <option value="APPROVED">Approved</option>
             <option value="REJECTED">Rejected</option>
           </select>
@@ -197,9 +244,8 @@ export default function ClaimsPage() {
                   <th>Claim #</th>
                   <th>Policy / Customer</th>
                   <th>Requested</th>
-                  <th>Approved</th>
-                  <th>Submitted</th>
-                  <th>Status</th>
+                  <th>Approval Trail</th>
+                  <th>Status / Payout</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -210,22 +256,45 @@ export default function ClaimsPage() {
                     (c.status === "PENDING" ||
                       c.status === "UNDER_REVIEW" ||
                       c.status === "SECOND_APPROVAL_REQUIRED");
+                  const canPayout = isFinance && c.status === "APPROVED" && !c.paidAt;
                   return (
                     <tr key={c.id}>
                       <td>
                         <div className="cell-primary mono">{c.claimNumber}</div>
-                        <div className="cell-sub" style={{ maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {c.reason}
-                        </div>
+                        <div className="cell-sub">{formatDate(c.submissionDate)}</div>
                       </td>
                       <td>
                         <div className="cell-primary">{c.policy?.customer?.user?.name}</div>
                         <div className="cell-sub mono">{c.policy?.policyNumber}</div>
                       </td>
-                      <td>{formatCurrency(c.claimAmount)}</td>
-                      <td>{c.approvedAmount != null ? formatCurrency(c.approvedAmount) : "—"}</td>
-                      <td>{formatDate(c.submissionDate)}</td>
-                      <td><StatusBadge status={c.status} /></td>
+                      <td>
+                        <div>{formatCurrency(c.claimAmount)}</div>
+                        {c.approvalLimitSnapshot != null && (
+                          <div className="cell-sub">Limit: {formatCurrency(c.approvalLimitSnapshot)}</div>
+                        )}
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        {c.firstApprover ? (
+                          <div>
+                            1st: {c.firstApprover.name}{" "}
+                            {c.firstApprovedAmount != null ? `(${formatCurrency(c.firstApprovedAmount)})` : ""}
+                          </div>
+                        ) : (
+                          <div className="cell-sub">No approvals yet</div>
+                        )}
+                        {c.secondApprover && (
+                          <div>
+                            2nd: {c.secondApprover.name}{" "}
+                            {c.secondApprovedAmount != null ? `(${formatCurrency(c.secondApprovedAmount)})` : ""}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <StatusBadge status={c.status} />
+                        {c.paidAt && (
+                          <div className="cell-sub mono">Paid {formatDate(c.paidAt)} • {c.payoutRef}</div>
+                        )}
+                      </td>
                       <td>
                         <div className="row-actions">
                           {canReview && (
@@ -236,12 +305,27 @@ export default function ClaimsPage() {
                                 setReviewTarget(c);
                                 setReviewForm({
                                   status: "APPROVED",
-                                  approvedAmount: c.claimAmount,
-                                  reviewNotes: c.reviewNotes || "",
+                                  approvedAmount:
+                                    c.status === "SECOND_APPROVAL_REQUIRED" && c.firstApprovedAmount != null
+                                      ? c.firstApprovedAmount
+                                      : c.claimAmount,
+                                  reviewNotes: "",
                                 });
                               }}
                             >
-                              Review
+                              {c.status === "SECOND_APPROVAL_REQUIRED" ? "2nd Review" : "Review"}
+                            </button>
+                          )}
+                          {canPayout && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => {
+                                setPayoutTarget(c);
+                                setPayoutForm({ payoutRef: "", notes: "" });
+                              }}
+                            >
+                              Payout
                             </button>
                           )}
                           <button
@@ -296,7 +380,7 @@ export default function ClaimsPage() {
               </select>
             </div>
             <div className="form-field">
-              <label>Claim Amount ($)</label>
+              <label>Claim Amount (INR)</label>
               <input
                 type="number"
                 required
@@ -332,7 +416,7 @@ export default function ClaimsPage() {
 
       {reviewTarget && (
         <Modal
-          title={`Review Claim ${reviewTarget.claimNumber}`}
+          title={`${isSecondApprovalStep ? "Second Approval" : "Review"} — ${reviewTarget.claimNumber}`}
           onClose={() => setReviewTarget(null)}
           footer={
             <>
@@ -345,15 +429,36 @@ export default function ClaimsPage() {
                 className={`btn ${reviewForm.status === "REJECTED" ? "btn-danger" : "btn-primary"}`}
                 disabled={saving}
               >
-                {saving ? "Saving..." : "Submit Decision"}
+                {saving ? "Saving..." : amountChangedInSecondStep ? "Restart Approval with New Amount" : "Submit Decision"}
               </button>
             </>
           }
         >
           <div style={{ fontSize: 13.5, marginBottom: 14, color: "var(--text-secondary)" }}>
-            Requested: <strong>{formatCurrency(reviewTarget.claimAmount)}</strong> • Reason:{" "}
-            {reviewTarget.reason}
+            Requested: <strong>{formatCurrency(reviewTarget.claimAmount)}</strong>
+            {reviewTarget.approvalLimitSnapshot != null && (
+              <> • Limit Snapshot: <strong>{formatCurrency(reviewTarget.approvalLimitSnapshot)}</strong></>
+            )}
+            <div style={{ marginTop: 4 }}>{reviewTarget.reason}</div>
           </div>
+
+          {isSecondApprovalStep && (
+            <div className="alert-banner" style={{ marginBottom: 14 }}>
+              <span>
+                First approved by <strong>{reviewTarget.firstApprover?.name || "another officer"}</strong> for{" "}
+                <strong>{formatCurrency(reviewTarget.firstApprovedAmount ?? reviewTarget.approvedAmount)}</strong>.
+                Confirm the exact same amount to finalize, or change the amount to restart dual approval.
+              </span>
+            </div>
+          )}
+
+          {amountChangedInSecondStep && (
+            <div className="form-error">
+              Changing the approved amount from {formatCurrency(reviewTarget.firstApprovedAmount)} to{" "}
+              {formatCurrency(reviewForm.approvedAmount)} will restart approval with you as the first approver.
+            </div>
+          )}
+
           <form id="review-claim-form" onSubmit={handleReview} className="form-grid">
             <div className="form-field">
               <label>Decision</label>
@@ -368,7 +473,7 @@ export default function ClaimsPage() {
             </div>
             {reviewForm.status === "APPROVED" && (
               <div className="form-field">
-                <label>Approved Amount ($)</label>
+                <label>Approved Amount (INR)</label>
                 <input
                   type="number"
                   min="0.01"
@@ -388,6 +493,49 @@ export default function ClaimsPage() {
                 value={reviewForm.reviewNotes}
                 onChange={(e) => setReviewForm((p) => ({ ...p, reviewNotes: e.target.value }))}
                 placeholder="Add underwriting or adjudication notes..."
+              />
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {payoutTarget && (
+        <Modal
+          title={`Disburse Payout — ${payoutTarget.claimNumber}`}
+          onClose={() => setPayoutTarget(null)}
+          footer={
+            <>
+              <button type="button" className="btn btn-secondary" onClick={() => setPayoutTarget(null)}>
+                Cancel
+              </button>
+              <button type="submit" form="payout-claim-form" className="btn btn-primary" disabled={saving}>
+                {saving ? "Recording..." : "Confirm Payout"}
+              </button>
+            </>
+          }
+        >
+          <p style={{ fontSize: 13.5, marginBottom: 14, color: "var(--text-secondary)" }}>
+            Approved payout: <strong>{formatCurrency(payoutTarget.approvedAmount ?? payoutTarget.claimAmount)}</strong>{" "}
+            to {payoutTarget.policy?.customer?.user?.name}.
+          </p>
+          <form id="payout-claim-form" onSubmit={handlePayout} className="form-grid">
+            <div className="form-field full">
+              <label>Bank / UTR Payout Reference</label>
+              <input
+                required
+                minLength={4}
+                className="mono"
+                value={payoutForm.payoutRef}
+                onChange={(e) => setPayoutForm((p) => ({ ...p, payoutRef: e.target.value }))}
+                placeholder="UTR / NEFT / IMPS reference"
+              />
+            </div>
+            <div className="form-field full">
+              <label>Finance Notes (optional)</label>
+              <textarea
+                value={payoutForm.notes}
+                onChange={(e) => setPayoutForm((p) => ({ ...p, notes: e.target.value }))}
+                placeholder="Optional disbursement memo..."
               />
             </div>
           </form>
