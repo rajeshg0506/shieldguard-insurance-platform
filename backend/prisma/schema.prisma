@@ -199,6 +199,9 @@ model User {
   emailVerifiedAt     DateTime?
   failedLoginAttempts Int       @default(0)
   lockoutUntil        DateTime?
+  mfaFailedAttempts   Int       @default(0)
+  mfaLockoutUntil     DateTime?
+  mfaGraceExpiresAt   DateTime?
   totpEnabled         Boolean   @default(false)
   totpSecretEnc       String?
   totpEnabledAt       DateTime?
@@ -258,6 +261,10 @@ model User {
   privacyRequestsRev   PrivacyRequest[]         @relation("PrivacyReviewer")
   sessions             Session[]                @relation("UserSessions")
   mfaRecoveryCodes     MfaRecoveryCode[]        @relation("UserRecoveryCodes")
+  mfaChallenges        MfaChallenge[]           @relation("UserMfaChallenges")
+  mfaResetTargets      MfaResetRequest[]        @relation("MfaResetTarget")
+  mfaResetRequests     MfaResetRequest[]        @relation("MfaResetRequester")
+  mfaResetApprovals    MfaResetRequest[]        @relation("MfaResetApprover")
   emailVerifyTokens    EmailVerificationToken[] @relation("UserEmailTokens")
   passwordResetTokens  PasswordResetToken[]     @relation("UserResetTokens")
   notifications        Notification[]
@@ -1128,15 +1135,50 @@ model Session {
 }
 
 model MfaRecoveryCode {
-  id        Int       @id @default(autoincrement())
-  userId    Int
-  codeHash  String
-  usedAt    DateTime?
-  createdAt DateTime  @default(now())
+  id         Int       @id @default(autoincrement())
+  userId     Int
+  codePrefix String?
+  codeHash   String
+  usedAt     DateTime?
+  createdAt  DateTime  @default(now())
 
   user User @relation("UserRecoveryCodes", fields: [userId], references: [id], onDelete: Restrict)
 
   @@index([userId, usedAt])
+  @@index([userId, codePrefix])
+}
+
+model MfaChallenge {
+  id           Int       @id @default(autoincrement())
+  jti          String    @unique
+  userId       Int
+  purpose      String
+  attemptsUsed Int       @default(0)
+  maxAttempts  Int       @default(5)
+  expiresAt    DateTime
+  consumedAt   DateTime?
+  createdAt    DateTime  @default(now())
+
+  user User @relation("UserMfaChallenges", fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, expiresAt])
+}
+
+model MfaResetRequest {
+  id            Int       @id @default(autoincrement())
+  userId        Int
+  requestedById Int
+  approvedById  Int?
+  status        String    @default("PENDING")
+  reason        String?
+  createdAt     DateTime  @default(now())
+  approvedAt    DateTime?
+
+  user        User  @relation("MfaResetTarget", fields: [userId], references: [id], onDelete: Restrict)
+  requestedBy User  @relation("MfaResetRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  approvedBy  User? @relation("MfaResetApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+
+  @@index([userId, status])
 }
 
 model EmailVerificationToken {

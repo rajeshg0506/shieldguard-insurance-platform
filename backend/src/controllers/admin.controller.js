@@ -108,6 +108,31 @@ const approveTempPassword = async (req, res) => {
   });
 };
 
+const requestMfaReset = async (req, res) => {
+  const data = await adminService.requestMfaReset(
+    req.user,
+    req.validated.params.id,
+    String(req.body?.reason || "").trim(),
+    { ipAddress: req.ip }
+  );
+  res.status(201).json({
+    success: true,
+    message: "MFA reset request created. A second ADMIN must approve it.",
+    data,
+  });
+};
+
+const approveMfaReset = async (req, res) => {
+  const data = await adminService.approveMfaReset(req.user, req.validated.params.id, {
+    ipAddress: req.ip,
+  });
+  res.json({
+    success: true,
+    message: "MFA reset approved. All sessions revoked and owner notified.",
+    data,
+  });
+};
+
 module.exports = {
   listUsers,
   setUserStatus,
@@ -115,6 +140,8 @@ module.exports = {
   unlockUser,
   requestTempPassword,
   approveTempPassword,
+  requestMfaReset,
+  approveMfaReset,
   listInvitations,
   createInvitation,
   revokeInvitation,

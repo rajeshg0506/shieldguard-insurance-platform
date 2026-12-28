@@ -57,6 +57,20 @@ router.post(
   validate({ params: idParamSchema }),
   adminController.approveTempPassword
 );
+router.post(
+  "/users/:id/mfa-reset/request",
+  adminWriteLimiter,
+  requirePermission("admin:users"),
+  validate({ params: idParamSchema }),
+  adminController.requestMfaReset
+);
+router.post(
+  "/users/:id/mfa-reset/approve",
+  adminWriteLimiter,
+  requirePermission("admin:users"),
+  validate({ params: idParamSchema }),
+  adminController.approveMfaReset
+);
 
 router.get(
   "/invitations",

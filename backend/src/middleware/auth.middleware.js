@@ -71,8 +71,15 @@ async function authenticate(req, _res, next) {
       );
     }
 
-    // If token is bound to a Session row, verify the session is still active & unexpired.
-    if (decoded.sessionId && prisma.session && typeof prisma.session.findUnique === "function") {
+    // C5: Require session id (sid) on every access token; never skip session check or MFA enrollment restriction.
+    if (!decoded.sessionId) {
+      throw new UnauthorizedError(
+        "Session identifier missing from access token. Please sign in again.",
+        "SESSION_REQUIRED"
+      );
+    }
+
+    if (prisma.session && typeof prisma.session.findUnique === "function") {
       const session = await prisma.session.findUnique({
         where: { id: decoded.sessionId },
         select: { id: true, userId: true, revokedAt: true, expiresAt: true, mfaVerified: true },
@@ -85,7 +92,7 @@ async function authenticate(req, _res, next) {
       }
       req.sessionId = session.id;
     } else {
-      req.sessionId = null;
+      req.sessionId = decoded.sessionId;
     }
 
     // Restricted enrollment-only session for staff without MFA enrolled:

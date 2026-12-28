@@ -1,3 +1,4 @@
+const { issueSessionToken } = require("./helpers/testSession");
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
@@ -109,7 +110,7 @@ describe(
       custBId = users.custB.customer.id;
 
       for (const [k, u] of Object.entries(users)) {
-        tokens[k] = issueAccessToken(u);
+        tokens[k] = await issueSessionToken(prisma, u);
       }
 
       const policyA = await prisma.policy.create({

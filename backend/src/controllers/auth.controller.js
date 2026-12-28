@@ -24,10 +24,10 @@ function resolveUserFromChallengeOrAuth(req, expectedPurpose = null) {
   const challengeToken = req.body?.challengeToken;
   if (challengeToken) {
     const decoded = verifyMfaChallengeToken(challengeToken, expectedPurpose);
-    return { userId: decoded.userId, viaChallenge: true };
+    return { userId: decoded.userId, viaChallenge: true, challengeJti: decoded.jti || null };
   }
   if (req.user?.id) {
-    return { userId: req.user.id, viaChallenge: false };
+    return { userId: req.user.id, viaChallenge: false, challengeJti: null };
   }
   throw new UnauthorizedError("Authentication or MFA challenge token is required");
 }
@@ -199,9 +199,10 @@ const mfaEnrollConfirm = async (req, res) => {
 };
 
 const mfaVerify = async (req, res) => {
-  const { userId } = resolveUserFromChallengeOrAuth(req, "MFA_VERIFY");
+  const { userId, challengeJti } = resolveUserFromChallengeOrAuth(req, "MFA_VERIFY");
   const { user, usedRecoveryCode } = await mfaService.verifyTotpOrRecovery(userId, req.body.code, {
     ipAddress: req.ip,
+    challengeJti,
   });
   const bundle = await sessionService.createSession(user, {
     ipAddress: req.ip,

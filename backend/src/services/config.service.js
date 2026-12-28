@@ -22,6 +22,8 @@ const CONFIG_RULES = Object.freeze({
   "auth.lockout_minutes": { type: "number", integer: true, min: 1, max: 1440, default: "15" },
   "auth.access_token_ttl": { type: "ttl", minSeconds: 60, maxSeconds: 3600, default: "15m" },
   "auth.refresh_session_days": { type: "number", integer: true, min: 1, max: 90, default: "7" },
+  "auth.refresh_grace_seconds": { type: "number", integer: true, min: 0, max: 60, default: "10" },
+  "auth.mfa_enroll_grace_days": { type: "number", integer: true, min: 1, max: 30, default: "7" },
   "gst.health_individual_bps": { type: "number", integer: true, min: 0, max: 2800, default: "0" },
   "gst.life_individual_bps": { type: "number", integer: true, min: 0, max: 2800, default: "0" },
   "gst.auto_bps": { type: "number", integer: true, min: 0, max: 2800, default: "1800" },

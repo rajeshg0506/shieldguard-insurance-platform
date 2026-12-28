@@ -1,3 +1,4 @@
+const { issueSessionToken } = require("./helpers/testSession");
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -134,7 +135,7 @@ describe("Phase 2 checks + Phase 3 real-PostgreSQL integration", { skip: !TEST_D
         data: { name: `P3 ${alias}`, email, password: passHash, role, isActive: true, passwordVersion: 1 },
       });
       users[alias] = u;
-      tokens[alias] = issueAccessToken(u);
+      tokens[alias] = await issueSessionToken(prisma, u);
     }
 
     customerA = await prisma.customer.create({

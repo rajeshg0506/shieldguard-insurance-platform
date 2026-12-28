@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const prisma = require("../config/prisma");
 const jwtConfig = require("../config/jwt");
@@ -34,7 +35,7 @@ function issueAccessToken(user, options = {}) {
   });
 }
 
-function issueMfaChallengeToken(user, purpose) {
+function issueMfaChallengeToken(user, purpose, jti = crypto.randomUUID()) {
   if (purpose !== "MFA_VERIFY" && purpose !== "MFA_ENROLL") {
     throw new Error("Invalid MFA challenge purpose");
   }
@@ -45,6 +46,7 @@ function issueMfaChallengeToken(user, purpose) {
       pv: user.passwordVersion,
       typ: "mfa_challenge",
       purpose,
+      jti,
     },
     jwtConfig.secret,
     { expiresIn: "5m" }
@@ -76,6 +78,7 @@ function verifyMfaChallengeToken(token, expectedPurpose = null) {
     role: decoded.role,
     passwordVersion: decoded.pv,
     purpose: decoded.purpose,
+    jti: typeof decoded.jti === "string" ? decoded.jti : null,
   };
 }
 
@@ -93,6 +96,10 @@ function verifyAccessToken(token) {
   // Challenge tokens must never authorize API endpoints.
   if (decoded?.typ === "mfa_challenge") {
     throw new UnauthorizedError("Complete MFA verification to continue", "MFA_REQUIRED");
+  }
+  // C5: Require explicit typ === "access".
+  if (decoded?.typ !== "access") {
+    throw new UnauthorizedError("Invalid authentication token type", "INVALID_TOKEN");
   }
 
   // Tokens issued before passwordVersion was introduced lack `pv` and must be rejected.

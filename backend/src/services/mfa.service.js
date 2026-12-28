@@ -1,4 +1,5 @@
 const prisma = require("../config/prisma");
+const crypto = require("crypto");
 const { BadRequestError, UnauthorizedError } = require("../utils/errors");
 const { encryptSecret, decryptSecret } = require("../utils/encryption");
 const {
@@ -6,10 +7,21 @@ const {
   verifyTotpCode,
   buildOtpAuthUri,
   generateRecoveryCodes,
+  computeRecoveryCodePrefix,
   hashRecoveryCode,
   verifyRecoveryCodeHash,
 } = require("../utils/totp");
 const { recordAudit } = require("./audit.service");
+const { getConfigNumber } = require("./config.service");
+const { sendAccountLockedNotice } = require("../utils/mailer");
+
+const DUMMY_RECOVERY_HASH = hashRecoveryCode("DUMMY-CODE-0000");
+
+function computeMfaLockoutMinutes(failedAttempts, threshold, baseMinutes) {
+  if (failedAttempts < threshold) return 0;
+  const exponent = Math.min(6, failedAttempts - threshold);
+  return Math.min(24 * 60, baseMinutes * 2 ** exponent);
+}
 
 async function startEnrollment(userId, context = {}) {
   const user = await prisma.user.findUnique({
@@ -76,7 +88,11 @@ async function confirmEnrollment(userId, code, context = {}) {
   }
 
   const recoveryCodes = generateRecoveryCodes(10);
-  const hashedCodes = recoveryCodes.map((c) => ({ userId, codeHash: hashRecoveryCode(c) }));
+  const hashedCodes = recoveryCodes.map((c) => ({
+    userId,
+    codePrefix: computeRecoveryCodePrefix(c),
+    codeHash: hashRecoveryCode(c),
+  }));
 
   const updated = await prisma.$transaction(async (tx) => {
     await tx.mfaRecoveryCode.deleteMany({ where: { userId } });
@@ -111,12 +127,40 @@ async function confirmEnrollment(userId, code, context = {}) {
 }
 
 async function verifyTotpOrRecovery(userId, code, context = {}) {
+  const now = new Date();
   const user = await prisma.user.findUnique({
     where: { id: userId },
     include: { customer: true },
   });
   if (!user || !user.isActive || !user.totpEnabled || !user.totpSecretEnc) {
     throw new UnauthorizedError("MFA is not configured on this account", "MFA_NOT_CONFIGURED");
+  }
+
+  // C1: Per-account MFA lockout check (applies regardless of source IP!)
+  if (user.mfaLockoutUntil && new Date(user.mfaLockoutUntil) > now) {
+    await recordAudit({
+      actorId: userId,
+      action: "MFA_VERIFY_LOCKED",
+      entityType: "User",
+      entityId: userId,
+      ipAddress: context.ipAddress,
+    });
+    throw new UnauthorizedError("Invalid MFA or recovery code", "INVALID_MFA_CODE");
+  }
+
+  // C1: Single-use, attempt-bounded challenge token check (jti)
+  let challengeRow = null;
+  if (context.challengeJti) {
+    challengeRow = await prisma.mfaChallenge.findUnique({ where: { jti: context.challengeJti } });
+    if (
+      !challengeRow ||
+      challengeRow.userId !== userId ||
+      challengeRow.consumedAt !== null ||
+      challengeRow.expiresAt <= now ||
+      challengeRow.attemptsUsed >= challengeRow.maxAttempts
+    ) {
+      throw new UnauthorizedError("MFA challenge is expired or exhausted. Please sign in again.", "INVALID_MFA_CHALLENGE");
+    }
   }
 
   const cleaned = String(code || "").trim();
@@ -127,9 +171,25 @@ async function verifyTotpOrRecovery(userId, code, context = {}) {
     const check = verifyTotpCode(secret, cleaned, { lastStep: user.totpLastStep });
     if (check.valid) {
       await prisma.$transaction(async (tx) => {
+        if (challengeRow) {
+          const consumed = await tx.mfaChallenge.updateMany({
+            where: { id: challengeRow.id, consumedAt: null },
+            data: { consumedAt: now, attemptsUsed: { increment: 1 } },
+          });
+          if (consumed.count !== 1) {
+            throw new UnauthorizedError("MFA challenge already used. Please sign in again.", "INVALID_MFA_CHALLENGE");
+          }
+        }
         await tx.user.update({
           where: { id: userId },
-          data: { totpLastStep: check.step, lastLoginAt: new Date(), failedLoginAttempts: 0, lockoutUntil: null },
+          data: {
+            totpLastStep: check.step,
+            lastLoginAt: now,
+            failedLoginAttempts: 0,
+            lockoutUntil: null,
+            mfaFailedAttempts: 0,
+            mfaLockoutUntil: null,
+          },
           select: { id: true },
         });
         await recordAudit(
@@ -147,50 +207,95 @@ async function verifyTotpOrRecovery(userId, code, context = {}) {
       return { user, usedRecoveryCode: false };
     }
   } else {
-    // Attempt single-use recovery code match.
-    const unusedCodes = await prisma.mfaRecoveryCode.findMany({
-      where: { userId, usedAt: null },
+    // C2: Indexed HMAC prefix lookup -> at most 1 scrypt comparison per attempt (constant cost).
+    const prefix = computeRecoveryCodePrefix(cleaned);
+    const candidate = await prisma.mfaRecoveryCode.findFirst({
+      where: { userId, codePrefix: prefix, usedAt: null },
       select: { id: true, codeHash: true },
     });
-    for (const rc of unusedCodes) {
-      if (verifyRecoveryCodeHash(cleaned, rc.codeHash)) {
-        const claimed = await prisma.$transaction(async (tx) => {
-          const upd = await tx.mfaRecoveryCode.updateMany({
-            where: { id: rc.id, usedAt: null },
-            data: { usedAt: new Date() },
+    const matched = verifyRecoveryCodeHash(cleaned, candidate ? candidate.codeHash : DUMMY_RECOVERY_HASH);
+    if (candidate && matched) {
+      const claimed = await prisma.$transaction(async (tx) => {
+        if (challengeRow) {
+          const consumed = await tx.mfaChallenge.updateMany({
+            where: { id: challengeRow.id, consumedAt: null },
+            data: { consumedAt: now, attemptsUsed: { increment: 1 } },
           });
-          if (upd.count !== 1) return false;
-          await tx.user.update({
-            where: { id: userId },
-            data: { lastLoginAt: new Date(), failedLoginAttempts: 0, lockoutUntil: null },
-            select: { id: true },
-          });
-          await recordAudit(
-            {
-              actorId: userId,
-              action: "MFA_RECOVERY_CODE_USED",
-              entityType: "User",
-              entityId: userId,
-              ipAddress: context.ipAddress,
-            },
-            tx
-          );
-          return true;
-        });
-        if (claimed) {
-          return { user, usedRecoveryCode: true };
+          if (consumed.count !== 1) return false;
         }
+        const upd = await tx.mfaRecoveryCode.updateMany({
+          where: { id: candidate.id, usedAt: null },
+          data: { usedAt: now },
+        });
+        if (upd.count !== 1) return false;
+        await tx.user.update({
+          where: { id: userId },
+          data: {
+            lastLoginAt: now,
+            failedLoginAttempts: 0,
+            lockoutUntil: null,
+            mfaFailedAttempts: 0,
+            mfaLockoutUntil: null,
+          },
+          select: { id: true },
+        });
+        await recordAudit(
+          {
+            actorId: userId,
+            action: "MFA_RECOVERY_CODE_USED",
+            entityType: "User",
+            entityId: userId,
+            ipAddress: context.ipAddress,
+          },
+          tx
+        );
+        return true;
+      });
+      if (claimed) {
+        return { user, usedRecoveryCode: true };
       }
     }
   }
 
-  await recordAudit({
-    actorId: userId,
-    action: "MFA_VERIFY_FAILED",
-    entityType: "User",
-    entityId: userId,
-    ipAddress: context.ipAddress,
+  // Record failure against both challenge row and per-account MFA lockout counter.
+  const [threshold, baseMinutes] = await Promise.all([
+    getConfigNumber("auth.lockout_threshold", 5),
+    getConfigNumber("auth.lockout_minutes", 15),
+  ]);
+  const nextAttempts = (user.mfaFailedAttempts || 0) + 1;
+  const lockMinutes = computeMfaLockoutMinutes(nextAttempts, threshold, baseMinutes);
+  const mfaLockoutUntil = lockMinutes > 0 ? new Date(now.getTime() + lockMinutes * 60 * 1000) : null;
+
+  await prisma.$transaction(async (tx) => {
+    if (challengeRow) {
+      await tx.mfaChallenge.update({
+        where: { id: challengeRow.id },
+        data: { attemptsUsed: { increment: 1 } },
+        select: { id: true },
+      });
+    }
+    await tx.user.update({
+      where: { id: userId },
+      data: { mfaFailedAttempts: nextAttempts, mfaLockoutUntil },
+      select: { id: true },
+    });
+    await recordAudit(
+      {
+        actorId: userId,
+        action: lockMinutes > 0 ? "MFA_ACCOUNT_LOCKED" : "MFA_VERIFY_FAILED",
+        entityType: "User",
+        entityId: userId,
+        metadata: { mfaFailedAttempts: nextAttempts, lockMinutes },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
   });
+
+  if (mfaLockoutUntil) {
+    await sendAccountLockedNotice({ to: user.email, unlockAt: mfaLockoutUntil });
+  }
+
   throw new UnauthorizedError("Invalid MFA or recovery code", "INVALID_MFA_CODE");
 }
 
@@ -204,7 +309,11 @@ async function regenerateRecoveryCodes(userId, context = {}) {
   }
 
   const recoveryCodes = generateRecoveryCodes(10);
-  const hashedCodes = recoveryCodes.map((c) => ({ userId, codeHash: hashRecoveryCode(c) }));
+  const hashedCodes = recoveryCodes.map((c) => ({
+    userId,
+    codePrefix: computeRecoveryCodePrefix(c),
+    codeHash: hashRecoveryCode(c),
+  }));
   await prisma.$transaction(async (tx) => {
     await tx.mfaRecoveryCode.deleteMany({ where: { userId } });
     await tx.mfaRecoveryCode.createMany({ data: hashedCodes });

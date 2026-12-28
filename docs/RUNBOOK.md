@@ -81,6 +81,11 @@ If the **only active `ADMIN`** loses both their authenticator device and all 10 
 4. Immediately sign in from the admin browser — the app forces fresh TOTP enrollment and issues 10 new recovery codes before allowing access to any protected endpoint.
 5. Rotate the admin password afterwards and notify the security owner of the incident.
 
+## First-Admin Bootstrap & Unenrolled Staff Grace Policy (Stage C)
+- **First-admin bootstrap:** Provision the initial `ADMIN` account directly via a controlled server shell (`scripts/create-test-users.js` for non-production only, or a one-off operator script reading a random password from the environment). Immediately sign in, enroll TOTP MFA (generating 10 single-use recovery codes stored offline), and then create a **second** `ADMIN` via invitation so two-person controls (`temp-password`, `mfa-reset`, `unlock`) always have a peer approver.
+- **Unenrolled staff grace period:** `auth.mfa_enroll_grace_days` (default `7`, configurable in `SystemConfig`) enforces a deadline for any pre-existing unenrolled staff account; once expired, password sign-in is blocked (`MFA_ENROLLMENT_EXPIRED`) until two `ADMIN`s reset MFA (`POST /api/admin/users/:id/mfa-reset/request` + `approve`).
+- **Refresh rotation grace window:** `auth.refresh_grace_seconds` (default `10`, configurable `0..60`) prevents concurrent browser tab refreshes from revoking an entire session family; replays after the grace window still trigger `SESSION_REUSE_DETECTED`.
+
 ### Windows Task Scheduler Setup
 Create an hourly task running `npm run job:status-sync` under a dedicated non-admin service account:
 ```powershell

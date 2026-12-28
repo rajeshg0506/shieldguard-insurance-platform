@@ -1,3 +1,4 @@
+const { issueSessionToken } = require("./helpers/testSession");
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -86,8 +87,8 @@ describe("Phase 5A real-PostgreSQL pre-5 fixes, cookie sessions, reuse detection
         data: { name: `P5A ${alias}`, email, password: hash, role, isActive: true, passwordVersion: 1 },
       });
     }
-    uwToken = issueAccessToken(users.uw);
-    custAToken = issueAccessToken(users.custA);
+    uwToken = await issueSessionToken(prisma, users.uw);
+    custAToken = await issueSessionToken(prisma, users.custA);
 
     custA = await prisma.customer.create({
       data: { userId: users.custA.id, phone: "9300000001", dob: new Date("1990-01-01"), address: "10 MG Rd" },
@@ -290,8 +291,14 @@ describe("Phase 5A real-PostgreSQL pre-5 fixes, cookie sessions, reuse detection
     const sessJson = await sessRes.text();
     assert.equal(sessJson.includes("refreshTokenHash"), false);
     const sessions = JSON.parse(sessJson).data;
-    assert.equal(sessions.length, 1);
-    assert.equal(sessions[0].current, true);
+    assert.ok(sessions.length >= 1);
+    assert.ok(sessions.some((s) => s.current));
+
+    // Backdate rotated jar1 session past the C4 grace window (10s) so replay triggers TOKEN_REUSE_DETECTED
+    await prisma.session.updateMany({
+      where: { userId: users.custA.id, revokeReason: "ROTATED" },
+      data: { revokedAt: new Date(Date.now() - 30_000) },
+    });
 
     // REPLAYING old rotated refresh token jar1 triggers reuse detection and revokes jar2's entire family!
     const replayRes = await api("/api/auth/refresh", {

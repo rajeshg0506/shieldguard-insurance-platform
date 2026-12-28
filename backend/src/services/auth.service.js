@@ -280,7 +280,42 @@ async function login(data, context = {}) {
   // Mandatory TOTP MFA for every non-customer role.
   if (user.role !== "CUSTOMER") {
     if (!user.totpEnabled) {
-      const challengeToken = issueMfaChallengeToken(user, "MFA_ENROLL");
+      // C3: Check unenrolled staff grace deadline (auto-disable after grace window).
+      const graceDays = await getConfigNumber("auth.mfa_enroll_grace_days", 7);
+      let graceUntil = user.mfaGraceExpiresAt ? new Date(user.mfaGraceExpiresAt) : null;
+      if (!graceUntil) {
+        graceUntil = new Date(now.getTime() + graceDays * 24 * 60 * 60 * 1000);
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { mfaGraceExpiresAt: graceUntil },
+          select: { id: true },
+        });
+      }
+      if (now > graceUntil) {
+        await recordAudit({
+          actorId: user.id,
+          action: "MFA_GRACE_EXPIRED_LOGIN_BLOCKED",
+          entityType: "User",
+          entityId: user.id,
+          ipAddress: context.ipAddress,
+        });
+        throw new UnauthorizedError(
+          "Staff MFA enrollment grace period expired. Contact two Administrators for recovery.",
+          "MFA_ENROLLMENT_EXPIRED"
+        );
+      }
+
+      const jti = crypto.randomUUID();
+      const challengeToken = issueMfaChallengeToken(user, "MFA_ENROLL", jti);
+      await prisma.mfaChallenge.create({
+        data: {
+          jti,
+          userId: user.id,
+          purpose: "MFA_ENROLL",
+          maxAttempts: 5,
+          expiresAt: new Date(now.getTime() + 5 * 60 * 1000),
+        },
+      });
       const restrictedSessionBundle = await createSession(user, {
         ipAddress: context.ipAddress,
         userAgent: context.userAgent,
@@ -304,7 +339,17 @@ async function login(data, context = {}) {
       };
     }
 
-    const challengeToken = issueMfaChallengeToken(user, "MFA_VERIFY");
+    const jti = crypto.randomUUID();
+    const challengeToken = issueMfaChallengeToken(user, "MFA_VERIFY", jti);
+    await prisma.mfaChallenge.create({
+      data: {
+        jti,
+        userId: user.id,
+        purpose: "MFA_VERIFY",
+        maxAttempts: 5,
+        expiresAt: new Date(now.getTime() + 5 * 60 * 1000),
+      },
+    });
     await recordAudit({
       actorId: user.id,
       action: "MFA_CHALLENGE_ISSUED",

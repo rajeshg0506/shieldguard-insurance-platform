@@ -1,3 +1,4 @@
+const { issueSessionToken } = require("./helpers/testSession");
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -54,7 +55,7 @@ describe("Phase 6A + Pre-6 fixes real-PostgreSQL verification", { skip: !TEST_DB
     custUser = await prisma.user.create({
       data: { name: "P6A Customer", email: "p6a-cust@test.local", password: passHash, role: "CUSTOMER", isActive: true, passwordVersion: 1 },
     });
-    custToken = issueAccessToken(custUser);
+    custToken = await issueSessionToken(prisma, custUser);
     cust = await prisma.customer.create({
       data: { userId: custUser.id, phone: "9500000001", dob: new Date("1990-01-01"), address: "10 MG Rd" },
     });
@@ -158,7 +159,7 @@ describe("Phase 6A + Pre-6 fixes real-PostgreSQL verification", { skip: !TEST_DB
     const agUser = await prisma.user.create({
       data: { name: "P6A Agent", email: "p6a-ag@test.local", password: "x".repeat(60), role: "AGENT", isActive: true, passwordVersion: 1 },
     });
-    const agTok = issueAccessToken(agUser);
+    const agTok = await issueSessionToken(prisma, agUser);
     const csv = await fetch(`${baseUrl}/api/policies/export`, {
       headers: { Authorization: `Bearer ${agTok}` },
     });

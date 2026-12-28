@@ -205,7 +205,7 @@ describe("State machines & access control", () => {
     assert.equal(decoded.userId, 7);
     assert.equal(decoded.passwordVersion, 2);
 
-    const legacyToken = jwt.sign({ sub: "7", role: "CUSTOMER" }, process.env.JWT_SECRET, { expiresIn: "1h" });
+    const legacyToken = jwt.sign({ sub: "7", role: "CUSTOMER", typ: "access" }, process.env.JWT_SECRET, { expiresIn: "1h" });
     assert.throws(() => verifyAccessToken(legacyToken), /no longer valid/i);
   });
 

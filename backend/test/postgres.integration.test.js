@@ -1,3 +1,4 @@
+const { issueSessionToken } = require("./helpers/testSession");
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
@@ -199,9 +200,9 @@ describe(
       });
       reviewClaimId = claim.id;
 
-      adminToken = issueAccessToken(admin);
-      agentToken = issueAccessToken(agent);
-      customerToken = issueAccessToken(assignedUser);
+      adminToken = await issueSessionToken(prisma, admin);
+      agentToken = await issueSessionToken(prisma, agent);
+      customerToken = await issueSessionToken(prisma, assignedUser);
 
       server = http.createServer(createApp());
       await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -398,7 +399,7 @@ describe(
           role: "UNDERWRITER",
         },
       });
-      const uwToken = issueAccessToken(uw);
+      const uwToken = await issueSessionToken(prisma, uw);
       const reactivate = await api(`/api/policies/${expiredPolicyId}`, {
         method: "PATCH",
         headers: { Authorization: `Bearer ${uwToken}` },

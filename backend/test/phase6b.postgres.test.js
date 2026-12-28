@@ -1,3 +1,4 @@
+const { issueSessionToken } = require("./helpers/testSession");
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -40,8 +41,8 @@ describe("Phase 6B + Pre-6B sg_app least privilege & metrics tests", { skip: !TE
     const cust = await prisma.user.create({
       data: { name: "P6B Cust", email: "p6b-cust@test.local", password: passHash, role: "CUSTOMER", isActive: true, passwordVersion: 1 },
     });
-    adminToken = issueAccessToken(admin, { mfa: true });
-    custToken = issueAccessToken(cust);
+    adminToken = await issueSessionToken(prisma, admin, { mfa: true });
+    custToken = await issueSessionToken(prisma, cust);
 
     // Ensure AuditLog has at least one row to test UPDATE/DELETE denial against.
     await prisma.auditLog.create({

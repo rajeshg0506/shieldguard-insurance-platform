@@ -101,6 +101,16 @@ function hashRecoveryCode(rawCode, saltHex = null) {
   return `${salt}:${hash}`;
 }
 
+function computeRecoveryCodePrefix(rawCode) {
+  const normalized = String(rawCode || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const keyMaterial = process.env.KYC_HMAC_KEY || process.env.JWT_SECRET || "recovery-prefix-key";
+  return crypto
+    .createHmac("sha256", String(keyMaterial))
+    .update(`sg-rc:${normalized}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
 function verifyRecoveryCodeHash(rawCode, storedHash) {
   const parts = String(storedHash || "").split(":");
   if (parts.length !== 2) return false;
@@ -119,6 +129,7 @@ module.exports = {
   verifyTotpCode,
   buildOtpAuthUri,
   generateRecoveryCodes,
+  computeRecoveryCodePrefix,
   hashRecoveryCode,
   verifyRecoveryCodeHash,
 };

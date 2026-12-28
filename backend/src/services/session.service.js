@@ -1,6 +1,6 @@
 const crypto = require("crypto");
 const prisma = require("../config/prisma");
-const { NotFoundError, UnauthorizedError } = require("../utils/errors");
+const { ConflictError, NotFoundError, UnauthorizedError } = require("../utils/errors");
 const { issueAccessToken, bumpPasswordVersion } = require("../utils/session");
 const { getConfigNumber } = require("./config.service");
 const { recordAudit } = require("./audit.service");
@@ -79,8 +79,22 @@ async function rotateRefreshSession(rawRefreshToken, { ipAddress = null, userAge
 
   const now = new Date();
 
-  // REUSE DETECTION: replaying an already-rotated or revoked refresh token compromises the family.
+  // C4: Grace window for simultaneous tab refresh vs true replay reuse detection.
   if (existing.revokedAt !== null) {
+    const graceSeconds = await getConfigNumber("auth.refresh_grace_seconds", 10);
+    const elapsedMs = now.getTime() - new Date(existing.revokedAt).getTime();
+    if (
+      existing.revokeReason === "ROTATED" &&
+      existing.replacedBySessionId &&
+      elapsedMs >= 0 &&
+      elapsedMs <= graceSeconds * 1000
+    ) {
+      throw new ConflictError(
+        "Session was just refreshed by another tab. Retry with the newest cookie.",
+        "REFRESH_RACE_RETRY"
+      );
+    }
+
     await prisma.$transaction(async (tx) => {
       await tx.session.updateMany({
         where: { familyId: existing.familyId, revokedAt: null },

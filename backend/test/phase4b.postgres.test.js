@@ -1,3 +1,4 @@
+const { issueSessionToken } = require("./helpers/testSession");
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -97,7 +98,7 @@ describe("Phase 4B real-PostgreSQL Razorpay TEST, webhooks, offline activation &
         data: { name: `P4B ${alias}`, email, password: passHash, role, isActive: true, passwordVersion: 1 },
       });
       users[alias] = u;
-      tokens[alias] = issueAccessToken(u);
+      tokens[alias] = await issueSessionToken(prisma, u);
     }
 
     custA = await prisma.customer.create({

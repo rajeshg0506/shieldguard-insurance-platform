@@ -42,6 +42,11 @@ function renderTemplate(template, metadata = {}) {
       const html = `<p>Your account was temporarily locked after repeated failed sign-in attempts until <strong>${escapeHtml(metadata.unlockAt)}</strong>.</p>${footerHtml}`;
       return { text, html };
     }
+    case "mfa-reset": {
+      const text = `Your two-factor authentication (MFA) was reset by two Administrators. All active sessions have been revoked. Enroll a new authenticator device at your next sign-in.${footerText}`;
+      const html = `<p>Your two-factor authentication (MFA) was reset by two Administrators. All active sessions have been revoked. Enroll a new authenticator device at your next sign-in.</p>${footerHtml}`;
+      return { text, html };
+    }
     case "premium-reminder": {
       const text = `Premium installment ${metadata.billingPeriod} for policy ${metadata.policyNumber} (INR ${metadata.amountInr}) is due ${metadata.dueDate} (grace until ${metadata.graceUntil}).${footerText}`;
       const html = `<p>Installment <strong>${escapeHtml(metadata.billingPeriod)}</strong> for policy <code>${escapeHtml(metadata.policyNumber)}</code> (INR ${escapeHtml(metadata.amountInr)}) is due <strong>${escapeHtml(metadata.dueDate)}</strong> (grace until ${escapeHtml(metadata.graceUntil)}).</p>${footerHtml}`;
@@ -213,6 +218,15 @@ async function sendAccountLockedNotice({ to, unlockAt }) {
   });
 }
 
+async function sendMfaResetNotice({ to }) {
+  return sendMail({
+    to,
+    subject: "Security alert: your ShieldGuard MFA was reset",
+    template: "mfa-reset",
+    metadata: {},
+  });
+}
+
 module.exports = {
   sendMail,
   renderTemplate,
@@ -222,5 +236,6 @@ module.exports = {
   sendEmailVerification,
   sendPasswordReset,
   sendAccountLockedNotice,
+  sendMfaResetNotice,
   maskEmail,
 };

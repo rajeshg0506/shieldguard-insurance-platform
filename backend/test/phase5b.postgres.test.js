@@ -1,3 +1,4 @@
+const { issueSessionToken } = require("./helpers/testSession");
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -82,7 +83,7 @@ describe("Phase 5B + 5A fixes real-PostgreSQL security suite", { skip: !TEST_DB_
       users[alias] = await prisma.user.create({
         data: { name: `P5B ${alias}`, email, password: hash, role, isActive: true, passwordVersion: 1 },
       });
-      tokens[alias] = issueAccessToken(users[alias]);
+      tokens[alias] = await issueSessionToken(prisma, users[alias]);
     }
 
     custA = await prisma.customer.create({
@@ -190,6 +191,7 @@ describe("Phase 5B + 5A fixes real-PostgreSQL security suite", { skip: !TEST_DB_
     assert.equal(peerUnlock.status, 200);
 
     // 3. Staff without MFA enrolled gets restricted session -> 403 on EVERY non-enrollment route!
+    await prisma.user.update({ where: { email: "p5b-uw@test.local" }, data: { totpEnabled: false } });
     const staffLogin = await api("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ email: "p5b-uw@test.local", password: staffPass }),

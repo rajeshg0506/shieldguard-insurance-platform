@@ -34,6 +34,7 @@ describe("API integration tests (mocked Prisma)", () => {
         email: "admin@test.local",
         role: "ADMIN",
         isActive: true,
+        totpEnabled: true,
         passwordVersion: 1,
         customer: null,
       },
@@ -134,8 +135,8 @@ describe("API integration tests (mocked Prisma)", () => {
       },
     });
 
-    adminToken = issueAccessToken(mockUsers[1]);
-    customerToken = issueAccessToken(mockUsers[2]);
+    adminToken = issueAccessToken(mockUsers[1], { sessionId: "mock-sess-admin-1", mfa: true });
+    customerToken = issueAccessToken(mockUsers[2], { sessionId: "mock-sess-cust-1" });
 
     const app = createApp();
     server = http.createServer(app);

@@ -13,7 +13,7 @@ const { bumpPasswordVersion } = require("../utils/session");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { MAX_PASSWORD_BYTES } = require("../validators/auth.validator");
 const { recordAudit } = require("./audit.service");
-const { sendStaffInvitation } = require("../utils/mailer");
+const { sendStaffInvitation, sendMfaResetNotice } = require("../utils/mailer");
 
 function hashInviteToken(rawToken) {
   return crypto.createHash("sha256").update(String(rawToken)).digest("hex");
@@ -504,6 +504,105 @@ async function approveTempPasswordReset(actor, targetUserId, context = {}) {
   return { userId: targetUserId, requestId: pending.id, temporaryPassword, mustResetPassword: true };
 }
 
+async function requestMfaReset(actor, targetUserId, reason, context = {}) {
+  if (actor.id === targetUserId) {
+    throw new ForbiddenError("You cannot request an MFA reset for your own account");
+  }
+  const target = await prisma.user.findUnique({ where: { id: targetUserId }, select: { id: true, role: true } });
+  if (!target) throw new NotFoundError("User not found");
+
+  const existing = await prisma.mfaResetRequest.findFirst({
+    where: { userId: targetUserId, status: "PENDING" },
+    select: { id: true },
+  });
+  if (existing) {
+    throw new ConflictError("An MFA reset request is already pending for this user");
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const created = await tx.mfaResetRequest.create({
+      data: {
+        userId: targetUserId,
+        requestedById: actor.id,
+        status: "PENDING",
+        reason: reason || "Admin-initiated MFA reset",
+      },
+      select: { id: true, userId: true, status: true, createdAt: true },
+    });
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "MFA_RESET_REQUESTED",
+        entityType: "User",
+        entityId: targetUserId,
+        metadata: { requestId: created.id, targetRole: target.role },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+    return created;
+  });
+}
+
+async function approveMfaReset(actor, targetUserId, context = {}) {
+  const pending = await prisma.mfaResetRequest.findFirst({
+    where: { userId: targetUserId, status: "PENDING" },
+    orderBy: { createdAt: "desc" },
+  });
+  if (!pending) {
+    throw new NotFoundError("No pending MFA reset request found for this user");
+  }
+  assertNotSelfApproval(actor.id, pending.requestedById, "an MFA reset request you created");
+  if (actor.id === targetUserId) {
+    throw new ForbiddenError("You cannot approve an MFA reset for your own account");
+  }
+
+  const now = new Date();
+  const target = await prisma.user.findUnique({ where: { id: targetUserId }, select: { id: true, email: true } });
+  if (!target) throw new NotFoundError("User not found");
+
+  await prisma.$transaction(async (tx) => {
+    await tx.mfaResetRequest.update({
+      where: { id: pending.id },
+      data: { status: "APPROVED", approvedById: actor.id, approvedAt: now },
+      select: { id: true },
+    });
+    await tx.mfaRecoveryCode.deleteMany({ where: { userId: targetUserId } });
+    await tx.user.update({
+      where: { id: targetUserId },
+      data: {
+        totpEnabled: false,
+        totpSecretEnc: null,
+        totpEnabledAt: null,
+        totpLastStep: null,
+        mfaFailedAttempts: 0,
+        mfaLockoutUntil: null,
+        mfaGraceExpiresAt: null,
+        passwordVersion: { increment: 1 },
+      },
+      select: { id: true },
+    });
+    await tx.session.updateMany({
+      where: { userId: targetUserId, revokedAt: null },
+      data: { revokedAt: now, revokeReason: "MFA_RESET_BY_ADMINS" },
+    });
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "MFA_RESET_APPROVED",
+        entityType: "User",
+        entityId: targetUserId,
+        metadata: { requestId: pending.id },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+  });
+
+  await sendMfaResetNotice({ to: target.email });
+  return { userId: targetUserId, requestId: pending.id, totpEnabled: false };
+}
+
 module.exports = {
   hashInviteToken,
   listUsers,
@@ -512,6 +611,8 @@ module.exports = {
   unlockUser,
   requestTempPasswordReset,
   approveTempPasswordReset,
+  requestMfaReset,
+  approveMfaReset,
   createInvitation,
   listInvitations,
   revokeInvitation,

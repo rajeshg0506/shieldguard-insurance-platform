@@ -1,3 +1,4 @@
+const { issueSessionToken } = require("./helpers/testSession");
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -157,10 +158,10 @@ describe("Stage B: Payment correctness, webhook recovery, refund accumulation, c
       },
     });
 
-    custTok = issueAccessToken(custUser);
-    uw1Tok = issueAccessToken(uw1, { mfa: true });
-    fin1Tok = issueAccessToken(fin1, { mfa: true });
-    fin2Tok = issueAccessToken(fin2, { mfa: true });
+    custTok = await issueSessionToken(prisma, custUser);
+    uw1Tok = await issueSessionToken(prisma, uw1, { mfa: true });
+    fin1Tok = await issueSessionToken(prisma, fin1, { mfa: true });
+    fin2Tok = await issueSessionToken(prisma, fin2, { mfa: true });
 
     const { createApp } = require("../src/app");
     const app = createApp();
@@ -548,8 +549,8 @@ describe("Stage B: Payment correctness, webhook recovery, refund accumulation, c
     const target = await prisma.user.create({
       data: { name: "SB Reset Target", email: "sb-reset@test.local", password: hash, role: "CUSTOMER", isActive: true, passwordVersion: 1 },
     });
-    const adm1Tok = issueAccessToken(adm1, { mfa: true });
-    const adm2Tok = issueAccessToken(adm2, { mfa: true });
+    const adm1Tok = await issueSessionToken(prisma, adm1, { mfa: true });
+    const adm2Tok = await issueSessionToken(prisma, adm2, { mfa: true });
 
     // Admin 1 requests temp password
     const reqRes = await apiJson(`/api/admin/users/${target.id}/temp-password/request`, {
@@ -580,7 +581,7 @@ describe("Stage B: Payment correctness, webhook recovery, refund accumulation, c
     assert.equal(loginRes.json.data.user.mustResetPassword, true);
 
     const updatedTarget = await prisma.user.findUnique({ where: { id: target.id } });
-    const restrictedTok = issueAccessToken(updatedTarget);
+    const restrictedTok = await issueSessionToken(prisma, updatedTarget);
     const blocked = await apiJson("/api/policies", { token: restrictedTok });
     assert.equal(blocked.status, 403);
     assert.equal(blocked.json.code, "PASSWORD_RESET_REQUIRED");
@@ -667,7 +668,7 @@ describe("Stage B: Payment correctness, webhook recovery, refund accumulation, c
     const uw2 = await prisma.user.create({
       data: { name: "SB UW2", email: "sb-uw2@test.local", password: hash, role: "UNDERWRITER", isActive: true, totpEnabled: true, passwordVersion: 1 },
     });
-    const uw2Tok = issueAccessToken(uw2, { mfa: true });
+    const uw2Tok = await issueSessionToken(prisma, uw2, { mfa: true });
 
     const { policy, schedule } = await createPendingPolicyWithSchedule("UWCNX", "10000.00");
     await prisma.paymentAttempt.create({

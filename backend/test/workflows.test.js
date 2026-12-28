@@ -40,12 +40,12 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
       nextClaimId: 201,
       nextPaymentId: 301,
       users: [
-        { id: 1, name: "Admin Aarav", email: "admin@test.local", password: hash, role: "ADMIN", isActive: true, passwordVersion: 1, customer: null },
-        { id: 2, name: "Agent Maya", email: "agent@test.local", password: hash, role: "AGENT", isActive: true, passwordVersion: 1, customer: null },
+        { id: 1, name: "Admin Aarav", email: "admin@test.local", password: hash, role: "ADMIN", isActive: true, totpEnabled: true, passwordVersion: 1, customer: null },
+        { id: 2, name: "Agent Maya", email: "agent@test.local", password: hash, role: "AGENT", isActive: true, totpEnabled: true, passwordVersion: 1, customer: null },
         { id: 3, name: "Rohan", email: "rohan@test.local", password: hash, role: "CUSTOMER", isActive: true, passwordVersion: 1, customer: { id: 10, userId: 3, agentId: 2, phone: "555-0100", dob: new Date("1991-01-01"), address: "1 Main St" } },
         { id: 4, name: "Unassigned Priya", email: "priya@test.local", password: hash, role: "CUSTOMER", isActive: true, passwordVersion: 1, customer: { id: 11, userId: 4, agentId: null, phone: "555-0101", dob: new Date("1993-01-01"), address: "2 Main St" } },
-        { id: 5, name: "Underwriter Uma", email: "uw@test.local", password: hash, role: "UNDERWRITER", isActive: true, passwordVersion: 1, customer: null },
-        { id: 6, name: "Officer Omar", email: "co@test.local", password: hash, role: "CLAIMS_OFFICER", isActive: true, passwordVersion: 1, customer: null },
+        { id: 5, name: "Underwriter Uma", email: "uw@test.local", password: hash, role: "UNDERWRITER", isActive: true, totpEnabled: true, passwordVersion: 1, customer: null },
+        { id: 6, name: "Officer Omar", email: "co@test.local", password: hash, role: "CLAIMS_OFFICER", isActive: true, totpEnabled: true, passwordVersion: 1, customer: null },
       ],
       policies: [
         {
@@ -345,11 +345,25 @@ describe("Phase 1 security & domain workflows (mocked Prisma)", () => {
     };
 
     prisma.setPrismaForTesting(mockClient);
-    adminToken = issueAccessToken(state.users[0]);
-    agentToken = issueAccessToken(state.users[1]);
-    customerToken = issueAccessToken(state.users[2]);
-    state.uwToken = issueAccessToken(state.users[4]);
-    state.coToken = issueAccessToken(state.users[5]);
+    const makeMockToken = (user) => {
+      const sid = `mock-sess-${user.id}`;
+      state.sessions.push({
+        id: sid,
+        familyId: `fam-${user.id}`,
+        userId: user.id,
+        refreshTokenHash: `rt-${sid}`,
+        csrfTokenHash: `csrf-${sid}`,
+        mfaVerified: user.role !== "CUSTOMER",
+        expiresAt: new Date(Date.now() + 86400_000),
+        revokedAt: null,
+      });
+      return issueAccessToken(user, { sessionId: sid, mfa: user.role !== "CUSTOMER" });
+    };
+    adminToken = makeMockToken(state.users[0]);
+    agentToken = makeMockToken(state.users[1]);
+    customerToken = makeMockToken(state.users[2]);
+    state.uwToken = makeMockToken(state.users[4]);
+    state.coToken = makeMockToken(state.users[5]);
 
     server = http.createServer(createApp());
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
