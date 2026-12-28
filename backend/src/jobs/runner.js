@@ -4,6 +4,7 @@ const { disconnectDatabase } = require("../config/database");
 const { runStatusSync } = require("./statusSync");
 const { runDailyReconciliation } = require("../services/reconciliation.service");
 const logger = require("../utils/logger");
+const { recordJobFailure } = require("../utils/metrics");
 
 // Advisory-locked job runner using a DEDICATED pg.Client session so
 // pg_try_advisory_lock and pg_advisory_unlock ALWAYS run on the exact same DB connection.
@@ -64,12 +65,14 @@ async function startSchedulerLoop() {
 
   logger.info("Scheduler loop started", { intervalMs });
   await runAllScheduledJobs().catch((err) => {
+    recordJobFailure();
     logger.error("Initial scheduled job cycle failed", { error: err.message });
   });
 
   const timer = setInterval(() => {
     if (stopping) return;
     runAllScheduledJobs().catch((err) => {
+      recordJobFailure();
       logger.error("Scheduled job cycle failed", { error: err.message });
     });
   }, intervalMs);
@@ -81,6 +84,7 @@ if (require.main === module) {
   } else {
     runAllScheduledJobs()
       .catch((err) => {
+        recordJobFailure();
         logger.error("Job runner failed", { error: err.message });
         process.exitCode = 1;
       })

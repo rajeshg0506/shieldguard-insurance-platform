@@ -36,6 +36,7 @@ services:
       target: migrator
     environment:
       DATABASE_URL: postgresql://${MIGRATION_DB_USER:-sg_migrator}:${MIGRATION_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-insurance_management}?schema=public
+      APP_DB_USER: ${APP_DB_USER:-sg_app}
     depends_on:
       postgres:
         condition: service_healthy

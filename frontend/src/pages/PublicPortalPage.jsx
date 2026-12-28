@@ -312,8 +312,9 @@ export default function PublicPortalPage({ activePage, onNavigate, onLogin }) {
               <form className="card" style={{ padding: 22 }} onSubmit={handleEstimate}>
                 <div className="form-grid">
                   <div className="form-field full">
-                    <label>Select Plan</label>
+                    <label htmlFor="quote-plan">Select Plan</label>
                     <select
+                      id="quote-plan"
                       value={selectedPlanId}
                       onChange={(e) => {
                         const next = plans.find((p) => String(p.id) === e.target.value);
@@ -334,20 +335,20 @@ export default function PublicPortalPage({ activePage, onNavigate, onLogin }) {
                     </select>
                   </div>
                   <div className="form-field">
-                    <label>Sum Insured (INR)</label>
-                    <input type="number" required value={quoteInput.coverageAmount} onChange={(e) => setQuoteInput((p) => ({ ...p, coverageAmount: e.target.value }))} />
+                    <label htmlFor="quote-coverage">Sum Insured (INR)</label>
+                    <input id="quote-coverage" type="number" required value={quoteInput.coverageAmount} onChange={(e) => setQuoteInput((p) => ({ ...p, coverageAmount: e.target.value }))} />
                   </div>
                   <div className="form-field">
-                    <label>Deductible (INR)</label>
-                    <input type="number" min="0" required value={quoteInput.deductible} onChange={(e) => setQuoteInput((p) => ({ ...p, deductible: e.target.value }))} />
+                    <label htmlFor="quote-deductible">Deductible (INR)</label>
+                    <input id="quote-deductible" type="number" min="0" required value={quoteInput.deductible} onChange={(e) => setQuoteInput((p) => ({ ...p, deductible: e.target.value }))} />
                   </div>
                   <div className="form-field">
-                    <label>Insured Age</label>
-                    <input type="number" min="18" max="99" required value={quoteInput.age} onChange={(e) => setQuoteInput((p) => ({ ...p, age: e.target.value }))} />
+                    <label htmlFor="quote-age">Insured Age</label>
+                    <input id="quote-age" type="number" min="18" max="99" required value={quoteInput.age} onChange={(e) => setQuoteInput((p) => ({ ...p, age: e.target.value }))} />
                   </div>
                   <div className="form-field">
-                    <label>Billing Cycle</label>
-                    <select value={quoteInput.billingCycle} onChange={(e) => setQuoteInput((p) => ({ ...p, billingCycle: e.target.value }))}>
+                    <label htmlFor="quote-cycle">Billing Cycle</label>
+                    <select id="quote-cycle" value={quoteInput.billingCycle} onChange={(e) => setQuoteInput((p) => ({ ...p, billingCycle: e.target.value }))}>
                       <option value="ANNUAL">Annual</option>
                       <option value="QUARTERLY">Quarterly</option>
                       <option value="MONTHLY">Monthly</option>

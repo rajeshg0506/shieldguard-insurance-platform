@@ -132,8 +132,7 @@ GUI steps (alternative):
 2. Supply environment variables via an untracked `.env` next to `docker-compose.yml` (`POSTGRES_SUPERUSER_PASSWORD`, `MIGRATION_DB_PASSWORD`, `APP_DB_PASSWORD`, `PUBLIC_BASE_URL`, `CORS_ORIGIN`, `JWT_SECRET`, `KYC_HMAC_KEY`, `DATA_ENCRYPTION_KEY`).
 3. Start stack: `docker compose up --build -d`
    - `postgres` initializes `sg_migrator` (owner) and `sg_app` (non-owner, non-superuser, no `CREATEDB`/`CREATEROLE`).
-   - `migrator` (one-shot, **only** image with Prisma CLI) runs `prisma migrate deploy` and exits `0`. Afterwards, revoke write mutation privileges on `AuditLog` from `sg_app` as defense-in-depth alongside the `trg_audit_log_immutable` trigger:
-     `psql -U postgres -d insurance_management -c 'REVOKE UPDATE, DELETE ON "AuditLog" FROM sg_app;'`
+   - `migrator` (one-shot, **only** image with Prisma CLI) runs `prisma migrate deploy` AND automatically executes `scripts/apply-app-grants.js` (plus guarded migration `20261228210000_revoke_auditlog_app_role`) to revoke `CREATE` on `public` and `UPDATE, DELETE, TRUNCATE` on `"AuditLog"` from `sg_app`.
    - `backend` (`USER node`, no dev deps, no Prisma CLI) starts with `TRUST_PROXY=1`, `SESSION_COOKIE_SECURE=true`, persistent `private_uploads` volume, HTTP timeouts (`requestTimeout=30s`), and graceful shutdown. Verify `pg_dump --version` in the built runtime image matches PostgreSQL 18 on your Docker host.
    - `scheduler` runs `src/jobs/runner.js --loop` with PostgreSQL advisory locking (`pg_try_advisory_lock`) covering expired policies, overdue payments, schedules/reminders, grievance SLA escalation, and daily reconciliation.
    - `proxy` terminates HTTPS (TLS 1.2/1.3) with gzip compression and forwards `X-Forwarded-Proto`/`X-Forwarded-For`.
@@ -142,6 +141,18 @@ GUI steps (alternative):
 - `MAIL_PROVIDER=disabled` (default safe mode; never logs tokens or raw email).
 - `MAIL_PROVIDER=http` enables HTML+text transactional delivery via provider REST API (`MAIL_API_URL`, `MAIL_API_KEY`, `MAIL_FROM`) with 8s timeout and 2 attempts.
 
-## Health Probes
+## Health Probes & Metrics
 - Liveness: `GET /api/health/live`
 - Readiness (pings PostgreSQL): `GET /api/health/ready`
+- Metrics: `GET /api/metrics` (JSON default; `?format=prometheus` or `Accept: text/plain` for Prometheus exposition format). Protected by `Authorization: Bearer <METRICS_TOKEN>` (timing-safe match) or authenticated `ADMIN` (`audit:read`).
+  Tracks: `sg_http_requests_total`, `sg_http_errors_4xx_total`, `sg_http_errors_5xx_total`, `sg_http_request_duration_ms` (`p50`/`p95`/`p99`), `sg_payment_failures_total`, `sg_job_failures_total`.
+
+### Recommended Alert Rules (Prometheus / Alertmanager)
+| Alert Name | Condition | Window | Severity | Response |
+| --- | --- | --- | --- | --- |
+| High 5xx Error Rate | `rate(sg_http_errors_5xx_total[5m]) / rate(sg_http_requests_total[5m]) > 0.02` | `5m` | Critical | Inspect structured logs by `requestId`, check DB readiness & recent deploy |
+| Elevated API Latency | `sg_http_request_duration_ms{quantile="0.95"} > 1000` | `10m` | Warning | Inspect slow PG queries (`pg_stat_activity`), connection pool saturation, login CPU (bcrypt cost 12) |
+| Payment Failure Spike | `increase(sg_payment_failures_total[15m]) >= 5` | `15m` | Critical | Check Razorpay gateway status, webhook secret mismatch, or replay/forgery probe |
+| Scheduled Job Failure | `increase(sg_job_failures_total[1h]) >= 1` | `1h` | Warning | Check `scheduler` container logs, DB advisory lock state, and mail provider status |
+| Service Unready | `/api/health/ready` returns non-200 | `2m` | Critical | Check PostgreSQL container/disk/credentials; restart service only after root cause |
+| Lockout / 401 Spike | Sudden spike in `401` or `ACCOUNT_LOCKED` audit events | `10m` | Warning | Inspect client IP distribution; confirm fail-closed PG rate limiter is active |

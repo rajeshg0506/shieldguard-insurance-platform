@@ -7,26 +7,26 @@
   --bg-subtle: #f8fafc;
 
   --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
+  --text-secondary: #334155;
+  --text-muted: #526071;
   --text-on-dark: #f8fafc;
   --text-on-dark-muted: #94a3b8;
 
   --border: #e2e8f0;
   --border-strong: #cbd5e1;
 
-  --brand: #059669;
-  --brand-hover: #047857;
+  --brand: #047857;
+  --brand-hover: #065f46;
   --brand-light: #ecfdf5;
   --brand-bright: #10b981;
 
-  --info: #2563eb;
+  --info: #1d4ed8;
   --info-bg: #eff6ff;
-  --warn: #d97706;
+  --warn: #b45309;
   --warn-bg: #fffbeb;
-  --danger: #e11d48;
+  --danger: #be123c;
   --danger-bg: #fff1f2;
-  --success: #059669;
+  --success: #065f46;
   --success-bg: #ecfdf5;
 
   --radius-sm: 6px;
@@ -265,7 +265,7 @@ textarea {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: #64748b;
+  color: #94a3b8;
   padding: 12px 12px 6px;
   font-weight: 600;
 }
@@ -669,7 +669,7 @@ tbody tr:hover {
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: #be123c;
+  background: #9f1239;
 }
 
 .btn-ghost {

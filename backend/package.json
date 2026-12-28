@@ -10,6 +10,8 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate deploy",
     "job:status-sync": "node src/jobs/statusSync.js",
+    "db:grants": "node scripts/apply-app-grants.js",
+    "security:secret-scan": "node scripts/secret-scan.js",
     "test:users": "node scripts/create-test-users.js",
     "seed": "node prisma/seed.js"
   },
@@ -31,10 +33,10 @@
     "multer": "^2.2.0",
     "pdfkit": "^0.19.1",
     "pg": "^8.22.0",
-    "prisma": "^7.9.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "nodemon": "^3.1.14"
+    "nodemon": "^3.1.14",
+    "prisma": "^7.9.0"
   }
 }

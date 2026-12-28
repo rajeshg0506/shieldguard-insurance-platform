@@ -1,0 +1,199 @@
+name: CI Quality Gates
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+  POSTGRES_TEST_PASSWORD: ci_ephemeral_pg_password_not_for_prod
+
+jobs:
+  lint-test-audit-build:
+    name: Install, Lint, Unit/PG Tests, Audit, Drift & Build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_ephemeral_pg_password_not_for_prod
+          POSTGRES_DB: insurance_management_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Install backend & frontend dependencies
+        run: |
+          npm --prefix backend ci
+          npm --prefix frontend ci
+
+      - name: Secret scan on tracked files
+        run: node backend/scripts/secret-scan.js
+
+      - name: Runtime dependency audit
+        run: |
+          npm --prefix frontend audit --omit=dev --audit-level=high
+          # prisma@7 CLI is pulled as an optional peer of @prisma/client@7 and has 4 transitive high advisories
+          # (effect, mysql2 — unused on PostgreSQL); clearing them requires breaking prisma@8.0.1.
+          # Fail CI on any critical runtime advisory in backend and report full runtime audit output.
+          npm --prefix backend audit --omit=dev --audit-level=critical
+
+      - name: Frontend lint
+        run: npm --prefix frontend run lint
+
+      - name: Frontend production build
+        run: npm --prefix frontend run build
+
+      - name: Generate Prisma client
+        working-directory: backend
+        run: npx prisma generate
+
+      - name: Backend unit tests (mocked)
+        working-directory: backend
+        run: npm test
+
+      - name: Apply migrations and check zero schema drift
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_TEST_PASSWORD }}@127.0.0.1:5432/insurance_management_ci_test?schema=public
+        run: |
+          npx prisma migrate deploy
+          npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+
+      - name: Run all real-PostgreSQL integration & security suites
+        working-directory: backend
+        env:
+          PGPASSWORD: ${{ env.POSTGRES_TEST_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for suite in \
+            postgres.integration.test.js \
+            phase2.postgres.test.js \
+            phase3.postgres.test.js \
+            phase4a.postgres.test.js \
+            phase4b.postgres.test.js \
+            phase4c1.postgres.test.js \
+            phase4c2.postgres.test.js \
+            phase5a.postgres.test.js \
+            phase5b.postgres.test.js \
+            phase6a.postgres.test.js \
+            phase6b.postgres.test.js
+          do
+            DB_NAME="sg_ci_${suite//[^a-zA-Z0-9]/_}_test"
+            psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${DB_NAME}\";"
+            psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${DB_NAME}\";"
+            DB_URL="postgresql://postgres:${PGPASSWORD}@127.0.0.1:5432/${DB_NAME}?schema=public"
+            DATABASE_URL="${DB_URL}" npx prisma migrate deploy
+            TEST_DATABASE_URL="${DB_URL}" DATABASE_URL="${DB_URL}" node --test "test/${suite}"
+            psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DB_NAME}' AND pid <> pg_backend_pid();"
+            psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${DB_NAME}\";"
+          done
+
+  docker-compose-smoke:
+    name: Docker Build, Compose Config & Composed Smoke Test
+    runs-on: ubuntu-latest
+    needs: lint-test-audit-build
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate ephemeral CI secrets and self-signed TLS certs
+        run: |
+          mkdir -p /tmp/sg-certs
+          openssl req -x509 -nodes -newkey rsa:2048 -days 1 \
+            -keyout /tmp/sg-certs/tls.key -out /tmp/sg-certs/tls.crt \
+            -subj "/CN=localhost"
+          chmod 644 /tmp/sg-certs/tls.crt /tmp/sg-certs/tls.key
+
+          cat > .env.ci <<EOF
+          POSTGRES_DB=insurance_management
+          POSTGRES_SUPERUSER=postgres
+          POSTGRES_SUPERUSER_PASSWORD=$(openssl rand -hex 24)
+          MIGRATION_DB_USER=sg_migrator
+          MIGRATION_DB_PASSWORD=$(openssl rand -hex 24)
+          APP_DB_USER=sg_app
+          APP_DB_PASSWORD=$(openssl rand -hex 24)
+          PUBLIC_BASE_URL=https://localhost
+          CORS_ORIGIN=https://localhost
+          JWT_SECRET=$(openssl rand -hex 48)
+          KYC_HMAC_KEY=$(openssl rand -hex 32)
+          DATA_ENCRYPTION_KEY=$(openssl rand -hex 32)
+          METRICS_TOKEN=$(openssl rand -hex 24)
+          ALLOW_INDEXING=false
+          MAIL_PROVIDER=disabled
+          TLS_CERTS_DIR=/tmp/sg-certs
+          HTTP_PORT=8080
+          HTTPS_PORT=8443
+          EOF
+
+      - name: Validate docker-compose configuration
+        run: docker compose --env-file .env.ci config --quiet
+
+      - name: Build migrator, backend runtime, and frontend images
+        run: |
+          docker build --target migrator -t shieldguard-migrator:ci ./backend
+          docker build --target runtime -t shieldguard-backend:ci ./backend
+          docker build --target runtime -t shieldguard-frontend:ci ./frontend
+
+      - name: Verify pg_dump version matches PostgreSQL 18 inside runtime image
+        run: docker run --rm shieldguard-backend:ci pg_dump --version
+
+      - name: Boot composed stack and run health + privilege smoke tests
+        run: |
+          set -euo pipefail
+          docker compose --env-file .env.ci up --build -d
+          for i in $(seq 1 30); do
+            if curl -skf https://127.0.0.1:8443/api/health/ready | grep -q '"status":"ready"'; then
+              break
+            fi
+            sleep 2
+          done
+
+          curl -skf https://127.0.0.1:8443/api/health/live | grep -q '"status":"ok"'
+          curl -skf https://127.0.0.1:8443/api/health/ready | grep -q '"status":"ready"'
+          curl -skf https://127.0.0.1:8443/ | grep -qi "ShieldGuard"
+          curl -sk -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/api/metrics | grep -q '^401$'
+
+          # Confirm automated REVOKE stripped UPDATE/DELETE on AuditLog from sg_app
+          APP_PW=$(grep '^APP_DB_PASSWORD=' .env.ci | cut -d= -f2)
+          docker compose --env-file .env.ci exec -T postgres env PGPASSWORD="$APP_PW" \
+            psql -U sg_app -d insurance_management -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM \"AuditLog\";"
+          if docker compose --env-file .env.ci exec -T postgres env PGPASSWORD="$APP_PW" \
+            psql -U sg_app -d insurance_management -v ON_ERROR_STOP=1 -c "DELETE FROM \"AuditLog\";"; then
+            echo "ERROR: sg_app was allowed to DELETE from AuditLog!"
+            exit 1
+          fi
+
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose --env-file .env.ci logs --no-color
+
+      - name: Tear down composed stack and remove ephemeral secrets
+        if: always()
+        run: |
+          docker compose --env-file .env.ci down -v --remove-orphans || true
+          rm -rf .env.ci /tmp/sg-certs

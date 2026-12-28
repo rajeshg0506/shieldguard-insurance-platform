@@ -3,9 +3,14 @@ import { api } from "../api/client";
 
 const AuthContext = createContext(null);
 
+function hasSessionHintCookie() {
+  if (typeof document === "undefined") return false;
+  return /(?:^|;\s*)sg_csrf=/.test(document.cookie || "");
+}
+
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => hasSessionHintCookie());
 
   const logout = useCallback(async (callServer = true) => {
     if (callServer) {
@@ -39,6 +44,9 @@ export function AuthProvider({ children }) {
   }, []);
 
   useEffect(() => {
+    if (!hasSessionHintCookie()) {
+      return undefined;
+    }
     let cancelled = false;
     api
       .get("/auth/me", undefined, { skipAuthRedirect: true })

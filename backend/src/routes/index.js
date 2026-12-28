@@ -1,5 +1,9 @@
 const express = require("express");
+const crypto = require("crypto");
 const { checkDatabaseHealth } = require("../config/database");
+const { authenticate } = require("../middleware/auth.middleware");
+const { requirePermission } = require("../auth/permissions");
+const metrics = require("../utils/metrics");
 
 const authRoutes = require("./auth.routes");
 const customerRoutes = require("./customer.routes");
@@ -71,6 +75,34 @@ router.get("/health", async (_req, res) => {
     uptimeSeconds: Math.round(process.uptime()),
     timestamp: new Date().toISOString(),
   });
+});
+
+function authorizeMetrics(req, res, next) {
+  const expected = String(process.env.METRICS_TOKEN || "").trim();
+  const auth = req.headers.authorization || "";
+  if (expected && auth.startsWith("Bearer ")) {
+    const supplied = auth.slice(7).trim();
+    const a = Buffer.from(supplied, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return next();
+    }
+  }
+  return authenticate(req, res, (err) => {
+    if (err) return next(err);
+    return requirePermission("audit:read")(req, res, next);
+  });
+}
+
+router.get("/metrics", authorizeMetrics, (req, res) => {
+  const wantsProm =
+    req.query.format === "prometheus" ||
+    String(req.get("accept") || "").includes("text/plain");
+  if (wantsProm) {
+    res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+    return res.send(metrics.toPrometheus());
+  }
+  return res.json({ success: true, data: metrics.getSnapshot() });
 });
 
 router.use("/auth", authRoutes);

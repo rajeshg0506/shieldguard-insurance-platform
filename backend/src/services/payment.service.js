@@ -20,6 +20,7 @@ const {
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { lockPaymentAttemptRow, lockPolicyRow, lockScheduleRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
+const { recordPaymentFailure } = require("../utils/metrics");
 const { createNotification } = require("./notification.service");
 const { getConfigNumber } = require("./config.service");
 const razorpayService = require("./razorpay.service");
@@ -726,6 +727,7 @@ async function createRazorpayOrder(actor, data, context = {}) {
       },
     });
   } catch (err) {
+    recordPaymentFailure();
     // Release openScheduleId cleanly so a gateway outage never blocks retries.
     await prisma.paymentAttempt.update({
       where: { id: prepared.attempt.id },
@@ -777,6 +779,7 @@ async function verifyRazorpayCallback(actor, data, context = {}) {
     data.razorpaySignature
   );
   if (!valid) {
+    recordPaymentFailure();
     throw new UnauthorizedError("Invalid Razorpay payment signature", "INVALID_PAYMENT_SIGNATURE");
   }
 
@@ -854,6 +857,7 @@ function setBeforeWebhookCommitHookForTesting(fn) {
 async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context = {}) {
   const sigValid = razorpayService.verifyWebhookSignature(rawBodyBuffer, signature);
   if (!sigValid) {
+    recordPaymentFailure();
     throw new UnauthorizedError("Invalid webhook signature", "INVALID_WEBHOOK_SIGNATURE");
   }
 

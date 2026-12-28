@@ -12,6 +12,7 @@ const { createApiLimiter, createWebhookLimiter, createPublicQuoteLimiter } = req
 const { notFoundHandler, errorHandler } = require("./middleware/error.middleware");
 const webhookController = require("./controllers/webhook.controller");
 const { buildSitemapXml, getPublicSeoSettings } = require("./routes/public.routes");
+const { recordHttpRequest } = require("./utils/metrics");
 
 function preValidateRazorpayWebhook(req, res, next) {
   const sig = req.get("x-razorpay-signature") || "";
@@ -96,21 +97,25 @@ function createApp() {
     })
   );
 
-  if (process.env.NODE_ENV !== "test") {
-    app.use((req, res, next) => {
-      const start = Date.now();
-      res.on("finish", () => {
+  app.use((req, res, next) => {
+    const start = Date.now();
+    res.on("finish", () => {
+      const durationMs = Date.now() - start;
+      if (req.originalUrl.startsWith("/api")) {
+        recordHttpRequest({ statusCode: res.statusCode, durationMs });
+      }
+      if (process.env.NODE_ENV !== "test") {
         require("./utils/logger").info("HTTP request", {
           requestId: req.id || null,
           method: req.method,
           path: req.originalUrl.split("?")[0],
           status: res.statusCode,
-          durationMs: Date.now() - start,
+          durationMs,
         });
-      });
-      next();
+      }
     });
-  }
+    next();
+  });
 
   // Mount Razorpay webhook strictly BEFORE express.json() so HMAC verifies the untouched raw body.
   app.post(

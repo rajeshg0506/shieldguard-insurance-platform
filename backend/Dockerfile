@@ -12,8 +12,9 @@ RUN npx prisma generate
 # ---- Stage 2: migrator (ONE-SHOT migration container ONLY — contains Prisma CLI) ----
 FROM build-deps AS migrator
 WORKDIR /app
+COPY --chown=node:node scripts/apply-app-grants.js ./scripts/apply-app-grants.js
 USER node
-CMD ["npx", "prisma", "migrate", "deploy"]
+CMD ["sh", "-c", "npx prisma migrate deploy && node scripts/apply-app-grants.js"]
 
 # ---- Stage 3: prod-deps (strictly production dependencies, NO devDependencies, NO Prisma CLI) ----
 FROM node:22-alpine AS prod-deps
