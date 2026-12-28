@@ -24,6 +24,10 @@ export default function PaymentsPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [schedules, setSchedules] = useState([]);
   const [schedulesLoading, setSchedulesLoading] = useState(false);
+  const [bankConfirming, setBankConfirming] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("code") === "ORDER_EXPIRED" || params.get("status") === "confirming";
+  });
   const [form, setForm] = useState({
     policyId: "",
     scheduleId: "",
@@ -138,8 +142,13 @@ export default function PaymentsPage() {
       setCreateOpen(false);
       setForm({ policyId: "", scheduleId: "", paymentMethod: "BANK_TRANSFER", notes: "" });
       loadPayments();
-    } catch (err) {
-      showToast(err.message, "error");
+      } catch (err) {
+      if (err?.code === "ORDER_EXPIRED") {
+        setBankConfirming(true);
+        showToast("Payment received by the bank is being confirmed. Check status on this page shortly.", "info");
+      } else {
+        showToast(err.message, "error");
+      }
     } finally {
       setSaving(false);
     }
@@ -170,8 +179,13 @@ export default function PaymentsPage() {
         notes: "",
       });
       loadPayments();
-    } catch (err) {
-      showToast(err.message, "error");
+      } catch (err) {
+      if (err?.code === "ORDER_EXPIRED") {
+        setBankConfirming(true);
+        showToast("Payment received by the bank is being confirmed. Check status on this page shortly.", "info");
+      } else {
+        showToast(err.message, "error");
+      }
     } finally {
       setSaving(false);
     }
@@ -189,8 +203,13 @@ export default function PaymentsPage() {
       setVerifyTarget(null);
       setVerifyNotes("");
       loadPayments();
-    } catch (err) {
-      showToast(err.message, "error");
+      } catch (err) {
+      if (err?.code === "ORDER_EXPIRED") {
+        setBankConfirming(true);
+        showToast("Payment received by the bank is being confirmed. Check status on this page shortly.", "info");
+      } else {
+        showToast(err.message, "error");
+      }
     } finally {
       setSaving(false);
     }
@@ -210,8 +229,13 @@ export default function PaymentsPage() {
       setRefundTarget(null);
       setRefundForm({ amount: "", refundRef: "", notes: "" });
       loadPayments();
-    } catch (err) {
-      showToast(err.message, "error");
+      } catch (err) {
+      if (err?.code === "ORDER_EXPIRED") {
+        setBankConfirming(true);
+        showToast("Payment received by the bank is being confirmed. Check status on this page shortly.", "info");
+      } else {
+        showToast(err.message, "error");
+      }
     } finally {
       setSaving(false);
     }
@@ -278,6 +302,25 @@ export default function PaymentsPage() {
           )}
         </div>
       </div>
+
+      {bankConfirming && (
+        <div className="alert-banner" role="status" style={{ marginBottom: 14 }}>
+          <span>
+            <strong>Payment received by the bank is being confirmed.</strong>{" "}
+            <a
+              href="/payments"
+              onClick={(e) => {
+                e.preventDefault();
+                setBankConfirming(false);
+                loadPayments();
+              }}
+              style={{ textDecoration: "underline", fontWeight: 600 }}
+            >
+              Check payment status
+            </a>
+          </span>
+        </div>
+      )}
 
       <div className="alert-banner">
         <span>

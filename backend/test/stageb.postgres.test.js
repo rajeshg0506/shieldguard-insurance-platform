@@ -490,17 +490,27 @@ describe("Stage B: Payment correctness, webhook recovery, refund accumulation, c
     });
     const dry = await cleanupLegacyPayments({ apply: false }, prisma);
     assert.ok(dry.legacyIds.includes(leg.id));
-    assert.equal(dry.deletedCount, 0);
+    assert.equal(dry.voidedCount, 0);
 
     await assert.rejects(() => cleanupLegacyPayments({ apply: true, backupFile: null }, prisma), /backup-file/i);
     const tmpBackup = path.join(os.tmpdir(), `sg-sb-bk-${Date.now()}.dump`);
     fs.writeFileSync(tmpBackup, "dummy-verified-backup");
     try {
-      const applied = await cleanupLegacyPayments({ apply: true, backupFile: tmpBackup }, prisma);
-      assert.ok(applied.deletedCount >= 1);
+      const applied = await cleanupLegacyPayments({ apply: true, backupFile: tmpBackup, reason: "Legacy test void" }, prisma);
+      assert.ok(applied.voidedCount >= 1);
     } finally {
       fs.unlinkSync(tmpBackup);
     }
+
+    // Row must STILL exist as VOID (never deleted), with voidReason + voidedAt, and excluded from default list
+    const voidedRow = await prisma.premiumPayment.findUnique({ where: { id: leg.id } });
+    assert.ok(voidedRow, "Payment row must never be deleted");
+    assert.equal(voidedRow.paymentStatus, "VOID");
+    assert.equal(voidedRow.voidReason, "Legacy test void");
+    assert.ok(voidedRow.voidedAt);
+    const listRes = await apiJson("/api/payments?limit=100", { token: fin1Tok });
+    assert.equal(listRes.status, 200);
+    assert.equal((listRes.json.data?.items || []).some((p) => p.id === leg.id), false);
 
     // Legacy demo password audit/reset script
     const synthOldPw = ["Legacy", "Demo", "Pw!", "99"].join("");
@@ -523,5 +533,198 @@ describe("Stage B: Payment correctness, webhook recovery, refund accumulation, c
     assert.equal(await bcrypt.compare(synthOldPw, afterVictim.password), false);
     const openSessions = await prisma.session.count({ where: { userId: victim.id, revokedAt: null } });
     assert.equal(openSessions, 0);
+  });
+
+  it("Follow-up #2: enforces mustResetPassword across API routes and supports two-ADMIN temporary password", async () => {
+    const bcrypt = require("bcrypt");
+    const { issueAccessToken } = require("../src/utils/session");
+    const hash = await bcrypt.hash("StrongAdmin2Pass#99!", 4);
+    const adm1 = await prisma.user.create({
+      data: { name: "SB Adm1", email: "sb-adm1@test.local", password: hash, role: "ADMIN", isActive: true, totpEnabled: true, passwordVersion: 1 },
+    });
+    const adm2 = await prisma.user.create({
+      data: { name: "SB Adm2", email: "sb-adm2@test.local", password: hash, role: "ADMIN", isActive: true, totpEnabled: true, passwordVersion: 1 },
+    });
+    const target = await prisma.user.create({
+      data: { name: "SB Reset Target", email: "sb-reset@test.local", password: hash, role: "CUSTOMER", isActive: true, passwordVersion: 1 },
+    });
+    const adm1Tok = issueAccessToken(adm1, { mfa: true });
+    const adm2Tok = issueAccessToken(adm2, { mfa: true });
+
+    // Admin 1 requests temp password
+    const reqRes = await apiJson(`/api/admin/users/${target.id}/temp-password/request`, {
+      method: "POST",
+      token: adm1Tok,
+      body: { reason: "User locked out without email" },
+    });
+    assert.equal(reqRes.status, 201);
+
+    // Admin 1 CANNOT self-approve
+    assert.equal(
+      (await apiJson(`/api/admin/users/${target.id}/temp-password/approve`, { method: "POST", token: adm1Tok })).status,
+      403
+    );
+
+    // Admin 2 approves -> returns one-time temporary password & sets mustResetPassword
+    const appRes = await apiJson(`/api/admin/users/${target.id}/temp-password/approve`, { method: "POST", token: adm2Tok });
+    assert.equal(appRes.status, 200);
+    const tempPw = appRes.json.data.temporaryPassword;
+    assert.ok(tempPw && tempPw.length >= 14);
+
+    // Login with temp password works, but app routes return 403 PASSWORD_RESET_REQUIRED
+    const loginRes = await apiJson("/api/auth/login", {
+      method: "POST",
+      body: { email: target.email, password: tempPw },
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(loginRes.json.data.user.mustResetPassword, true);
+
+    const updatedTarget = await prisma.user.findUnique({ where: { id: target.id } });
+    const restrictedTok = issueAccessToken(updatedTarget);
+    const blocked = await apiJson("/api/policies", { token: restrictedTok });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.json.code, "PASSWORD_RESET_REQUIRED");
+
+    // Changing password clears mustResetPassword and unlocks app access
+    const chg = await apiJson("/api/auth/change-password", {
+      method: "POST",
+      token: restrictedTok,
+      body: { currentPassword: tempPw, newPassword: "BrandNewUserPass#2026!" },
+    });
+    assert.equal(chg.status, 200);
+    const afterChange = await prisma.user.findUnique({ where: { id: target.id } });
+    assert.equal(afterChange.mustResetPassword, false);
+  });
+
+  it("Follow-up #4: triple race (webhook + client callback + offline verify) produces 1 receipt, 1 commission & activates once", async () => {
+    const razorpayService = require("../src/services/razorpay.service");
+    const { policy, schedule } = await createPendingPolicyWithSchedule("RACE3", "10000.00");
+    const proofDoc = await prisma.document.create({
+      data: {
+        customerId: cust.id,
+        policyId: policy.id,
+        fileName: "race-proof.pdf",
+        storedName: `race-${Date.now()}.pdf`,
+        filePath: "private/race.pdf",
+        mimeType: "application/pdf",
+        fileSize: 1024,
+        category: "PAYMENT",
+      },
+    });
+    const ord = await apiJson("/api/payments/razorpay/order", {
+      method: "POST",
+      token: custTok,
+      body: { scheduleId: schedule.id },
+    });
+    assert.equal(ord.status, 201);
+    const offline = await apiJson("/api/payments/offline", {
+      method: "POST",
+      token: fin1Tok,
+      body: {
+        policyId: policy.id,
+        scheduleId: schedule.id,
+        paymentMethod: "BANK_TRANSFER",
+        transactionRef: "UTR-RACE3-001",
+        proofDocumentId: proofDoc.id,
+      },
+    });
+    assert.equal(offline.status, 201);
+
+    const cbSig = razorpayService.computeCheckoutSignature(
+      ord.json.data.razorpayOrderId,
+      "pay_race3_001",
+      process.env.RAZORPAY_KEY_SECRET
+    );
+    await Promise.all([
+      sendWebhook({
+        event: "payment.captured",
+        payload: { payment: { entity: { id: "pay_race3_001", order_id: ord.json.data.razorpayOrderId, amount: 1000000, currency: "INR" } } },
+      }, "evt_sb_race3_wh"),
+      apiJson("/api/payments/razorpay/verify", {
+        method: "POST",
+        token: custTok,
+        body: { razorpayOrderId: ord.json.data.razorpayOrderId, razorpayPaymentId: "pay_race3_001", razorpaySignature: cbSig },
+      }),
+      apiJson(`/api/payments/${offline.json.data.id}/verify-offline`, {
+        method: "POST",
+        token: fin2Tok,
+        body: { notes: "Concurrent offline verify" },
+      }),
+    ]);
+
+    const paidReceipts = await prisma.premiumPayment.count({ where: { policyId: policy.id, paymentStatus: "PAID" } });
+    const commissions = await prisma.commission.count({ where: { policyId: policy.id } });
+    const polAfter = await prisma.policy.findUnique({ where: { id: policy.id } });
+    assert.equal(paidReceipts, 1);
+    assert.equal(commissions, 1);
+    assert.equal(polAfter.status, "ACTIVE");
+  });
+
+  it("Follow-up #5: underwriter-initiated cancel inside free-look for NON_DISCLOSURE requires 2nd UW & Finance refund", async () => {
+    const bcrypt = require("bcrypt");
+    const { issueAccessToken } = require("../src/utils/session");
+    const hash = await bcrypt.hash("StrongUW2Pass#99!", 4);
+    const uw2 = await prisma.user.create({
+      data: { name: "SB UW2", email: "sb-uw2@test.local", password: hash, role: "UNDERWRITER", isActive: true, totpEnabled: true, passwordVersion: 1 },
+    });
+    const uw2Tok = issueAccessToken(uw2, { mfa: true });
+
+    const { policy, schedule } = await createPendingPolicyWithSchedule("UWCNX", "10000.00");
+    await prisma.paymentAttempt.create({
+      data: {
+        attemptNumber: `ATT-SB-UWCNX-${Date.now()}`,
+        policyId: policy.id,
+        scheduleId: schedule.id,
+        openScheduleId: schedule.id,
+        status: "PENDING",
+        amount: "10000.00",
+        currency: "INR",
+        razorpayOrderId: "order_sb_uwcnx",
+        receiptRef: "RCP-SB-UWCNX",
+        expiresAt: new Date(Date.now() + 3600_000),
+      },
+    });
+    await sendWebhook({
+      event: "payment.captured",
+      payload: { payment: { entity: { id: "pay_sb_uwcnx", order_id: "order_sb_uwcnx", amount: 1000000, currency: "INR" } } },
+    }, "evt_sb_uwcnx_cap");
+
+    const req = await apiJson(`/api/policies/${policy.id}/underwriter-cancel`, {
+      method: "POST",
+      token: uw1Tok,
+      body: { cancellationType: "NON_DISCLOSURE", reason: "Material medical history omitted on proposal" },
+    });
+    assert.equal(req.status, 201);
+    const cancelId = req.json.data.id;
+
+    // UW #1 cannot self-approve
+    assert.equal(
+      (await apiJson(`/api/cancellations/${cancelId}/review`, {
+        method: "PATCH",
+        token: uw1Tok,
+        body: { status: "APPROVED_PENDING_PAYOUT", reviewNotes: "Self" },
+      })).status,
+      403
+    );
+
+    // UW #2 approves -> policy cancelled, commission HELD
+    const rev = await apiJson(`/api/cancellations/${cancelId}/review`, {
+      method: "PATCH",
+      token: uw2Tok,
+      body: { status: "APPROVED_PENDING_PAYOUT", reviewNotes: "Confirmed non-disclosure" },
+    });
+    assert.equal(rev.status, 200);
+    const commHeld = await prisma.commission.findFirst({ where: { policyId: policy.id } });
+    assert.equal(commHeld.status, "HELD");
+
+    // Finance pays refund -> commission REVERSED
+    const paid = await apiJson(`/api/cancellations/${cancelId}/payout`, {
+      method: "POST",
+      token: fin1Tok,
+      body: { payoutRef: "UTR-UWCNX-001" },
+    });
+    assert.equal(paid.status, 200);
+    const commAfter = await prisma.commission.findUnique({ where: { id: commHeld.id } });
+    assert.equal(commAfter.status, "REVERSED");
   });
 });

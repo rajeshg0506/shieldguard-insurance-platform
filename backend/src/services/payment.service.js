@@ -195,7 +195,8 @@ function buildPaymentWhere(user, query = {}) {
   }
 
   if (query.policyId) where.policyId = Number(query.policyId);
-  if (query.paymentStatus) where.paymentStatus = query.paymentStatus;
+  // Exclude VOID legacy payments from default lists and totals unless explicitly filtered.
+  where.paymentStatus = query.paymentStatus ? query.paymentStatus : { not: "VOID" };
   if (query.paymentMethod) where.paymentMethod = query.paymentMethod;
   if (query.search) {
     where.OR = [
@@ -301,6 +302,7 @@ async function createPayment(actor, data, context = {}) {
     const billingPeriod = schedule.billingPeriod;
     const existingForPeriod = await tx.premiumPayment.findFirst({
       where: {
+        paymentStatus: { not: "VOID" },
         OR: [
           { scheduleId: schedule.id },
           { policyId: policy.id, billingPeriod },
@@ -467,6 +469,7 @@ async function settleVerifiedSchedulePayment(tx, opts) {
   if (!paymentRowId) {
     const colliding = await tx.premiumPayment.findFirst({
       where: {
+        paymentStatus: { not: "VOID" },
         OR: [
           { scheduleId: schedule.id },
           { policyId: policy.id, billingPeriod: schedule.billingPeriod },

@@ -10,6 +10,13 @@ const ENROLL_ONLY_ALLOWED_PATHS = new Set([
   "/api/auth/logout-all",
 ]);
 
+const PASSWORD_RESET_ALLOWED_PATHS = new Set([
+  "/api/auth/change-password",
+  "/api/auth/me",
+  "/api/auth/logout",
+  "/api/auth/logout-all",
+]);
+
 function normalizePath(req) {
   return String(req.originalUrl || req.url || "").split("?")[0].replace(/\/+$/, "") || "/";
 }
@@ -43,6 +50,7 @@ async function authenticate(req, _res, next) {
         isActive: true,
         passwordVersion: true,
         totpEnabled: true,
+        mustResetPassword: true,
         customer: {
           select: {
             id: true,
@@ -99,11 +107,22 @@ async function authenticate(req, _res, next) {
       throw new UnauthorizedError("MFA verification required", "MFA_REQUIRED");
     }
 
+    if (user.mustResetPassword) {
+      const reqPath = normalizePath(req);
+      if (!PASSWORD_RESET_ALLOWED_PATHS.has(reqPath)) {
+        throw new ForbiddenError(
+          "You must change your password before accessing this resource.",
+          "PASSWORD_RESET_REQUIRED"
+        );
+      }
+    }
+
     req.user = {
       id: user.id,
       name: user.name,
       email: user.email,
       role: user.role,
+      mustResetPassword: Boolean(user.mustResetPassword),
       customerId: user.customer?.id || null,
     };
 

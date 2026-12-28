@@ -1,7 +1,7 @@
 const { z } = require("zod");
 const { paginationQuerySchema, positiveMoneySchema } = require("./common.validator");
 
-const paymentStatusEnum = z.enum(["PAID", "PENDING", "OVERDUE"]);
+const paymentStatusEnum = z.enum(["PAID", "PENDING", "OVERDUE", "VOID"]);
 const paymentMethodEnum = z.enum(["CARD", "BANK_TRANSFER", "UPI", "CASH", "CHECK"]);
 
 const billingPeriodSchema = z

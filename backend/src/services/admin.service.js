@@ -5,8 +5,10 @@ const { getEnv } = require("../config/env");
 const {
   BadRequestError,
   ConflictError,
+  ForbiddenError,
   NotFoundError,
 } = require("../utils/errors");
+const { assertNotSelfApproval } = require("../auth/permissions");
 const { bumpPasswordVersion } = require("../utils/session");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { MAX_PASSWORD_BYTES } = require("../validators/auth.validator");
@@ -405,12 +407,111 @@ async function unlockUser(actor, userId, context = {}) {
   return updated;
 }
 
+async function requestTempPasswordReset(actor, targetUserId, reason, context = {}) {
+  if (actor.id === targetUserId) {
+    throw new ForbiddenError("You cannot request a temporary password for your own account");
+  }
+  const target = await prisma.user.findUnique({ where: { id: targetUserId }, select: { id: true, role: true } });
+  if (!target) throw new NotFoundError("User not found");
+
+  const existing = await prisma.tempPasswordRequest.findFirst({
+    where: { userId: targetUserId, status: "PENDING" },
+    select: { id: true },
+  });
+  if (existing) {
+    throw new ConflictError("A temporary password request is already pending for this user");
+  }
+
+  const reqRow = await prisma.$transaction(async (tx) => {
+    const created = await tx.tempPasswordRequest.create({
+      data: {
+        userId: targetUserId,
+        requestedById: actor.id,
+        status: "PENDING",
+        reason: reason || "Admin-initiated password recovery",
+      },
+      select: { id: true, userId: true, status: true, createdAt: true },
+    });
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "TEMP_PASSWORD_REQUESTED",
+        entityType: "User",
+        entityId: targetUserId,
+        metadata: { requestId: created.id, targetRole: target.role },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+    return created;
+  });
+
+  return reqRow;
+}
+
+async function approveTempPasswordReset(actor, targetUserId, context = {}) {
+  const pending = await prisma.tempPasswordRequest.findFirst({
+    where: { userId: targetUserId, status: "PENDING" },
+    orderBy: { createdAt: "desc" },
+  });
+  if (!pending) {
+    throw new NotFoundError("No pending temporary password request found for this user");
+  }
+  assertNotSelfApproval(actor.id, pending.requestedById, "a temporary password request you created");
+  if (actor.id === targetUserId) {
+    throw new ForbiddenError("You cannot approve a temporary password for your own account");
+  }
+
+  // Generate a strong random one-time temporary password (shown ONCE in response, never stored plaintext).
+  const temporaryPassword = `Sg!${crypto.randomBytes(12).toString("base64url")}9`;
+  const hashed = await bcrypt.hash(temporaryPassword, getEnv().BCRYPT_SALT_ROUNDS);
+  const now = new Date();
+
+  await prisma.$transaction(async (tx) => {
+    await tx.tempPasswordRequest.update({
+      where: { id: pending.id },
+      data: { status: "APPROVED", approvedById: actor.id, approvedAt: now },
+      select: { id: true },
+    });
+    await tx.user.update({
+      where: { id: targetUserId },
+      data: {
+        password: hashed,
+        mustResetPassword: true,
+        failedLoginAttempts: 0,
+        lockoutUntil: null,
+        passwordVersion: { increment: 1 },
+      },
+      select: { id: true },
+    });
+    await tx.session.updateMany({
+      where: { userId: targetUserId, revokedAt: null },
+      data: { revokedAt: now, revokeReason: "TEMP_PASSWORD_ISSUED" },
+    });
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "TEMP_PASSWORD_APPROVED",
+        entityType: "User",
+        entityId: targetUserId,
+        metadata: { requestId: pending.id, mustResetPassword: true },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+  });
+
+  return { userId: targetUserId, requestId: pending.id, temporaryPassword, mustResetPassword: true };
+}
+
 module.exports = {
   hashInviteToken,
   listUsers,
   setUserStatus,
   setUserRole,
   unlockUser,
+  requestTempPasswordReset,
+  approveTempPasswordReset,
   createInvitation,
   listInvitations,
   revokeInvitation,

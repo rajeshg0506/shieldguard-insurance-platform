@@ -395,10 +395,104 @@ async function payoutCancellationRefund(actor, id, data, context = {}) {
   return serializeCancellation(hydrated);
 }
 
+async function requestUnderwriterCancellation(actor, policyId, data, context = {}) {
+  const now = new Date();
+  const cType = data.cancellationType === "NON_DISCLOSURE" ? "UNDERWRITER_NON_DISCLOSURE" : "UNDERWRITER_FRAUD";
+  const createdId = await prisma.$transaction(async (tx) => {
+    await lockPolicyRow(tx, policyId);
+    const policy = await tx.policy.findUnique({
+      where: { id: policyId },
+      select: {
+        id: true,
+        policyNumber: true,
+        policyType: true,
+        status: true,
+        startDate: true,
+        issuedAt: true,
+        createdAt: true,
+        customerId: true,
+      },
+    });
+    if (!policy) throw new NotFoundError("Policy not found");
+    if (policy.status !== "ACTIVE") {
+      throw new BadRequestError(`Only ACTIVE policies can be cancelled for fraud/non-disclosure (current: ${policy.status})`);
+    }
+
+    const existingReq = await tx.cancellationRequest.findFirst({
+      where: { policyId: policy.id, status: { in: ["PENDING_REVIEW", "APPROVED_PENDING_PAYOUT"] } },
+      select: { id: true, requestNumber: true },
+    });
+    if (existingReq) {
+      throw new ConflictError(`Cancellation request ${existingReq.requestNumber} is already open for this policy`);
+    }
+
+    const [freeLookDays, rawBasis] = await Promise.all([
+      getConfigNumber("policy.freelook_days_life_health", 30, tx),
+      getConfigValue("policy.freelook_start_basis", tx),
+    ]);
+    const { basis, anchorDate, eligibleUntil } = resolveFreelookWindow(policy, freeLookDays, rawBasis);
+
+    const paidPayments = await tx.premiumPayment.findMany({
+      where: { policyId: policy.id, paymentStatus: "PAID" },
+      select: { amount: true, refundedAmount: true },
+    });
+    let paidUnits = 0n;
+    let refundedUnits = 0n;
+    for (const p of paidPayments) {
+      paidUnits += toMinorUnits(p.amount);
+      refundedUnits += toMinorUnits(p.refundedAmount || 0);
+    }
+    const refundableUnits = paidUnits > refundedUnits ? paidUnits - refundedUnits : 0n;
+
+    const created = await tx.cancellationRequest.create({
+      data: {
+        requestNumber: generateReference("CNX"),
+        policyId: policy.id,
+        requestedById: actor.id,
+        cancellationType: cType,
+        reason: data.reason,
+        anchorBasis: basis,
+        anchorDate,
+        eligibleUntil,
+        policyPremiumPaid: formatMinorUnits(paidUnits),
+        refundAmount: formatMinorUnits(refundableUnits),
+        status: "PENDING_REVIEW",
+      },
+      select: { id: true, requestNumber: true },
+    });
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "UNDERWRITER_CANCELLATION_REQUESTED",
+        entityType: "CancellationRequest",
+        entityId: created.id,
+        metadata: {
+          requestNumber: created.requestNumber,
+          policyNumber: policy.policyNumber,
+          cancellationType: cType,
+          refundAmount: formatMinorUnits(refundableUnits),
+        },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    return created.id;
+  });
+
+  const hydrated = await prisma.cancellationRequest.findUnique({
+    where: { id: createdId },
+    include: CANCELLATION_INCLUDE,
+  });
+  return serializeCancellation(hydrated);
+}
+
 module.exports = {
   resolveFreelookWindow,
   listCancellations,
   requestFreelookCancellation,
+  requestUnderwriterCancellation,
   reviewCancellation,
   payoutCancellationRefund,
 };

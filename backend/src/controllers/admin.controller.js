@@ -81,11 +81,40 @@ const updateConfig = async (req, res) => {
   res.json({ success: true, message: "Configuration updated", data });
 };
 
+const requestTempPassword = async (req, res) => {
+  const data = await adminService.requestTempPasswordReset(
+    req.user,
+    req.validated.params.id,
+    String(req.body?.reason || "").trim(),
+    { ipAddress: req.ip }
+  );
+  res.status(201).json({
+    success: true,
+    message: "Temporary password request created. A second ADMIN must approve it.",
+    data,
+  });
+};
+
+const approveTempPassword = async (req, res) => {
+  const data = await adminService.approveTempPasswordReset(
+    req.user,
+    req.validated.params.id,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Temporary password issued (shown once). User must change it on first login.",
+    data,
+  });
+};
+
 module.exports = {
   listUsers,
   setUserStatus,
   setUserRole,
   unlockUser,
+  requestTempPassword,
+  approveTempPassword,
   listInvitations,
   createInvitation,
   revokeInvitation,

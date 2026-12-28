@@ -35,9 +35,24 @@ const payout = async (req, res) => {
   res.json({ success: true, message: "Free-look refund disbursed", data });
 };
 
+const requestUnderwriterCancel = async (req, res) => {
+  const data = await cancellationService.requestUnderwriterCancellation(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.status(201).json({
+    success: true,
+    message: "Underwriter cancellation request submitted for second approval",
+    data,
+  });
+};
+
 module.exports = {
   list,
   requestFreelook,
+  requestUnderwriterCancel,
   review,
   payout,
 };

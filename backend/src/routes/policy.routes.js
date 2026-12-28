@@ -15,7 +15,7 @@ const {
   expiringQuerySchema,
 } = require("../validators/policy.validator");
 const { putNomineesSchema } = require("../validators/nominee.validator");
-const { requestFreelookSchema } = require("../validators/cancellation.validator");
+const { requestFreelookSchema, requestUnderwriterCancelSchema } = require("../validators/cancellation.validator");
 
 const router = express.Router();
 
@@ -74,6 +74,12 @@ router.post(
   requirePermission("cancellation:create"),
   validate({ params: idParamSchema, body: requestFreelookSchema }),
   cancellationController.requestFreelook
+);
+router.post(
+  "/:id/underwriter-cancel",
+  requirePermission("policy:cancel"),
+  validate({ params: idParamSchema, body: requestUnderwriterCancelSchema }),
+  cancellationController.requestUnderwriterCancel
 );
 router.get(
   "/:id/schedule",

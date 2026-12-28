@@ -146,6 +146,7 @@ enum PaymentStatus {
   PAID
   PENDING
   OVERDUE
+  VOID
 }
 
 enum PaymentMethod {
@@ -227,6 +228,10 @@ model User {
   verifiedPayments     PremiumPayment[]  @relation("PaymentVerifier")
   refundedPayments     PremiumPayment[]  @relation("PaymentRefunder")
   reconciledPayments   PremiumPayment[]  @relation("PaymentReconciler")
+  voidedPayments       PremiumPayment[]  @relation("PaymentVoider")
+  tempPwTargets        TempPasswordRequest[] @relation("TempPwTarget")
+  tempPwRequests       TempPasswordRequest[] @relation("TempPwRequester")
+  tempPwApprovals      TempPasswordRequest[] @relation("TempPwApprover")
   uploadedDocuments    Document[]        @relation("DocumentUploader")
   createdInvitations   StaffInvitation[] @relation("InvitationCreator")
   acceptedInvitation   StaffInvitation?  @relation("InvitationAcceptedUser")
@@ -730,6 +735,9 @@ model PremiumPayment {
   refundedAt      DateTime?
   reconciledById  Int?
   reconciledAt    DateTime?
+  voidReason      String?
+  voidedAt        DateTime?
+  voidedById      Int?
 
   policy          Policy            @relation(fields: [policyId], references: [id], onDelete: Restrict)
   schedule        PremiumSchedule?  @relation("PaymentScheduleLink", fields: [scheduleId], references: [id], onDelete: Restrict)
@@ -738,6 +746,7 @@ model PremiumPayment {
   verifiedBy      User?             @relation("PaymentVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
   refundedBy      User?             @relation("PaymentRefunder", fields: [refundedById], references: [id], onDelete: SetNull)
   reconciledBy    User?             @relation("PaymentReconciler", fields: [reconciledById], references: [id], onDelete: SetNull)
+  voidedBy        User?             @relation("PaymentVoider", fields: [voidedById], references: [id], onDelete: SetNull)
   proofDoc        Document?         @relation("PaymentProofDoc", fields: [proofDocumentId], references: [id], onDelete: SetNull)
   commissions     Commission[]
   refundEntries   PaymentRefund[]
@@ -819,6 +828,23 @@ model ReconciliationRun {
   mismatches  ReconciliationMismatch[]
 
   @@index([runDate])
+}
+
+model TempPasswordRequest {
+  id            Int       @id @default(autoincrement())
+  userId        Int
+  requestedById Int
+  approvedById  Int?
+  status        String    @default("PENDING")
+  reason        String?
+  createdAt     DateTime  @default(now())
+  approvedAt    DateTime?
+
+  user        User  @relation("TempPwTarget", fields: [userId], references: [id], onDelete: Restrict)
+  requestedBy User  @relation("TempPwRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  approvedBy  User? @relation("TempPwApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+
+  @@index([userId, status])
 }
 
 model PaymentRefund {

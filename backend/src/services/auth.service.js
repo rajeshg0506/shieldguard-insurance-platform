@@ -64,6 +64,7 @@ function sanitizeUser(user) {
     isActive: user.isActive,
     emailVerified: Boolean(user.emailVerified),
     totpEnabled: Boolean(user.totpEnabled),
+    mustResetPassword: Boolean(user.mustResetPassword),
     mfaRequired: user.role !== "CUSTOMER",
     lastLoginAt: user.lastLoginAt,
     createdAt: user.createdAt,
@@ -467,7 +468,7 @@ async function changePassword(userId, data, context = {}) {
   await prisma.$transaction(async (tx) => {
     await tx.user.update({
       where: { id: userId },
-      data: { password: hashedPassword, failedLoginAttempts: 0, lockoutUntil: null },
+      data: { password: hashedPassword, mustResetPassword: false, failedLoginAttempts: 0, lockoutUntil: null },
     });
     await revokeAllUserSessions(userId, "PASSWORD_CHANGED", context, tx);
 
@@ -658,7 +659,7 @@ async function confirmPasswordReset(data, context = {}) {
     const hashedPassword = await bcrypt.hash(data.newPassword, saltRounds);
     await tx.user.update({
       where: { id: rec.userId },
-      data: { password: hashedPassword, failedLoginAttempts: 0, lockoutUntil: null },
+      data: { password: hashedPassword, mustResetPassword: false, failedLoginAttempts: 0, lockoutUntil: null },
       select: { id: true },
     });
     await revokeAllUserSessions(rec.userId, "PASSWORD_RESET", context, tx);

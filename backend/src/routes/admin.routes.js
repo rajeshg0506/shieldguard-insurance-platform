@@ -43,6 +43,20 @@ router.post(
   validate({ params: idParamSchema }),
   adminController.unlockUser
 );
+router.post(
+  "/users/:id/temp-password/request",
+  adminWriteLimiter,
+  requirePermission("admin:users"),
+  validate({ params: idParamSchema }),
+  adminController.requestTempPassword
+);
+router.post(
+  "/users/:id/temp-password/approve",
+  adminWriteLimiter,
+  requirePermission("admin:users"),
+  validate({ params: idParamSchema }),
+  adminController.approveTempPassword
+);
 
 router.get(
   "/invitations",

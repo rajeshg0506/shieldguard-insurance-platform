@@ -18,6 +18,13 @@ const requestFreelookSchema = z
   })
   .strict();
 
+const requestUnderwriterCancelSchema = z
+  .object({
+    cancellationType: z.enum(["FRAUD", "NON_DISCLOSURE"]),
+    reason: z.string().trim().min(10, "Written reason (at least 10 characters) is required").max(1000),
+  })
+  .strict();
+
 const reviewCancellationSchema = z
   .object({
     status: z.enum(["APPROVED_PENDING_PAYOUT", "REJECTED"]),
@@ -44,6 +51,7 @@ const payoutCancellationSchema = z
 module.exports = {
   listCancellationsQuerySchema,
   requestFreelookSchema,
+  requestUnderwriterCancelSchema,
   reviewCancellationSchema,
   payoutCancellationSchema,
 };
