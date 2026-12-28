@@ -48,6 +48,19 @@ Generate a strong `JWT_SECRET` (64+ random characters):
 node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
 ```
 
+Verify `backend/.env` hygiene (prints PASS/FAIL only — never prints secret values):
+```bash
+cd backend && npm run env:check
+```
+
+### Safe Packaging & Secret Hygiene
+Never zip the raw project folder directly (it may contain `backend/.env`, `backups/*.dump`, `private_uploads/`, or `node_modules/`).
+See [`.zipignore`](.zipignore) and use the clean export script (uses `git archive` after running `secret-scan.js`):
+```powershell
+.\backend\scripts\export-clean-zip.ps1
+```
+Always keep the GitHub repository **Private** while any older commit history contains documentation references or test artifacts. After rotating `backend/.env`, completing `scripts/encrypt-customer-pii.js`, and confirming an encrypted backup + restore test on your real database, delete the pre-encryption `.dump` files in `backups/` (note: on SSDs with wear-leveling, standard file deletion does not guarantee physical erasure of old blocks; enable full-disk encryption such as BitLocker on the workstation).
+
 ### 2. Frontend
 ```bash
 cd frontend

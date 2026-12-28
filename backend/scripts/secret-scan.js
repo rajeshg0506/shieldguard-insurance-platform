@@ -29,9 +29,11 @@ const SECRET_PATTERNS = [
 
 const SKIP_FILES = new Set([
   "backend/scripts/secret-scan.js",
+  "backend/scripts/git-history-scan.js",
   "package-lock.json",
   "backend/package-lock.json",
   "frontend/package-lock.json",
+  "e2e/package-lock.json",
 ]);
 
 function listTrackedFiles() {
