@@ -123,7 +123,11 @@ export default function ClaimsOfficerDashboard({ onNavigate, onUnreadChange }) {
                     <td>
                       <div>{c.ageDays}d old</div>
                       <span className={`badge ${c.slaBreached ? "badge-danger" : "badge-info"}`}>
-                        {c.slaBreached ? `SLA -${Math.abs(c.slaHoursRemaining)}h` : `${c.slaHoursRemaining}h left`}
+                        {c.slaBreached
+                          ? c.slaHoursRemaining < 0
+                            ? `${Math.abs(c.slaHoursRemaining)}h overdue`
+                            : "Due now"
+                          : `${c.slaHoursRemaining}h left`}
                       </span>
                     </td>
                     <td>

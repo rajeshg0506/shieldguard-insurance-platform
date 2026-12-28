@@ -88,6 +88,60 @@ enum CancellationStatus {
   REJECTED
 }
 
+enum EndorsementType {
+  ADDRESS_CHANGE
+  PHONE_CHANGE
+  EMERGENCY_CONTACT_CHANGE
+  NOMINEE_CHANGE
+  COVERAGE_CHANGE
+  ADD_ON_CHANGE
+  CORRECTION
+}
+
+enum EndorsementStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum GrievanceCategory {
+  CLAIM_DELAY
+  CLAIM_REJECTION
+  POLICY_SERVICE
+  PAYMENT_ISSUE
+  KYC_ISSUE
+  PRIVACY
+  OTHER
+}
+
+enum GrievancePriority {
+  LOW
+  NORMAL
+  HIGH
+  CRITICAL
+}
+
+enum GrievanceStatus {
+  OPEN
+  IN_PROGRESS
+  ESCALATED
+  RESOLVED
+  CLOSED
+}
+
+enum PrivacyRequestType {
+  EXPORT
+  ERASURE
+}
+
+enum PrivacyRequestStatus {
+  PENDING
+  IN_REVIEW
+  COMPLETED
+  PARTIALLY_COMPLETED
+  REJECTED
+}
+
 enum PaymentStatus {
   PAID
   PENDING
@@ -125,6 +179,10 @@ enum NotificationType {
   PAYMENT_RECEIVED
   PAYMENT_OVERDUE
   PAYMENT_REMINDER
+  ENDORSEMENT_UPDATED
+  GRIEVANCE_UPDATED
+  GRIEVANCE_ESCALATED
+  PRIVACY_UPDATED
   SYSTEM
 }
 
@@ -171,6 +229,16 @@ model User {
   reconciliationRuns   ReconciliationRun[]      @relation("ReconciliationTriggerer")
   resolvedMismatches   ReconciliationMismatch[] @relation("MismatchResolver")
   updatedConfigs       SystemConfig[]           @relation("ConfigUpdater")
+  endorsementsCreated  EndorsementRequest[]     @relation("EndorsementCreator")
+  endorsementsReviewed EndorsementRequest[]     @relation("EndorsementReviewer")
+  grievancesCreated    GrievanceTicket[]        @relation("GrievanceCreator")
+  grievancesAssigned   GrievanceTicket[]        @relation("GrievanceAssignee")
+  grievancesResolved   GrievanceTicket[]        @relation("GrievanceResolver")
+  grievanceMessages    GrievanceMessage[]       @relation("GrievanceMessageAuthor")
+  consents             ConsentRecord[]          @relation("UserConsents")
+  privacyRequestsOwned PrivacyRequest[]         @relation("PrivacyOwner")
+  privacyRequestsMade  PrivacyRequest[]         @relation("PrivacyCreator")
+  privacyRequestsRev   PrivacyRequest[]         @relation("PrivacyReviewer")
   notifications        Notification[]
   auditLogs            AuditLog[]
 
@@ -221,14 +289,19 @@ model Customer {
   address          String
   emergencyContact String?
   nationalId       String?
+  isAnonymized     Boolean   @default(false)
+  anonymizedAt     DateTime?
 
-  user      User       @relation(fields: [userId], references: [id], onDelete: Restrict)
-  agent     User?      @relation("AgentCustomers", fields: [agentId], references: [id], onDelete: SetNull)
-  policies  Policy[]
-  proposals Proposal[]
-  quotes    Quote[]
-  kycRecord KycRecord?
-  documents Document[]
+  user            User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  agent           User?             @relation("AgentCustomers", fields: [agentId], references: [id], onDelete: SetNull)
+  policies        Policy[]
+  proposals       Proposal[]
+  quotes          Quote[]
+  kycRecord       KycRecord?
+  documents       Document[]
+  grievances      GrievanceTicket[]
+  consents        ConsentRecord[]
+  privacyRequests PrivacyRequest[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -455,24 +528,30 @@ model Policy {
   cancellationReason String?
   cancelledAt        DateTime?
   approvedAt         DateTime?
+  issuedAt           DateTime?
   paymentConfirmedAt DateTime?
+  ncbPercent         Int          @default(0)
+  ncbDiscountAmount  Decimal      @default(0) @db.Decimal(12, 2)
+  renewalSequence    Int          @default(0)
   lapsedAt           DateTime?
   revivedAt          DateTime?
   revivalNotes       String?
 
-  customer         Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  plan             PolicyPlan?       @relation(fields: [planId], references: [id], onDelete: SetNull)
-  proposal         Proposal?         @relation(fields: [proposalId], references: [id], onDelete: Restrict)
-  renewedFrom      Policy?           @relation("PolicyRenewals", fields: [renewedFromId], references: [id], onDelete: SetNull)
-  renewals         Policy[]          @relation("PolicyRenewals")
-  createdBy        User?             @relation("PolicyCreator", fields: [createdById], references: [id], onDelete: SetNull)
-  approvedBy       User?             @relation("PolicyApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  customer         Customer              @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  plan             PolicyPlan?           @relation(fields: [planId], references: [id], onDelete: SetNull)
+  proposal         Proposal?             @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+  renewedFrom      Policy?               @relation("PolicyRenewals", fields: [renewedFromId], references: [id], onDelete: SetNull)
+  renewals         Policy[]              @relation("PolicyRenewals")
+  createdBy        User?                 @relation("PolicyCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  approvedBy       User?                 @relation("PolicyApprover", fields: [approvedById], references: [id], onDelete: SetNull)
   claims           Claim[]
   premiumPayments  PremiumPayment[]
   paymentAttempts  PaymentAttempt[]
   premiumSchedules PremiumSchedule[]
   nominees         PolicyNominee[]
   cancellations    CancellationRequest[]
+  endorsements     EndorsementRequest[]
+  grievances       GrievanceTicket[]
   commissions      Commission[]
   documents        Document[]
 
@@ -528,6 +607,7 @@ model Claim {
   documents        Document[]
   statusHistory    ClaimStatusHistory[]
   documentRequests ClaimDocumentRequest[]
+  grievances       GrievanceTicket[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -578,6 +658,8 @@ model CancellationRequest {
   requestedById     Int
   cancellationType  String             @default("FREE_LOOK")
   reason            String
+  anchorBasis       String             @default("ISSUE_DATE")
+  anchorDate        DateTime?
   eligibleUntil     DateTime
   policyPremiumPaid Decimal            @db.Decimal(12, 2)
   refundAmount      Decimal            @db.Decimal(12, 2)
@@ -815,4 +897,133 @@ model AuditLog {
   @@index([entityType, entityId])
   @@index([actorId])
   @@index([createdAt])
+}
+
+model EndorsementRequest {
+  id               Int               @id @default(autoincrement())
+  requestNumber    String            @unique
+  policyId         Int
+  createdById      Int
+  endorsementType  EndorsementType
+  isFinancial      Boolean           @default(false)
+  currentSnapshot  Json
+  requestedChanges Json
+  reason           String
+  premiumDelta     Decimal           @default(0) @db.Decimal(12, 2)
+  gstDelta         Decimal           @default(0) @db.Decimal(12, 2)
+  totalDelta       Decimal           @default(0) @db.Decimal(12, 2)
+  status           EndorsementStatus @default(PENDING)
+  reviewedById     Int?
+  reviewedAt       DateTime?
+  reviewNotes      String?
+  appliedAt        DateTime?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  policy     Policy @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  createdBy  User   @relation("EndorsementCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  reviewedBy User?  @relation("EndorsementReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([policyId])
+  @@index([status])
+  @@index([createdById])
+}
+
+model GrievanceTicket {
+  id                Int               @id @default(autoincrement())
+  ticketNumber      String            @unique
+  customerId        Int
+  policyId          Int?
+  claimId           Int?
+  createdById       Int
+  assignedToId      Int?
+  category          GrievanceCategory
+  priority          GrievancePriority @default(NORMAL)
+  subject           String
+  description       String
+  status            GrievanceStatus   @default(OPEN)
+  slaHours          Int
+  slaDueAt          DateTime
+  escalationLevel   Int               @default(0)
+  escalatedAt       DateTime?
+  escalationReason  String?
+  resolutionSummary String?
+  resolvedById      Int?
+  resolvedAt        DateTime?
+  closedAt          DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  customer   Customer           @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  policy     Policy?            @relation(fields: [policyId], references: [id], onDelete: SetNull)
+  claim      Claim?             @relation(fields: [claimId], references: [id], onDelete: SetNull)
+  createdBy  User               @relation("GrievanceCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  assignedTo User?              @relation("GrievanceAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  resolvedBy User?              @relation("GrievanceResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+  messages   GrievanceMessage[]
+
+  @@index([customerId])
+  @@index([status, slaDueAt])
+  @@index([assignedToId])
+}
+
+model GrievanceMessage {
+  id         Int      @id @default(autoincrement())
+  ticketId   Int
+  authorId   Int?
+  authorRole String
+  message    String
+  isInternal Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  ticket GrievanceTicket @relation(fields: [ticketId], references: [id], onDelete: Restrict)
+  author User?           @relation("GrievanceMessageAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([ticketId, createdAt])
+}
+
+model ConsentRecord {
+  id            Int       @id @default(autoincrement())
+  userId        Int
+  customerId    Int?
+  purpose       String
+  policyVersion String
+  granted       Boolean
+  grantedAt     DateTime  @default(now())
+  revokedAt     DateTime?
+  source        String    @default("WEB_UI")
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  user     User      @relation("UserConsents", fields: [userId], references: [id], onDelete: Restrict)
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, purpose, policyVersion])
+  @@index([customerId])
+}
+
+model PrivacyRequest {
+  id              Int                  @id @default(autoincrement())
+  requestNumber   String               @unique
+  userId          Int
+  customerId      Int?
+  requestType     PrivacyRequestType
+  status          PrivacyRequestStatus @default(PENDING)
+  reason          String?
+  createdById     Int
+  reviewedById    Int?
+  reviewedAt      DateTime?
+  reviewNotes     String?
+  retainedSummary Json?
+  completedAt     DateTime?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  user       User      @relation("PrivacyOwner", fields: [userId], references: [id], onDelete: Restrict)
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  createdBy  User      @relation("PrivacyCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  reviewedBy User?     @relation("PrivacyReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([status])
 }

@@ -144,7 +144,12 @@ export default function CancellationsPage() {
                       <div>Refund: <strong>{formatCurrency(c.refundAmount)}</strong></div>
                       <div className="cell-sub">Paid: {formatCurrency(c.policyPremiumPaid)}</div>
                     </td>
-                    <td>{formatDate(c.eligibleUntil)}</td>
+                    <td>
+                      <div>{formatDate(c.eligibleUntil)}</div>
+                      <div className="cell-sub">
+                        From {c.anchorBasis === "START_DATE" ? "start" : "issue"}{c.anchorDate ? ` (${formatDate(c.anchorDate)})` : ""}
+                      </div>
+                    </td>
                     <td>
                       <StatusBadge status={c.status} />
                       {c.payoutRef && <div className="cell-sub mono">{c.payoutRef}</div>}

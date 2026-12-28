@@ -8,9 +8,25 @@ const { parsePagination, buildPaginatedResponse } = require("../utils/pagination
 const { lockPolicyRow } = require("../utils/lock");
 const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
-const { getConfigNumber } = require("./config.service");
+const { getConfigNumber, getConfigValue } = require("./config.service");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+function toUtcDayStartMs(date) {
+  const d = new Date(date);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+function resolveFreelookWindow(policy, freeLookDays, startBasis) {
+  const basis = startBasis === "START_DATE" ? "START_DATE" : "ISSUE_DATE";
+  const anchorDate =
+    basis === "START_DATE"
+      ? new Date(policy.startDate)
+      : new Date(policy.issuedAt || policy.createdAt || policy.startDate);
+  // Inclusive through the end of UTC day (anchorDay + freeLookDays).
+  const eligibleUntil = new Date(toUtcDayStartMs(anchorDate) + freeLookDays * DAY_MS + (DAY_MS - 1));
+  return { basis, anchorDate, eligibleUntil };
+}
 
 const CANCELLATION_INCLUDE = {
   policy: {
@@ -72,6 +88,8 @@ async function requestFreelookCancellation(actor, policyId, data, context = {}) 
         policyType: true,
         status: true,
         startDate: true,
+        issuedAt: true,
+        createdAt: true,
         paymentConfirmedAt: true,
         customerId: true,
       },
@@ -84,8 +102,12 @@ async function requestFreelookCancellation(actor, policyId, data, context = {}) 
     });
     assertCustomerAccess(actor, customer);
 
-    if (policy.status !== "ACTIVE" && policy.status !== "PENDING_PAYMENT") {
-      throw new BadRequestError(`Policy in status '${policy.status}' is not eligible for free-look cancellation`);
+    if (policy.status !== "ACTIVE") {
+      throw new BadRequestError(
+        `Free-look cancellation is only available for ACTIVE policies (current status: ${policy.status})`,
+        null,
+        "FREELOOK_NOT_ACTIVE"
+      );
     }
 
     const typeKey = String(policy.policyType || "").trim().toLowerCase();
@@ -97,12 +119,14 @@ async function requestFreelookCancellation(actor, policyId, data, context = {}) 
       );
     }
 
-    const freeLookDays = await getConfigNumber("policy.freelook_days_life_health", 30, tx);
-    const anchorDate = policy.paymentConfirmedAt || policy.startDate;
-    const eligibleUntil = new Date(new Date(anchorDate).getTime() + freeLookDays * DAY_MS);
+    const [freeLookDays, rawBasis] = await Promise.all([
+      getConfigNumber("policy.freelook_days_life_health", 30, tx),
+      getConfigValue("policy.freelook_start_basis", tx),
+    ]);
+    const { basis, anchorDate, eligibleUntil } = resolveFreelookWindow(policy, freeLookDays, rawBasis);
     if (now > eligibleUntil) {
       throw new BadRequestError(
-        `Free-look window (${freeLookDays} days) expired on ${eligibleUntil.toISOString().slice(0, 10)}`,
+        `Free-look window (${freeLookDays} days from ${basis === "START_DATE" ? "policy start date" : "policy issue date"} ${anchorDate.toISOString().slice(0, 10)}) expired on ${eligibleUntil.toISOString().slice(0, 10)}`,
         null,
         "FREELOOK_EXPIRED"
       );
@@ -136,6 +160,8 @@ async function requestFreelookCancellation(actor, policyId, data, context = {}) 
         requestedById: actor.id,
         cancellationType: "FREE_LOOK",
         reason: data.reason,
+        anchorBasis: basis,
+        anchorDate,
         eligibleUntil,
         policyPremiumPaid: formatMinorUnits(paidUnits),
         refundAmount: formatMinorUnits(refundableUnits),
@@ -153,6 +179,9 @@ async function requestFreelookCancellation(actor, policyId, data, context = {}) 
         metadata: {
           requestNumber: created.requestNumber,
           policyNumber: policy.policyNumber,
+          anchorBasis: basis,
+          anchorDate: anchorDate.toISOString().slice(0, 10),
+          eligibleUntil: eligibleUntil.toISOString().slice(0, 10),
           refundAmount: formatMinorUnits(refundableUnits),
         },
         ipAddress: context.ipAddress,
@@ -348,6 +377,7 @@ async function payoutCancellationRefund(actor, id, data, context = {}) {
 }
 
 module.exports = {
+  resolveFreelookWindow,
   listCancellations,
   requestFreelookCancellation,
   reviewCancellation,

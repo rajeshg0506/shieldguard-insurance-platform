@@ -300,7 +300,7 @@ function generateCisPdf(cis) {
       ["GST Rate & Tax", `${cis.cover.gstRatePercent}% (${formatPdfInr(cis.cover.gstAmount)}) — ${cis.cover.gstNote}`],
       ["Term", `${formatDate(cis.policy.startDate)} to ${formatDate(cis.policy.endDate)}`],
       ["Grace Period", `${cis.terms.graceDays} days (${cis.policy.billingCycle})`],
-      ["Free-Look Window", `${cis.terms.freeLookDays} days from activation/payment`],
+      ["Free-Look Window", cis.terms.freeLookNote || `${cis.terms.freeLookDays} days`],
     ]);
 
     if (cis.nominees.length > 0) {

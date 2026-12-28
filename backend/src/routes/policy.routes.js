@@ -105,6 +105,12 @@ router.patch(
   validate({ params: idParamSchema, body: updatePolicySchema }),
   policyController.update
 );
+router.get(
+  "/:id/renewal-preview",
+  requirePermission("policy:read"),
+  validate({ params: idParamSchema }),
+  policyController.renewalPreview
+);
 router.post(
   "/:id/renew",
   requirePermission("policy:renew"),

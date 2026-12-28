@@ -2,8 +2,24 @@ import { useState } from "react";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { CheckIcon, ShieldIcon } from "../components/Icons";
+import { useSeoMeta } from "../utils/seo";
 
-export default function AuthPage({ onAcceptInvite }) {
+const PUBLIC_NAV_LINKS = [
+  { id: "home", label: "Home" },
+  { id: "products", label: "Products" },
+  { id: "quote", label: "Quote Estimator" },
+  { id: "claim-help", label: "Claim Help" },
+  { id: "faq", label: "FAQ" },
+  { id: "contact", label: "Contact" },
+  { id: "privacy", label: "Privacy" },
+  { id: "terms", label: "Terms" },
+];
+
+export default function AuthPage({ onAcceptInvite, onPublicNavigate }) {
+  useSeoMeta(
+    "Sign In — ShieldGuard Demo Insurance Platform",
+    "Sign in or register for the ShieldGuard DEMO insurance portal (not a real insurer, test payments only)."
+  );
   const { login, register } = useAuth();
   const { showToast } = useToast();
   const [mode, setMode] = useState("login");
@@ -69,17 +85,35 @@ export default function AuthPage({ onAcceptInvite }) {
 
         <div>
           <h1>Modern Insurance Operations, Built for Reliability.</h1>
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "6px 12px",
+              marginBottom: 14,
+              borderRadius: 999,
+              background: "rgba(245, 158, 11, 0.16)",
+              border: "1px solid rgba(245, 158, 11, 0.4)",
+              color: "#fcd34d",
+              fontSize: 12,
+              fontWeight: 600,
+              letterSpacing: "0.02em",
+            }}
+          >
+            DEMO — not a real insurer, test payments only
+          </div>
           <p className="auth-hero-sub">
-            Manage policyholders, issue and renew policies, process claims with full audit
-            trails, collect premiums, and download verified PDF certificates from one secure workspace.
+            Manage policyholders, issue and renew policies with no-claim bonus, process claims with
+            dual approval and audit trails, verify payments, and download INR PDF certificates from one secure workspace.
           </p>
 
           <div className="auth-features">
             {[
-              "Role-based access for Admins, Agents, and Policyholders",
-              "Instant premium quote estimator & plan catalog",
-              "Verified PDF certificates, claim summaries & payment receipts",
-              "Strict claim state machine, overdue tracking & full audit logs",
+              "Six isolated roles: Admin, Agent, Underwriter, Claims Officer, Finance, and Customer",
+              "Server-calculated INR pricing with product-specific GST (0% exempt Health/Life, 18% Auto/Home/Travel)",
+              "Maker-checker controls on KYC, proposals, endorsements, dual claim approvals, free-look refunds, and offline payments",
+              "Public catalog, quote estimator, Customer Information Sheet PDFs, grievances with SLA & privacy controls",
             ].map((text) => (
               <div key={text} className="auth-feature">
                 <span className="auth-feature-dot">
@@ -91,8 +125,31 @@ export default function AuthPage({ onAcceptInvite }) {
           </div>
         </div>
 
-        <div style={{ fontSize: 12.5, color: "#94a3b8" }}>
-          Protected with bcrypt hashing, JWT auth, Zod validation, and rate limiting.
+        <div style={{ display: "grid", gap: 10 }}>
+          {onPublicNavigate && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 14px", fontSize: 12.5 }}>
+              {PUBLIC_NAV_LINKS.map((link) => (
+                <button
+                  key={link.id}
+                  type="button"
+                  onClick={() => onPublicNavigate(link.id)}
+                  style={{
+                    background: "none",
+                    border: 0,
+                    padding: 0,
+                    color: "#cbd5e1",
+                    cursor: "pointer",
+                    textDecoration: "underline",
+                  }}
+                >
+                  {link.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <div style={{ fontSize: 12.5, color: "#94a3b8" }}>
+            Protected with bcrypt cost-12 hashing, JWT auth, Zod strict validation, and rate limiting.
+          </div>
         </div>
       </section>
 

@@ -9,6 +9,7 @@ const { requestIdMiddleware } = require("./middleware/requestId.middleware");
 const { createApiLimiter, createWebhookLimiter } = require("./middleware/rateLimit.middleware");
 const { notFoundHandler, errorHandler } = require("./middleware/error.middleware");
 const webhookController = require("./controllers/webhook.controller");
+const { buildSitemapXml } = require("./routes/public.routes");
 
 function preValidateRazorpayWebhook(req, res, next) {
   const sig = req.get("x-razorpay-signature") || "";
@@ -93,6 +94,18 @@ function createApp() {
       version: "2.0.0",
       docs: "/api/health",
     });
+  });
+
+  app.get("/sitemap.xml", (req, res) => {
+    const base = `${req.protocol || "http"}://${req.get("host") || "localhost:5173"}`;
+    res.setHeader("Content-Type", "application/xml; charset=utf-8");
+    res.send(buildSitemapXml(base));
+  });
+
+  app.get("/robots.txt", (req, res) => {
+    const base = `${req.protocol || "http"}://${req.get("host") || "localhost:5173"}`;
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.send(`User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${base}/sitemap.xml\n`);
   });
 
   app.use("/api", createApiLimiter(), routes);

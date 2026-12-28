@@ -50,8 +50,16 @@ const NAV_ITEMS = [
     section: "Operations",
     roles: ["ADMIN", "AGENT", "UNDERWRITER", "FINANCE", "CUSTOMER"],
   },
+  {
+    id: "endorsements",
+    label: "Endorsements",
+    icon: FileTextIcon,
+    section: "Operations",
+    roles: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
+  },
   { id: "claims", label: "Claims", icon: AlertIcon, section: "Operations" },
   { id: "payments", label: "Payments", icon: CreditCardIcon, section: "Operations" },
+  { id: "grievances", label: "Grievances", icon: AlertIcon, section: "Operations" },
   { id: "documents", label: "Documents", icon: FolderIcon, section: "Operations" },
   {
     id: "commissions",
@@ -82,6 +90,7 @@ const NAV_ITEMS = [
     roles: ["ADMIN"],
   },
   { id: "notifications", label: "Notifications", icon: BellIcon, section: "Account" },
+  { id: "privacy", label: "Privacy & Data", icon: ShieldIcon, section: "Account" },
   { id: "settings", label: "Profile & Settings", icon: SettingsIcon, section: "Account" },
 ];
 

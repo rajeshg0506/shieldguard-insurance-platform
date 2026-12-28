@@ -31,7 +31,11 @@ Seeded in PostgreSQL by migrations `20261228130000_phase2_roles_permissions` and
 | `claims.single_approval_limit_inr` | `50000` | `1000 – 10000000` | Max INR approval by one `CLAIMS_OFFICER` (snapshotted at claim creation) |
 | `policy.grace_days_monthly` | `15` | `1 – 90` | Grace days for monthly premium policies |
 | `policy.grace_days_other` | `30` | `1 – 180` | Grace days for quarterly/annual premium policies |
-| `policy.freelook_days_life_health` | `30` | `0 – 90` | Free-look cancellation window for individual life & health |
+| `policy.freelook_days_life_health` | `30` | `0 – 90` | Free-look cancellation window for ACTIVE individual life & health |
+| `policy.freelook_start_basis` | `ISSUE_DATE` | `ISSUE_DATE \| START_DATE` | Date free-look window counts from (policy `issuedAt` vs `startDate`) |
+| `policy.ncb_step_percent` | `10` | `0 – 50` | No-Claim Bonus step (%) awarded per claim-free non-life renewal |
+| `policy.ncb_max_percent` | `50` | `0 – 50` | Maximum cumulative No-Claim Bonus (%) |
+| `policy.renewal_window_days_before` | `60` | `1 – 180` | Days before policy end date when renewal becomes available |
 | `policy.reminder_days_before_due` | `7` | `1 – 30` | Days before installment due date to queue reminder email |
 | `policy.revival_window_days` | `180` | `30 – 1825` | Max days after lapse during which a policy may be revived |
 | `quote.expiry_days` | `7` | `1 – 90` | Days before a saved quote expires |
@@ -46,3 +50,6 @@ Seeded in PostgreSQL by migrations `20261228130000_phase2_roles_permissions` and
 | `gst.auto_bps` | `1800` | `0 – 2800` | GST for Auto (18.00%) |
 | `gst.home_bps` | `1800` | `0 – 2800` | GST for Home (18.00%) |
 | `gst.travel_bps` | `1800` | `0 – 2800` | GST for Travel (18.00%) |
+| `grievance.sla_hours` | `336` | `1 – 720` | Grievance resolution SLA hours (336h = 14 days IRDAI reference) |
+| `privacy.retention_years` | `7` | `1 – 30` | Minimum retention years for financial/policy/audit records (legal review) |
+| `privacy.notice_version` | `1.0` | `1 – 20 chars` | Active privacy notice version stored on consent records |

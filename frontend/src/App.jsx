@@ -5,6 +5,7 @@ import { api } from "./api/client";
 import Layout from "./components/Layout";
 import { ErrorBoundary, LoadingState } from "./components/UI";
 import AuthPage from "./pages/AuthPage";
+import PublicPortalPage from "./pages/PublicPortalPage";
 import AcceptInvitationPage from "./pages/AcceptInvitationPage";
 import ForbiddenPage from "./pages/ForbiddenPage";
 import CustomerDashboard from "./pages/dashboards/CustomerDashboard";
@@ -18,15 +19,28 @@ import KycPage from "./pages/KycPage";
 import ProposalsPage from "./pages/ProposalsPage";
 import PoliciesPage from "./pages/PoliciesPage";
 import CancellationsPage from "./pages/CancellationsPage";
+import EndorsementsPage from "./pages/EndorsementsPage";
 import ClaimsPage from "./pages/ClaimsPage";
 import PaymentsPage from "./pages/PaymentsPage";
+import GrievancesPage from "./pages/GrievancesPage";
 import DocumentsPage from "./pages/DocumentsPage";
 import CommissionsPage from "./pages/CommissionsPage";
 import CustomersPage from "./pages/CustomersPage";
 import AdminUsersPage from "./pages/AdminUsersPage";
 import NotificationsPage from "./pages/NotificationsPage";
+import PrivacyPage from "./pages/PrivacyPage";
 import AuditLogsPage from "./pages/AuditLogsPage";
 import SettingsPage from "./pages/SettingsPage";
+
+const PUBLIC_PAGES = new Set([
+  "home",
+  "products",
+  "quote",
+  "claim-help",
+  "faq",
+  "contact",
+  "terms",
+]);
 
 const PAGE_ROLES = {
   dashboard: null,
@@ -35,21 +49,33 @@ const PAGE_ROLES = {
   proposals: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
   policies: null,
   cancellations: ["ADMIN", "AGENT", "UNDERWRITER", "FINANCE", "CUSTOMER"],
+  endorsements: ["ADMIN", "AGENT", "UNDERWRITER", "CUSTOMER"],
   claims: null,
   payments: null,
+  grievances: null,
   documents: null,
   commissions: ["AGENT", "FINANCE", "ADMIN"],
   customers: ["ADMIN", "AGENT", "UNDERWRITER", "CLAIMS_OFFICER", "FINANCE"],
   admin: ["ADMIN"],
   audit: ["ADMIN"],
   notifications: null,
+  privacy: null,
   settings: null,
 };
 
-function getHashRoute() {
-  const raw = window.location.hash.replace(/^#\/?/, "").split("?")[0];
-  if (raw === "accept-invite") return "accept-invite";
-  return Object.prototype.hasOwnProperty.call(PAGE_ROLES, raw) ? raw : "dashboard";
+function getRoute() {
+  const hashRaw = window.location.hash.replace(/^#\/?/, "").split("?")[0];
+  if (hashRaw) {
+    if (hashRaw === "accept-invite" || hashRaw === "login" || PUBLIC_PAGES.has(hashRaw) || Object.prototype.hasOwnProperty.call(PAGE_ROLES, hashRaw)) {
+      return hashRaw;
+    }
+  }
+  const pathRaw = window.location.pathname.replace(/^\/+|\/+$/g, "");
+  if (!pathRaw) return "home";
+  if (pathRaw === "accept-invite" || pathRaw === "login" || PUBLIC_PAGES.has(pathRaw) || Object.prototype.hasOwnProperty.call(PAGE_ROLES, pathRaw)) {
+    return pathRaw;
+  }
+  return "home";
 }
 
 function RoleDashboard({ role, onNavigate, onUnreadChange }) {
@@ -73,12 +99,15 @@ function RoleDashboard({ role, onNavigate, onUnreadChange }) {
 
 function AppShell() {
   const { user, loading } = useAuth();
-  const [page, setPage] = useState(getHashRoute);
+  const [page, setPage] = useState(getRoute);
   const [unreadCount, setUnreadCount] = useState(0);
 
   const navigate = useCallback((nextPage) => {
     const target =
-      nextPage === "accept-invite" || Object.prototype.hasOwnProperty.call(PAGE_ROLES, nextPage)
+      nextPage === "accept-invite" ||
+      nextPage === "login" ||
+      PUBLIC_PAGES.has(nextPage) ||
+      Object.prototype.hasOwnProperty.call(PAGE_ROLES, nextPage)
         ? nextPage
         : "dashboard";
     window.location.hash = `#/${target}`;
@@ -86,7 +115,7 @@ function AppShell() {
   }, []);
 
   useEffect(() => {
-    const onHash = () => setPage(getHashRoute());
+    const onHash = () => setPage(getRoute());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -117,7 +146,23 @@ function AppShell() {
     );
   }
 
-  if (!user) return <AuthPage onAcceptInvite={() => navigate("accept-invite")} />;
+  if (!user) {
+    if (PUBLIC_PAGES.has(page) || page === "privacy") {
+      return (
+        <PublicPortalPage
+          activePage={page}
+          onNavigate={(target) => navigate(target)}
+          onLogin={() => navigate("login")}
+        />
+      );
+    }
+    return (
+      <AuthPage
+        onAcceptInvite={() => navigate("accept-invite")}
+        onPublicNavigate={(target) => navigate(target)}
+      />
+    );
+  }
 
   const allowedRoles = PAGE_ROLES[page];
   const isForbidden = Array.isArray(allowedRoles) && !allowedRoles.includes(user.role);
@@ -144,10 +189,14 @@ function AppShell() {
         return <PoliciesPage />;
       case "cancellations":
         return <CancellationsPage />;
+      case "endorsements":
+        return <EndorsementsPage />;
       case "claims":
         return <ClaimsPage />;
       case "payments":
         return <PaymentsPage />;
+      case "grievances":
+        return <GrievancesPage />;
       case "documents":
         return <DocumentsPage />;
       case "commissions":
@@ -160,6 +209,8 @@ function AppShell() {
         return <AuditLogsPage />;
       case "notifications":
         return <NotificationsPage onUnreadChange={setUnreadCount} />;
+      case "privacy":
+        return <PrivacyPage />;
       case "settings":
         return <SettingsPage />;
       case "dashboard":

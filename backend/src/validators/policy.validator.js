@@ -36,7 +36,6 @@ const updatePolicySchema = z
 const renewPolicySchema = z
   .object({
     durationMonths: z.coerce.number().int().min(1).max(120).default(12),
-    premiumAmount: positiveMoneySchema.optional(),
     coverageAmount: positiveMoneySchema.optional(),
     billingCycle: billingCycleEnum.optional(),
     notes: z.string().trim().max(1000).optional().nullable(),

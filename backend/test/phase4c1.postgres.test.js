@@ -173,6 +173,7 @@ describe("Phase 4C-1 real-PostgreSQL claim lifecycle, dedup, free-look & CIS PDF
         billingCycle: "ANNUAL",
         startDate: new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000),
         endDate: new Date(now.getTime() + 300 * 24 * 60 * 60 * 1000),
+        issuedAt: new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000),
         status: "ACTIVE",
         paymentConfirmedAt: new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000),
       },

@@ -30,7 +30,8 @@ export default function PoliciesPage() {
   const [nomineeRows, setNomineeRows] = useState([]);
 
   const [renewTarget, setRenewTarget] = useState(null);
-  const [renewForm, setRenewForm] = useState({ durationMonths: 12, premiumAmount: "" });
+  const [renewPreview, setRenewPreview] = useState(null);
+  const [renewForm, setRenewForm] = useState({ durationMonths: 12 });
   const [reviveTarget, setReviveTarget] = useState(null);
   const [reviveNotes, setReviveNotes] = useState("");
   const [cancelTarget, setCancelTarget] = useState(null);
@@ -140,16 +141,28 @@ export default function PoliciesPage() {
     }
   };
 
+  const openRenew = async (policy) => {
+    setRenewTarget(policy);
+    setRenewPreview(null);
+    setRenewForm({ durationMonths: 12 });
+    try {
+      const res = await api.get(`/policies/${policy.id}/renewal-preview`);
+      setRenewPreview(res.data || null);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
   const handleRenew = async (e) => {
     e.preventDefault();
     setSaving(true);
     try {
       await api.post(`/policies/${renewTarget.id}/renew`, {
         durationMonths: Number(renewForm.durationMonths),
-        premiumAmount: renewForm.premiumAmount ? Number(renewForm.premiumAmount) : undefined,
       });
-      showToast("Policy renewed successfully");
+      showToast("Renewal policy issued in PENDING_PAYMENT (awaiting verified payment)");
       setRenewTarget(null);
+      setRenewPreview(null);
       loadPolicies();
     } catch (err) {
       showToast(err.message, "error");
@@ -353,7 +366,7 @@ export default function PoliciesPage() {
                     <td>
                       {formatCurrency(p.premiumAmount)}
                       <div className="cell-sub">
-                        {p.billingCycle} • GST {(p.gstRateBps || 0) / 100}%
+                        {p.billingCycle} • GST {(p.gstRateBps || 0) / 100}%{p.ncbPercent > 0 ? ` • NCB ${p.ncbPercent}%` : ""}
                       </div>
                     </td>
                     <td>
@@ -377,7 +390,7 @@ export default function PoliciesPage() {
                         </button>
                         {(user?.role === "CUSTOMER" || user?.role === "AGENT") &&
                           ["health", "life"].includes(String(p.policyType).toLowerCase()) &&
-                          (p.status === "ACTIVE" || p.status === "PENDING_PAYMENT") && (
+                          p.status === "ACTIVE" && (
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
@@ -410,15 +423,12 @@ export default function PoliciesPage() {
                             Revive
                           </button>
                         )}
-                        {isUnderwriter && p.status === "ACTIVE" && (
+                        {isUnderwriter && (p.status === "ACTIVE" || p.status === "EXPIRED") && (
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
-                            title="Renew policy"
-                            onClick={() => {
-                              setRenewTarget(p);
-                              setRenewForm({ durationMonths: 12, premiumAmount: p.premiumAmount });
-                            }}
+                            title="Renew policy (server NCB calculation)"
+                            onClick={() => openRenew(p)}
                           >
                             <RefreshIcon />
                           </button>
@@ -523,8 +533,11 @@ export default function PoliciesPage() {
             <div><div className="detail-item-label">Premium (incl. GST)</div><div className="detail-item-value">{formatCurrency(cisData.cover.premiumAmount)}</div></div>
             <div><div className="detail-item-label">GST</div><div className="detail-item-value">{cisData.cover.gstRatePercent}% ({formatCurrency(cisData.cover.gstAmount)})</div></div>
             <div><div className="detail-item-label">Grace Period</div><div className="detail-item-value">{cisData.terms.graceDays} days</div></div>
-            <div><div className="detail-item-label">Free-Look Window</div><div className="detail-item-value">{cisData.terms.freeLookDays} days</div></div>
+            <div><div className="detail-item-label">Free-Look Window</div><div className="detail-item-value">{cisData.terms.freeLookDays} days{cisData.terms.freeLookStartBasis ? ` (from ${cisData.terms.freeLookStartBasis === "START_DATE" ? "start" : "issue"} date)` : ""}</div></div>
           </div>
+          {cisData.terms.freeLookNote && (
+            <p className="form-hint" style={{ marginBottom: 12 }}>{cisData.terms.freeLookNote}</p>
+          )}
           <h4 style={{ fontSize: 13.5, marginBottom: 6 }}>Waiting Periods</h4>
           <ul style={{ fontSize: 13, marginTop: 0, paddingLeft: 18 }}>
             {cisData.waitingPeriods.map((w) => <li key={w}>{w}</li>)}
@@ -554,7 +567,7 @@ export default function PoliciesPage() {
           }
         >
           <p className="form-hint" style={{ marginBottom: 12 }}>
-            Refund amount is computed on the server from verified PAID receipts. Underwriter reviews and Finance disburses the refund.
+            Free-look applies to ACTIVE Health and Life policies within the configured window (counted from the configured policy issue date or start date). Refund amount is computed on the server from verified PAID receipts. Underwriter reviews and Finance disburses the refund.
           </p>
           <form id="freelook-form" onSubmit={handleFreelookSubmit} className="form-grid">
             <div className="form-field full">
@@ -717,20 +730,63 @@ export default function PoliciesPage() {
       {renewTarget && (
         <Modal
           title={`Renew Policy ${renewTarget.policyNumber}`}
-          onClose={() => setRenewTarget(null)}
+          onClose={() => {
+            setRenewTarget(null);
+            setRenewPreview(null);
+          }}
           footer={
             <>
-              <button type="button" className="btn btn-secondary" onClick={() => setRenewTarget(null)}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setRenewTarget(null);
+                  setRenewPreview(null);
+                }}
+              >
                 Cancel
               </button>
-              <button type="submit" form="renew-form" className="btn btn-primary" disabled={saving}>
-                {saving ? "Renewing..." : "Confirm Renewal"}
+              <button
+                type="submit"
+                form="renew-form"
+                className="btn btn-primary"
+                disabled={saving || (renewPreview && !renewPreview.eligibleNow)}
+              >
+                {saving ? "Issuing Renewal..." : "Issue Renewal (PENDING_PAYMENT)"}
               </button>
             </>
           }
         >
+          <p className="form-hint" style={{ marginBottom: 12 }}>
+            Renewal premiums and No-Claim Bonus (NCB) are computed strictly on the server. Renewed policies start in{" "}
+            <strong>PENDING_PAYMENT</strong> and activate only after verified payment.
+          </p>
+          {renewPreview && (
+            <div style={{ padding: 12, borderRadius: 8, background: "var(--bg-subtle)", marginBottom: 12, fontSize: 13 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                <span>Eligibility</span>
+                <strong>{renewPreview.eligibleNow ? "Eligible Now" : `Too early (${renewPreview.daysUntilEnd}d left; window ${renewPreview.renewalWindowDaysBefore}d)`}</strong>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                <span>Claim History</span>
+                <strong>{renewPreview.claimFree ? "Claim-free term" : `${renewPreview.claimCount} claim(s) — NCB reset`}</strong>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                <span>No-Claim Bonus (NCB)</span>
+                <strong>{renewPreview.previousNcbPercent}% → {renewPreview.ncbPercent}% (-{formatCurrency(renewPreview.ncbDiscountAmount)})</strong>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                <span>Taxable Net / GST ({renewPreview.gstRateBps / 100}%)</span>
+                <strong>{formatCurrency(renewPreview.netPremium)} / {formatCurrency(renewPreview.gstAmount)}</strong>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", borderTop: "1px solid var(--border)", paddingTop: 6 }}>
+                <span>Total Renewal Premium</span>
+                <strong>{formatCurrency(renewPreview.premiumAmount)}</strong>
+              </div>
+            </div>
+          )}
           <form id="renew-form" onSubmit={handleRenew} className="form-grid">
-            <div className="form-field">
+            <div className="form-field full">
               <label>Extension (months)</label>
               <input
                 type="number"
@@ -739,16 +795,6 @@ export default function PoliciesPage() {
                 required
                 value={renewForm.durationMonths}
                 onChange={(e) => setRenewForm((p) => ({ ...p, durationMonths: e.target.value }))}
-              />
-            </div>
-            <div className="form-field">
-              <label>New Term Premium (INR)</label>
-              <input
-                type="number"
-                min="1"
-                step="0.01"
-                value={renewForm.premiumAmount}
-                onChange={(e) => setRenewForm((p) => ({ ...p, premiumAmount: e.target.value }))}
               />
             </div>
           </form>

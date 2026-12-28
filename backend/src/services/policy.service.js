@@ -10,6 +10,8 @@ const { recordAudit } = require("./audit.service");
 const { createNotification } = require("./notification.service");
 const { getConfigNumber } = require("./config.service");
 const { generatePremiumSchedulesForPolicy } = require("./schedule.service");
+const { computePricingExact, getGstRateBpsForPlan } = require("./pricing.service");
+const { divideMinorUnitsRoundHalfUp, multiplyBpsRoundHalfUp } = require("../utils/money");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -339,6 +341,7 @@ async function createPolicy(actor, data, context = {}) {
         createdById: actor.id,
         approvedById: proposal.reviewedById,
         approvedAt: proposal.reviewedAt || now,
+        issuedAt: now,
       },
       select: {
         id: true,
@@ -637,39 +640,235 @@ async function updatePolicy(actor, id, data, context = {}) {
   return serializePolicy(updated);
 }
 
+const NCB_BLOCKING_CLAIM_STATUSES = [
+  "PENDING",
+  "INTIMATED",
+  "DOCUMENTS_PENDING",
+  "ASSESSMENT",
+  "UNDER_REVIEW",
+  "SECOND_APPROVAL_REQUIRED",
+  "APPROVED",
+  "PARTIALLY_APPROVED",
+  "PAYOUT_PENDING",
+  "PAID",
+  "CLOSED",
+];
+
+async function computeRenewalPricing(tx, existing, options = {}) {
+  const [ncbStep, ncbMax] = await Promise.all([
+    getConfigNumber("policy.ncb_step_percent", 10, tx),
+    getConfigNumber("policy.ncb_max_percent", 50, tx),
+  ]);
+
+  const isLife = String(existing.policyType || "").trim().toLowerCase() === "life";
+  const claimCount = await tx.claim.count({
+    where: {
+      policyId: existing.id,
+      status: { in: NCB_BLOCKING_CLAIM_STATUSES },
+    },
+  });
+  const claimFree = claimCount === 0;
+  const previousNcbPercent = Number(existing.ncbPercent || 0);
+  const nextNcbPercent = isLife
+    ? 0
+    : claimFree
+      ? Math.min(ncbMax, previousNcbPercent + ncbStep)
+      : 0;
+  const ncbBps = nextNcbPercent * 100;
+
+  const durationMonths = options.durationMonths || 12;
+  const billingCycle = options.billingCycle || existing.billingCycle;
+  const coverageAmount =
+    options.coverageAmount !== undefined
+      ? options.coverageAmount
+      : toNumber(existing.coverageAmount);
+
+  if (existing.planId) {
+    const plan = await tx.policyPlan.findUnique({ where: { id: existing.planId } });
+    if (plan) {
+      const gstInfo = await getGstRateBpsForPlan(plan, tx);
+      const customer = await tx.customer.findUnique({
+        where: { id: existing.customerId },
+        select: { dob: true },
+      });
+      const ageYears = customer?.dob
+        ? Math.max(
+            18,
+            Math.min(
+              99,
+              Math.floor((Date.now() - new Date(customer.dob).getTime()) / (365.25 * 24 * 60 * 60 * 1000))
+            )
+          )
+        : 32;
+      const existingAddOns = Array.isArray(existing.pricingBreakdown?.addOns)
+        ? existing.pricingBreakdown.addOns.map((a) => a.code).filter(Boolean)
+        : [];
+      const priced = computePricingExact(
+        plan,
+        {
+          coverageAmount,
+          deductible: toNumber(existing.deductible),
+          age: ageYears,
+          billingCycle,
+          durationMonths,
+          addOnCodes: existingAddOns,
+          noClaimBonusBps: ncbBps,
+        },
+        gstInfo
+      );
+      return {
+        claimFree,
+        claimCount,
+        previousNcbPercent,
+        ncbPercent: nextNcbPercent,
+        ncbDiscountAmount: priced.exact.ncbDiscount,
+        netPremium: priced.exact.taxableAmount,
+        gstRateBps: priced.gst.rateBps,
+        gstAmount: priced.exact.gstAmount,
+        premiumAmount: priced.exact.totalTermPremium,
+        coverageAmount: formatMinorUnits(toMinorUnits(coverageAmount)),
+        billingCycle,
+        durationMonths,
+        breakdown: {
+          currency: "INR",
+          factors: priced.factors,
+          gst: priced.gst,
+          addOns: priced.addOns,
+          amounts: priced.exact,
+          renewal: { claimFree, claimCount, previousNcbPercent, nextNcbPercent },
+        },
+      };
+    }
+  }
+
+  // Fallback for legacy policies without a linked PolicyPlan (exact BigInt math, never client price).
+  const baseNetUnits = toMinorUnits(existing.netPremium ?? existing.premiumAmount);
+  const proratedBaseUnits = divideMinorUnitsRoundHalfUp(baseNetUnits * BigInt(durationMonths), 12);
+  const ncbDiscountUnits = multiplyBpsRoundHalfUp(proratedBaseUnits, ncbBps);
+  const taxableUnits = proratedBaseUnits - ncbDiscountUnits;
+  const gstRateBps = Number(existing.gstRateBps || 0);
+  const gstUnits = multiplyBpsRoundHalfUp(taxableUnits, gstRateBps);
+  const totalUnits = taxableUnits + gstUnits;
+
+  return {
+    claimFree,
+    claimCount,
+    previousNcbPercent,
+    ncbPercent: nextNcbPercent,
+    ncbDiscountAmount: formatMinorUnits(ncbDiscountUnits),
+    netPremium: formatMinorUnits(taxableUnits),
+    gstRateBps,
+    gstAmount: formatMinorUnits(gstUnits),
+    premiumAmount: formatMinorUnits(totalUnits),
+    coverageAmount: formatMinorUnits(toMinorUnits(coverageAmount)),
+    billingCycle,
+    durationMonths,
+    breakdown: {
+      currency: "INR",
+      gst: { rateBps: gstRateBps, ratePercent: gstRateBps / 100, exempt: gstRateBps === 0 },
+      renewal: { claimFree, claimCount, previousNcbPercent, nextNcbPercent },
+    },
+  };
+}
+
+async function getRenewalPreview(user, id, options = {}) {
+  const existing = await prisma.policy.findUnique({
+    where: { id },
+    include: { customer: { select: { userId: true, agentId: true } } },
+  });
+  if (!existing) throw new NotFoundError("Policy not found");
+  assertCustomerAccess(user, existing.customer);
+
+  if (existing.status === "CANCELLED" || existing.status === "PENDING_PAYMENT") {
+    throw new BadRequestError(`Policy in status '${existing.status}' cannot be renewed`);
+  }
+
+  const windowDays = await getConfigNumber("policy.renewal_window_days_before", 60);
+  const daysUntilEnd = Math.ceil((new Date(existing.endDate).getTime() - Date.now()) / DAY_MS);
+  const calc = await computeRenewalPricing(prisma, existing, options);
+
+  return {
+    policyId: existing.id,
+    policyNumber: existing.policyNumber,
+    policyType: existing.policyType,
+    endDate: existing.endDate,
+    daysUntilEnd,
+    renewalWindowDaysBefore: windowDays,
+    eligibleNow: existing.status === "EXPIRED" || daysUntilEnd <= windowDays,
+    ...calc,
+    ncbDiscountAmount: toNumber(calc.ncbDiscountAmount),
+    netPremium: toNumber(calc.netPremium),
+    gstAmount: toNumber(calc.gstAmount),
+    premiumAmount: toNumber(calc.premiumAmount),
+    coverageAmount: toNumber(calc.coverageAmount),
+  };
+}
+
 async function renewPolicy(actor, id, data, context = {}) {
   if (!hasPermission(actor.role, "policy:renew")) {
     throw new ForbiddenError("You do not have permission to renew policies");
   }
 
-  const existing = await prisma.policy.findUnique({
-    where: { id },
-    include: {
-      customer: { include: { user: { select: { id: true, name: true, email: true } } } },
-      plan: true,
-    },
-  });
-  if (!existing) {
-    throw new NotFoundError("Policy not found");
-  }
-  assertCustomerAccess(actor, existing.customer);
-
-  if (existing.status === "CANCELLED") {
-    throw new BadRequestError("Cancelled policies cannot be renewed directly; create a new policy instead");
-  }
-
   const now = new Date();
-  const newStart = existing.endDate > now ? new Date(existing.endDate) : now;
-  const newEnd = addMonths(newStart, data.durationMonths || 12);
-
   const renewedId = await prisma.$transaction(async (tx) => {
+    await lockPolicyRow(tx, id);
+    const existing = await tx.policy.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        policyNumber: true,
+        policyType: true,
+        status: true,
+        customerId: true,
+        planId: true,
+        coverageAmount: true,
+        premiumAmount: true,
+        netPremium: true,
+        gstRateBps: true,
+        gstAmount: true,
+        deductible: true,
+        billingCycle: true,
+        endDate: true,
+        ncbPercent: true,
+        renewalSequence: true,
+        pricingBreakdown: true,
+      },
+    });
+    if (!existing) throw new NotFoundError("Policy not found");
+
+    const customer = await tx.customer.findUnique({
+      where: { id: existing.customerId },
+      select: { id: true, userId: true, agentId: true },
+    });
+    assertCustomerAccess(actor, customer);
+
+    if (existing.status === "CANCELLED" || existing.status === "PENDING_PAYMENT") {
+      throw new BadRequestError(`Policy in status '${existing.status}' cannot be renewed`);
+    }
+
+    const windowDays = await getConfigNumber("policy.renewal_window_days_before", 60, tx);
+    const daysUntilEnd = Math.ceil((new Date(existing.endDate).getTime() - now.getTime()) / DAY_MS);
+    if (existing.status !== "EXPIRED" && daysUntilEnd > windowDays) {
+      throw new BadRequestError(
+        `Policy cannot be renewed more than ${windowDays} days before expiry (${daysUntilEnd} days remaining)`,
+        null,
+        "RENEWAL_TOO_EARLY"
+      );
+    }
+
+    const calc = await computeRenewalPricing(tx, existing, data);
+    const newStart = existing.endDate > now ? new Date(existing.endDate) : now;
+    const newEnd = addMonths(newStart, calc.durationMonths);
+
     if (existing.status === "ACTIVE" && existing.endDate < now) {
       await tx.policy.update({
         where: { id: existing.id },
         data: { status: "EXPIRED" },
+        select: { id: true },
       });
     }
 
+    // Renewed policy starts in PENDING_PAYMENT and activates ONLY after verified payment.
     const created = await tx.policy.create({
       data: {
         customerId: existing.customerId,
@@ -677,19 +876,55 @@ async function renewPolicy(actor, id, data, context = {}) {
         renewedFromId: existing.id,
         policyNumber: generatePolicyNumber(),
         policyType: existing.policyType,
-        premiumAmount:
-          data.premiumAmount !== undefined ? data.premiumAmount : existing.premiumAmount,
-        coverageAmount:
-          data.coverageAmount !== undefined ? data.coverageAmount : existing.coverageAmount,
-        deductible: existing.deductible,
-        billingCycle: data.billingCycle || existing.billingCycle,
+        premiumAmount: calc.premiumAmount,
+        netPremium: calc.netPremium,
+        gstRateBps: calc.gstRateBps,
+        gstAmount: calc.gstAmount,
+        pricingBreakdown: calc.breakdown,
+        coverageAmount: calc.coverageAmount,
+        deductible: formatMinorUnits(toMinorUnits(existing.deductible)),
+        billingCycle: calc.billingCycle,
         startDate: newStart,
         endDate: newEnd,
-        status: "ACTIVE",
-        notes: data.notes || `Renewed from policy ${existing.policyNumber}`,
+        status: "PENDING_PAYMENT",
+        issuedAt: now,
+        ncbPercent: calc.ncbPercent,
+        ncbDiscountAmount: calc.ncbDiscountAmount,
+        renewalSequence: (existing.renewalSequence || 0) + 1,
+        notes:
+          data.notes ||
+          `Renewed from ${existing.policyNumber} (NCB: ${calc.ncbPercent}%, ${calc.claimFree ? "claim-free" : "reset after claim"})`,
         createdById: actor.id,
       },
+      select: {
+        id: true,
+        policyNumber: true,
+        billingCycle: true,
+        premiumAmount: true,
+        gstAmount: true,
+        endDate: true,
+      },
     });
+
+    const nominees = await tx.policyNominee.findMany({
+      where: { policyId: existing.id },
+      orderBy: { id: "asc" },
+    });
+    if (nominees.length > 0) {
+      await tx.policyNominee.createMany({
+        data: nominees.map((n) => ({
+          policyId: created.id,
+          name: n.name,
+          relationship: n.relationship,
+          dob: n.dob,
+          sharePercent: n.sharePercent,
+          guardianName: n.guardianName,
+          phone: n.phone,
+        })),
+      });
+    }
+
+    await generatePremiumSchedulesForPolicy(tx, created, newStart);
 
     await recordAudit(
       {
@@ -701,23 +936,30 @@ async function renewPolicy(actor, id, data, context = {}) {
           renewedFromId: existing.id,
           renewedFromNumber: existing.policyNumber,
           newPolicyNumber: created.policyNumber,
+          claimFree: calc.claimFree,
+          previousNcbPercent: calc.previousNcbPercent,
+          ncbPercent: calc.ncbPercent,
+          ncbDiscountAmount: calc.ncbDiscountAmount,
+          premiumAmount: calc.premiumAmount,
         },
         ipAddress: context.ipAddress,
       },
       tx
     );
 
-    await createNotification(
-      {
-        userId: existing.customer.userId,
-        type: "POLICY_RENEWED",
-        title: "Policy Renewed",
-        message: `Policy ${existing.policyNumber} was renewed as ${created.policyNumber}.`,
-        entityType: "Policy",
-        entityId: created.id,
-      },
-      tx
-    );
+    if (customer?.userId) {
+      await createNotification(
+        {
+          userId: customer.userId,
+          type: "POLICY_RENEWED",
+          title: "Renewal Policy Issued (Pending Payment)",
+          message: `Policy ${existing.policyNumber} was renewed as ${created.policyNumber} with ${calc.ncbPercent}% No-Claim Bonus. Complete verified payment to activate.`,
+          entityType: "Policy",
+          entityId: created.id,
+        },
+        tx
+      );
+    }
 
     return created.id;
   });
@@ -812,6 +1054,7 @@ module.exports = {
   getPolicyById,
   createPolicy,
   updatePolicy,
+  getRenewalPreview,
   renewPolicy,
   revivePolicy,
   cancelPolicy,

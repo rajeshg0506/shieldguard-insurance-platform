@@ -73,6 +73,9 @@ export function statusVariant(status) {
     case "CONVERTED":
     case "EARNED":
     case "SETTLED":
+    case "RESOLVED":
+    case "COMPLETED":
+    case "PARTIALLY_COMPLETED":
       return "success";
     case "UNDER_REVIEW":
     case "ASSESSMENT":
@@ -80,8 +83,11 @@ export function statusVariant(status) {
     case "SUBMITTED":
     case "UPCOMING":
     case "CLOSED":
+    case "IN_PROGRESS":
+    case "IN_REVIEW":
       return "info";
     case "PENDING":
+    case "OPEN":
     case "INTIMATED":
     case "DOCUMENTS_PENDING":
     case "PENDING_REVIEW":
@@ -98,6 +104,7 @@ export function statusVariant(status) {
     case "LAPSED":
     case "REVOKED":
     case "EXPIRED":
+    case "ESCALATED":
       return "danger";
     default:
       return "neutral";

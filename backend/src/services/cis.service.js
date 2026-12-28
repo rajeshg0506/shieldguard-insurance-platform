@@ -1,5 +1,6 @@
 const { toNumber } = require("../utils/money");
-const { getConfigNumber } = require("./config.service");
+const { getConfigNumber, getConfigValue } = require("./config.service");
+const { resolveFreelookWindow } = require("./cancellation.service");
 
 const EXCLUSIONS_BY_TYPE = Object.freeze({
   health: [
@@ -43,10 +44,14 @@ async function buildCustomerInformationSheet(policy) {
   const isLifeOrHealth = typeKey === "health" || typeKey === "life";
   const graceKey =
     policy.billingCycle === "MONTHLY" ? "policy.grace_days_monthly" : "policy.grace_days_other";
-  const [graceDays, freeLookDays] = await Promise.all([
+  const [graceDays, freeLookDays, freeLookBasisRaw] = await Promise.all([
     getConfigNumber(graceKey, policy.billingCycle === "MONTHLY" ? 15 : 30),
     getConfigNumber("policy.freelook_days_life_health", 30),
+    getConfigValue("policy.freelook_start_basis"),
   ]);
+  const freeLookWindow = resolveFreelookWindow(policy, freeLookDays, freeLookBasisRaw);
+  const basisLabel =
+    freeLookWindow.basis === "START_DATE" ? "policy start date" : "policy issue date";
 
   const gstRateBps = Number(policy.gstRateBps || 0);
   const gstNote =
@@ -82,8 +87,11 @@ async function buildCustomerInformationSheet(policy) {
     terms: {
       graceDays,
       freeLookDays: isLifeOrHealth ? freeLookDays : 0,
+      freeLookStartBasis: isLifeOrHealth ? freeLookWindow.basis : null,
+      freeLookAnchorDate: isLifeOrHealth ? freeLookWindow.anchorDate.toISOString().slice(0, 10) : null,
+      freeLookEligibleUntil: isLifeOrHealth ? freeLookWindow.eligibleUntil.toISOString().slice(0, 10) : null,
       freeLookNote: isLifeOrHealth
-        ? `Eligible for free-look cancellation within ${freeLookDays} days of payment/activation.`
+        ? `Eligible for free-look cancellation within ${freeLookDays} days from ${basisLabel} (${freeLookWindow.anchorDate.toISOString().slice(0, 10)}; eligible until ${freeLookWindow.eligibleUntil.toISOString().slice(0, 10)}).`
         : "Standard cancellation terms apply (free-look applies to life and health policies).",
     },
     exclusions: EXCLUSIONS_BY_TYPE[typeKey] || [

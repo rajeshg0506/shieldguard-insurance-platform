@@ -145,9 +145,9 @@ export default function CustomerDashboard({ onNavigate, onUnreadChange }) {
                 <tbody>
                   {stats.claimTimeline.map((c) => (
                     <tr key={c.id}>
-                      <td>
-                        <div className="cell-primary mono">{c.claimNumber}</div>
-                        <div className="cell-sub mono">{c.policyNumber}</div>
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        <div className="cell-primary mono" style={{ whiteSpace: "nowrap" }}>{c.claimNumber}</div>
+                        <div className="cell-sub mono" style={{ whiteSpace: "nowrap" }}>{c.policyNumber}</div>
                       </td>
                       <td>
                         <div>{formatCurrency(c.claimAmount)}</div>

@@ -9,6 +9,10 @@ const CONFIG_RULES = Object.freeze({
   "policy.grace_days_monthly": { type: "number", integer: true, min: 1, max: 90, default: "15" },
   "policy.grace_days_other": { type: "number", integer: true, min: 1, max: 180, default: "30" },
   "policy.freelook_days_life_health": { type: "number", integer: true, min: 0, max: 90, default: "30" },
+  "policy.freelook_start_basis": { type: "enum", values: ["ISSUE_DATE", "START_DATE"], default: "ISSUE_DATE" },
+  "policy.ncb_step_percent": { type: "number", integer: true, min: 0, max: 50, default: "10" },
+  "policy.ncb_max_percent": { type: "number", integer: true, min: 0, max: 50, default: "50" },
+  "policy.renewal_window_days_before": { type: "number", integer: true, min: 1, max: 180, default: "60" },
   "policy.reminder_days_before_due": { type: "number", integer: true, min: 1, max: 30, default: "7" },
   "policy.revival_window_days": { type: "number", integer: true, min: 30, max: 1825, default: "180" },
   "quote.expiry_days": { type: "number", integer: true, min: 1, max: 90, default: "7" },
@@ -23,6 +27,9 @@ const CONFIG_RULES = Object.freeze({
   "gst.auto_bps": { type: "number", integer: true, min: 0, max: 2800, default: "1800" },
   "gst.home_bps": { type: "number", integer: true, min: 0, max: 2800, default: "1800" },
   "gst.travel_bps": { type: "number", integer: true, min: 0, max: 2800, default: "1800" },
+  "grievance.sla_hours": { type: "number", integer: true, min: 1, max: 720, default: "336" },
+  "privacy.retention_years": { type: "number", integer: true, min: 1, max: 30, default: "7" },
+  "privacy.notice_version": { type: "string", minLength: 1, maxLength: 20, default: "1.0" },
 });
 
 const DEFAULT_CONFIGS = Object.fromEntries(
@@ -77,6 +84,25 @@ function validateConfigValue(key, rawValue) {
   if (rule.type === "boolean") {
     if (strValue !== "true" && strValue !== "false") {
       throw new BadRequestError(`Configuration '${key}' must be 'true' or 'false'`);
+    }
+    return strValue;
+  }
+
+  if (rule.type === "enum") {
+    if (!rule.values.includes(strValue)) {
+      throw new BadRequestError(
+        `Configuration '${key}' must be one of: ${rule.values.join(", ")}`
+      );
+    }
+    return strValue;
+  }
+
+  if (rule.type === "string") {
+    if (rule.minLength && strValue.length < rule.minLength) {
+      throw new BadRequestError(`Configuration '${key}' must be at least ${rule.minLength} character(s)`);
+    }
+    if (rule.maxLength && strValue.length > rule.maxLength) {
+      throw new BadRequestError(`Configuration '${key}' must be at most ${rule.maxLength} characters`);
     }
     return strValue;
   }

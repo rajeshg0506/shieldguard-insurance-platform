@@ -43,6 +43,11 @@ const update = async (req, res) => {
   });
 };
 
+const renewalPreview = async (req, res) => {
+  const data = await policyService.getRenewalPreview(req.user, req.validated.params.id);
+  res.json({ success: true, data });
+};
+
 const renew = async (req, res) => {
   const data = await policyService.renewPolicy(
     req.user,
@@ -148,6 +153,7 @@ module.exports = {
   getById,
   create,
   update,
+  renewalPreview,
   renew,
   revive,
   getSchedule,
