@@ -213,7 +213,9 @@ async function getPolicyById(user, id) {
     amount: toNumber(s.amount),
     gstAmount: toNumber(s.gstAmount || 0),
   }));
-  serialized.documents = policy.documents.map(({ filePath, ...doc }) => doc);
+  serialized.documents = policy.documents
+    .filter((doc) => !doc.deletedAt)
+    .map(({ filePath, storedName, deletedById, ...doc }) => doc);
 
   return serialized;
 }

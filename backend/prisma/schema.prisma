@@ -237,6 +237,7 @@ model User {
   tempPwRequests       TempPasswordRequest[] @relation("TempPwRequester")
   tempPwApprovals      TempPasswordRequest[] @relation("TempPwApprover")
   uploadedDocuments    Document[]        @relation("DocumentUploader")
+  deletedDocuments     Document[]        @relation("DocumentDeleter")
   createdInvitations   StaffInvitation[] @relation("InvitationCreator")
   acceptedInvitation   StaffInvitation?  @relation("InvitationAcceptedUser")
   commissions          Commission[]      @relation("AgentCommissions")
@@ -932,13 +933,16 @@ model Document {
   filePath   String
   mimeType   String           @default("application/octet-stream")
   fileSize   Int              @default(0)
-  category   DocumentCategory @default(OTHER)
-  uploadedAt DateTime         @default(now())
+  category    DocumentCategory @default(OTHER)
+  uploadedAt  DateTime         @default(now())
+  deletedAt   DateTime?
+  deletedById Int?
 
-  customer          Customer         @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  policy            Policy?          @relation(fields: [policyId], references: [id], onDelete: SetNull)
-  claim             Claim?           @relation(fields: [claimId], references: [id], onDelete: SetNull)
-  uploadedBy        User?            @relation("DocumentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  customer          Customer               @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  policy            Policy?                @relation(fields: [policyId], references: [id], onDelete: SetNull)
+  claim             Claim?                 @relation(fields: [claimId], references: [id], onDelete: SetNull)
+  uploadedBy        User?                  @relation("DocumentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  deletedBy         User?                  @relation("DocumentDeleter", fields: [deletedById], references: [id], onDelete: SetNull)
   paymentProofLinks PremiumPayment[]       @relation("PaymentProofDoc")
   kycLinks          KycRecord[]            @relation("KycDoc")
   claimDocRequests  ClaimDocumentRequest[] @relation("ClaimDocRequestLink")
@@ -946,6 +950,7 @@ model Document {
   @@index([customerId])
   @@index([policyId])
   @@index([claimId])
+  @@index([deletedAt])
 }
 
 model Notification {

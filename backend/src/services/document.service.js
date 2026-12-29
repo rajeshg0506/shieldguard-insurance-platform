@@ -1,6 +1,6 @@
 const fs = require("fs");
 const prisma = require("../config/prisma");
-const { BadRequestError, NotFoundError } = require("../utils/errors");
+const { BadRequestError, ConflictError, NotFoundError } = require("../utils/errors");
 const { assertCustomerAccess } = require("../utils/access");
 const { sanitizeDisplayFileName } = require("../utils/generators");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
@@ -10,7 +10,7 @@ const { recordAudit } = require("./audit.service");
 const logger = require("../utils/logger");
 
 function serializeDocument(doc) {
-  const { filePath, ...safe } = doc;
+  const { filePath, storedName, deletedById, ...safe } = doc;
   return safe;
 }
 
@@ -26,7 +26,7 @@ function safeUnlink(filePath) {
 
 async function listDocuments(user, query = {}) {
   const { page, limit, skip } = parsePagination(query, { limit: 20 });
-  const where = {};
+  const where = { deletedAt: null };
 
   if (user.role === "CUSTOMER") {
     where.customer = { userId: user.id };
@@ -163,7 +163,7 @@ async function getDocumentForDownload(actor, id) {
     where: { id },
     include: { customer: true },
   });
-  if (!doc) {
+  if (!doc || doc.deletedAt !== null) {
     throw new NotFoundError("Document not found");
   }
 
@@ -181,35 +181,70 @@ async function getDocumentForDownload(actor, id) {
 }
 
 async function deleteDocument(actor, id, context = {}) {
-  const doc = await prisma.document.findUnique({
-    where: { id },
-    include: { customer: true },
+  const doc = await prisma.$transaction(async (tx) => {
+    const existing = await tx.document.findUnique({
+      where: { id },
+      include: { customer: true },
+    });
+    if (!existing || existing.deletedAt !== null) {
+      throw new NotFoundError("Document not found");
+    }
+
+    assertCustomerAccess(actor, existing.customer);
+
+    if (existing.claimId !== null) {
+      throw new ConflictError(
+        "Evidence document attached to a claim cannot be deleted",
+        "DOCUMENT_IN_USE"
+      );
+    }
+
+    const [kycCount, claimDocReqCount, paymentProofCount] = await Promise.all([
+      tx.kycRecord.count({ where: { documentId: id } }),
+      tx.claimDocumentRequest.count({ where: { documentId: id } }),
+      tx.premiumPayment.count({ where: { proofDocumentId: id } }),
+    ]);
+
+    if (kycCount > 0) {
+      throw new ConflictError(
+        "Evidence document referenced by a KYC record cannot be deleted",
+        "DOCUMENT_IN_USE"
+      );
+    }
+    if (claimDocReqCount > 0) {
+      throw new ConflictError(
+        "Evidence document referenced by a claim document request cannot be deleted",
+        "DOCUMENT_IN_USE"
+      );
+    }
+    if (paymentProofCount > 0) {
+      throw new ConflictError(
+        "Evidence document referenced as offline payment proof cannot be deleted",
+        "DOCUMENT_IN_USE"
+      );
+    }
+
+    await tx.document.update({
+      where: { id },
+      data: {
+        deletedAt: new Date(),
+        deletedById: actor.id,
+      },
+    });
+
+    return existing;
   });
-  if (!doc) {
-    throw new NotFoundError("Document not found");
-  }
-
-  assertCustomerAccess(actor, doc.customer);
-
-  await prisma.document.delete({ where: { id } });
-
-  try {
-    const safePath = resolveSafeUploadPath(doc.storedName);
-    safeUnlink(safePath);
-  } catch {
-    safeUnlink(doc.filePath);
-  }
 
   await recordAudit({
     actorId: actor.id,
-    action: "DOCUMENT_DELETED",
+    action: "DOCUMENT_SOFT_DELETED",
     entityType: "Document",
     entityId: id,
-    metadata: { category: doc.category },
+    metadata: { category: doc.category, retentionKept: true },
     ipAddress: context.ipAddress,
   });
 
-  return { deleted: true, id };
+  return { deleted: true, softDeleted: true, id };
 }
 
 module.exports = {

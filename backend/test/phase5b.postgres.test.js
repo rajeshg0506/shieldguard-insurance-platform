@@ -270,8 +270,11 @@ describe("Phase 5B + 5A fixes real-PostgreSQL security suite", { skip: !TEST_DB_
     });
     assert.equal(okRes.status, 201);
     const doc = (await okRes.json()).data;
-    assert.notEqual(doc.storedName, "valid.pdf");
-    assert.ok(fs.existsSync(path.join(tmpUploadDir, doc.storedName)));
+    assert.equal(doc.storedName, undefined, "API must never expose storedName");
+    assert.equal(doc.filePath, undefined, "API must never expose filePath");
+    const dbDoc = await prisma.document.findUnique({ where: { id: doc.id } });
+    assert.notEqual(dbDoc.storedName, "valid.pdf");
+    assert.ok(fs.existsSync(path.join(tmpUploadDir, dbDoc.storedName)));
 
     const dlRes = await fetch(`${baseUrl}/api/documents/${doc.id}/download`, {
       headers: { Authorization: `Bearer ${tokens.custA}` },
@@ -282,11 +285,11 @@ describe("Phase 5B + 5A fixes real-PostgreSQL security suite", { skip: !TEST_DB_
 
     // Malware scan hook fails closed on error & on infected verdict
     await assert.rejects(
-      () => scanUploadedFile(path.join(tmpUploadDir, doc.storedName), async () => { throw new Error("ClamAV down"); }),
+      () => scanUploadedFile(path.join(tmpUploadDir, dbDoc.storedName), async () => { throw new Error("ClamAV down"); }),
       /fail-closed/i
     );
     await assert.rejects(
-      () => scanUploadedFile(path.join(tmpUploadDir, doc.storedName), async () => ({ clean: false })),
+      () => scanUploadedFile(path.join(tmpUploadDir, dbDoc.storedName), async () => ({ clean: false })),
       /malware/i
     );
   });
