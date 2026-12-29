@@ -127,7 +127,10 @@ const refresh = async (req, res) => {
       },
     });
   } catch (err) {
-    clearAuthCookies(res, { secure: cookieSecureFlag() });
+    // Fix #1: NEVER clear cookies on benign REFRESH_RACE_RETRY — the winning tab just set fresh cookies!
+    if (err?.code !== "REFRESH_RACE_RETRY") {
+      clearAuthCookies(res, { secure: cookieSecureFlag() });
+    }
     throw err;
   }
 };
@@ -319,11 +322,18 @@ const logoutAll = async (req, res) => {
   });
 };
 
+const acceptInvitationMfaStart = async (req, res) => {
+  const data = await adminService.startInvitationMfa(req.body.token, { ipAddress: req.ip });
+  res.json({ success: true, data });
+};
+
 const acceptInvitation = async (req, res) => {
   const user = await adminService.acceptInvitation(req.body, { ipAddress: req.ip });
   res.status(201).json({
     success: true,
-    message: "Invitation accepted. Sign in to enroll mandatory TOTP MFA.",
+    message: user.totpEnabled
+      ? "Invitation accepted with MFA enabled. Save your recovery codes now — they are shown only once."
+      : "Invitation accepted. Sign in to enroll mandatory TOTP MFA.",
     data: { user },
   });
 };
@@ -343,6 +353,7 @@ module.exports = {
   confirmVerifyEmail,
   forgotPassword,
   resetPassword,
+  acceptInvitationMfaStart,
   acceptInvitation,
   getMe,
   updateProfile,

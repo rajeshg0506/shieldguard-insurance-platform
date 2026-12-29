@@ -13,7 +13,16 @@ const { bumpPasswordVersion } = require("../utils/session");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { MAX_PASSWORD_BYTES } = require("../validators/auth.validator");
 const { recordAudit } = require("./audit.service");
-const { sendStaffInvitation, sendMfaResetNotice } = require("../utils/mailer");
+const { sendStaffInvitation, sendMfaResetNotice, sendMfaEnrolledNotice, sendTempPasswordNotice } = require("../utils/mailer");
+const { encryptSecret, decryptSecret } = require("../utils/encryption");
+const {
+  generateTotpSecret,
+  verifyTotpCode,
+  buildOtpAuthUri,
+  generateRecoveryCodes,
+  computeRecoveryCodePrefix,
+  hashRecoveryCode,
+} = require("../utils/totp");
 
 function hashInviteToken(rawToken) {
   return crypto.createHash("sha256").update(String(rawToken)).digest("hex");
@@ -296,6 +305,33 @@ async function revokeInvitation(actor, id, context = {}) {
   return { revoked: true, id };
 }
 
+async function startInvitationMfa(token, context = {}) {
+  const tokenHash = hashInviteToken(token);
+  const now = new Date();
+  const invite = await prisma.staffInvitation.findUnique({ where: { tokenHash } });
+  if (!invite || invite.acceptedAt || invite.revokedAt || invite.expiresAt <= now) {
+    throw new BadRequestError("Invitation token is invalid, expired, or already used", "INVALID_INVITATION");
+  }
+  const secret = generateTotpSecret(20);
+  const encrypted = encryptSecret(secret, "v1");
+  await prisma.staffInvitation.update({
+    where: { id: invite.id },
+    data: { pendingTotpSecretEnc: encrypted },
+    select: { id: true },
+  });
+  await recordAudit({
+    actorId: null,
+    action: "STAFF_INVITATION_MFA_STARTED",
+    entityType: "StaffInvitation",
+    entityId: invite.id,
+    ipAddress: context.ipAddress,
+  });
+  return {
+    secret,
+    otpAuthUri: buildOtpAuthUri({ secret, email: invite.email }),
+  };
+}
+
 async function acceptInvitation(data, context = {}) {
   if (Buffer.byteLength(String(data.password || ""), "utf8") > MAX_PASSWORD_BYTES) {
     throw new BadRequestError(`Password must not exceed ${MAX_PASSWORD_BYTES} bytes in UTF-8`);
@@ -303,6 +339,26 @@ async function acceptInvitation(data, context = {}) {
 
   const tokenHash = hashInviteToken(data.token);
   const now = new Date();
+  const invitePreview = await prisma.staffInvitation.findUnique({ where: { tokenHash } });
+  if (!invitePreview || invitePreview.acceptedAt || invitePreview.revokedAt || invitePreview.expiresAt <= now) {
+    throw new BadRequestError("Invitation token is invalid, expired, or already used", "INVALID_INVITATION");
+  }
+
+  // Fix #3: If pendingTotpSecretEnc is set (or totpCode provided), validate TOTP atomically inside invite acceptance.
+  let totpCheck = null;
+  let recoveryCodes = [];
+  if (invitePreview.pendingTotpSecretEnc || data.totpCode) {
+    if (!invitePreview.pendingTotpSecretEnc || !data.totpCode) {
+      throw new BadRequestError("Start MFA enrollment and supply a valid 6-digit TOTP code before completing acceptance.", null, "MFA_CODE_REQUIRED");
+    }
+    const secret = decryptSecret(invitePreview.pendingTotpSecretEnc);
+    totpCheck = verifyTotpCode(secret, data.totpCode);
+    if (!totpCheck.valid) {
+      throw new BadRequestError("Invalid TOTP verification code. Invitation was not consumed.", null, "INVALID_MFA_CODE");
+    }
+    recoveryCodes = generateRecoveryCodes(10);
+  }
+
   const hashedPassword = await bcrypt.hash(data.password, getEnv().BCRYPT_SALT_ROUNDS);
 
   const user = await prisma.$transaction(async (tx) => {
@@ -325,6 +381,7 @@ async function acceptInvitation(data, context = {}) {
       throw new ConflictError("Invitation has already been used", "INVALID_INVITATION");
     }
 
+    const enrollNow = Boolean(totpCheck?.valid && invite.pendingTotpSecretEnc);
     const createdUser = await tx.user.create({
       data: {
         name: data.name || invite.name,
@@ -333,6 +390,10 @@ async function acceptInvitation(data, context = {}) {
         role: invite.role,
         isActive: true,
         passwordVersion: 1,
+        totpEnabled: enrollNow,
+        totpSecretEnc: enrollNow ? invite.pendingTotpSecretEnc : null,
+        totpEnabledAt: enrollNow ? now : null,
+        totpLastStep: enrollNow ? totpCheck.step : null,
       },
       select: {
         id: true,
@@ -340,13 +401,24 @@ async function acceptInvitation(data, context = {}) {
         email: true,
         role: true,
         isActive: true,
+        totpEnabled: true,
         createdAt: true,
       },
     });
 
+    if (enrollNow && recoveryCodes.length > 0) {
+      await tx.mfaRecoveryCode.createMany({
+        data: recoveryCodes.map((c) => ({
+          userId: createdUser.id,
+          codePrefix: computeRecoveryCodePrefix(c),
+          codeHash: hashRecoveryCode(c),
+        })),
+      });
+    }
+
     await tx.staffInvitation.update({
       where: { id: invite.id },
-      data: { acceptedUserId: createdUser.id },
+      data: { acceptedUserId: createdUser.id, pendingTotpSecretEnc: null },
     });
 
     await recordAudit(
@@ -355,7 +427,7 @@ async function acceptInvitation(data, context = {}) {
         action: "STAFF_INVITATION_ACCEPTED",
         entityType: "StaffInvitation",
         entityId: invite.id,
-        metadata: { role: createdUser.role, invitedById: invite.createdById },
+        metadata: { role: createdUser.role, invitedById: invite.createdById, mfaEnrolled: enrollNow },
         ipAddress: context.ipAddress,
       },
       tx
@@ -364,7 +436,10 @@ async function acceptInvitation(data, context = {}) {
     return createdUser;
   });
 
-  return user;
+  if (user.totpEnabled) {
+    await sendMfaEnrolledNotice({ to: user.email });
+  }
+  return recoveryCodes.length > 0 ? { ...user, recoveryCodes } : user;
 }
 
 async function unlockUser(actor, userId, context = {}) {
@@ -387,8 +462,8 @@ async function unlockUser(actor, userId, context = {}) {
   const updated = await prisma.$transaction(async (tx) => {
     const u = await tx.user.update({
       where: { id: userId },
-      data: { failedLoginAttempts: 0, lockoutUntil: null },
-      select: { id: true, role: true, isActive: true, failedLoginAttempts: true, lockoutUntil: true },
+      data: { failedLoginAttempts: 0, lockoutUntil: null, mfaFailedAttempts: 0, mfaLockoutUntil: null },
+      select: { id: true, role: true, isActive: true, failedLoginAttempts: true, lockoutUntil: true, mfaFailedAttempts: true, mfaLockoutUntil: true },
     });
     await recordAudit(
       {
@@ -466,6 +541,8 @@ async function approveTempPasswordReset(actor, targetUserId, context = {}) {
   const temporaryPassword = `Sg!${crypto.randomBytes(12).toString("base64url")}9`;
   const hashed = await bcrypt.hash(temporaryPassword, getEnv().BCRYPT_SALT_ROUNDS);
   const now = new Date();
+  const tempPasswordExpiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const targetUser = await prisma.user.findUnique({ where: { id: targetUserId }, select: { id: true, email: true, role: true } });
 
   await prisma.$transaction(async (tx) => {
     await tx.tempPasswordRequest.update({
@@ -478,6 +555,7 @@ async function approveTempPasswordReset(actor, targetUserId, context = {}) {
       data: {
         password: hashed,
         mustResetPassword: true,
+        tempPasswordExpiresAt,
         failedLoginAttempts: 0,
         lockoutUntil: null,
         passwordVersion: { increment: 1 },
@@ -501,7 +579,10 @@ async function approveTempPasswordReset(actor, targetUserId, context = {}) {
     );
   });
 
-  return { userId: targetUserId, requestId: pending.id, temporaryPassword, mustResetPassword: true };
+  if (targetUser?.role === "CUSTOMER") {
+    await sendTempPasswordNotice({ to: targetUser.email });
+  }
+  return { userId: targetUserId, requestId: pending.id, temporaryPassword, mustResetPassword: true, expiresAt: tempPasswordExpiresAt };
 }
 
 async function requestMfaReset(actor, targetUserId, reason, context = {}) {
@@ -616,5 +697,6 @@ module.exports = {
   createInvitation,
   listInvitations,
   revokeInvitation,
+  startInvitationMfa,
   acceptInvitation,
 };

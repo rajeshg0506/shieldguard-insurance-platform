@@ -515,6 +515,9 @@ async function getAdminDashboard(user) {
         action: {
           in: [
             "AUTH_LOGIN_FAILED",
+            "AUTH_ACCOUNT_LOCKED",
+            "MFA_ACCOUNT_LOCKED",
+            "MFA_VERIFY_LOCKED",
             "AUTH_REGISTER_DUPLICATE_IGNORED",
             "USER_DEACTIVATED",
             "CUSTOMER_DEACTIVATED",

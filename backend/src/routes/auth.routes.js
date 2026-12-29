@@ -31,6 +31,12 @@ router.post("/register", authLimiter, validate({ body: registerSchema }), authCo
 router.post("/login", strictAuthLimiter, validate({ body: loginSchema }), authController.login);
 router.post("/refresh", authLimiter, requireCsrfIfCookieAuth, authController.refresh);
 router.post(
+  "/accept-invitation/mfa-start",
+  strictAuthLimiter,
+  validate({ body: tokenOnlySchema }),
+  authController.acceptInvitationMfaStart
+);
+router.post(
   "/accept-invitation",
   authLimiter,
   validate({ body: acceptInvitationSchema }),

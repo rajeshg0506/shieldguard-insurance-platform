@@ -85,6 +85,7 @@ const acceptInvitationSchema = z
     token: z.string().trim().min(32, "Valid invitation token is required").max(256),
     name: z.string().trim().min(2).max(120).optional(),
     password: strongPasswordSchema,
+    totpCode: z.string().trim().regex(/^\d{6}$/, "Enter a valid 6-digit TOTP code").optional(),
   })
   .strict();
 

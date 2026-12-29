@@ -47,6 +47,21 @@ function renderTemplate(template, metadata = {}) {
       const html = `<p>Your two-factor authentication (MFA) was reset by two Administrators. All active sessions have been revoked. Enroll a new authenticator device at your next sign-in.</p>${footerHtml}`;
       return { text, html };
     }
+    case "mfa-enrolled": {
+      const text = `Two-factor authentication (TOTP MFA) was enrolled on your ShieldGuard account. If you did not do this, contact an Administrator immediately.${footerText}`;
+      const html = `<p>Two-factor authentication (TOTP MFA) was enrolled on your ShieldGuard account. If you did not do this, contact an Administrator immediately.</p>${footerHtml}`;
+      return { text, html };
+    }
+    case "mfa-recovery-used": {
+      const text = `A single-use MFA recovery code was used to sign in to your ShieldGuard account. If you did not do this, rotate your password and recovery codes immediately.${footerText}`;
+      const html = `<p>A single-use MFA recovery code was used to sign in to your ShieldGuard account. If you did not do this, rotate your password and recovery codes immediately.</p>${footerHtml}`;
+      return { text, html };
+    }
+    case "temp-password-issued": {
+      const text = `A temporary password was issued for your ShieldGuard account by two Administrators. It expires in 24 hours and must be changed immediately at first sign-in. Contact support for delivery.${footerText}`;
+      const html = `<p>A temporary password was issued for your ShieldGuard account by two Administrators. It expires in <strong>24 hours</strong> and must be changed immediately at first sign-in.</p>${footerHtml}`;
+      return { text, html };
+    }
     case "premium-reminder": {
       const text = `Premium installment ${metadata.billingPeriod} for policy ${metadata.policyNumber} (INR ${metadata.amountInr}) is due ${metadata.dueDate} (grace until ${metadata.graceUntil}).${footerText}`;
       const html = `<p>Installment <strong>${escapeHtml(metadata.billingPeriod)}</strong> for policy <code>${escapeHtml(metadata.policyNumber)}</code> (INR ${escapeHtml(metadata.amountInr)}) is due <strong>${escapeHtml(metadata.dueDate)}</strong> (grace until ${escapeHtml(metadata.graceUntil)}).</p>${footerHtml}`;
@@ -227,6 +242,33 @@ async function sendMfaResetNotice({ to }) {
   });
 }
 
+async function sendMfaEnrolledNotice({ to }) {
+  return sendMail({
+    to,
+    subject: "Security alert: MFA was enabled on your ShieldGuard account",
+    template: "mfa-enrolled",
+    metadata: {},
+  });
+}
+
+async function sendMfaRecoveryUsedNotice({ to }) {
+  return sendMail({
+    to,
+    subject: "Security alert: an MFA recovery code was used on your account",
+    template: "mfa-recovery-used",
+    metadata: {},
+  });
+}
+
+async function sendTempPasswordNotice({ to }) {
+  return sendMail({
+    to,
+    subject: "Security alert: a 24-hour temporary password was issued",
+    template: "temp-password-issued",
+    metadata: {},
+  });
+}
+
 module.exports = {
   sendMail,
   renderTemplate,
@@ -237,5 +279,8 @@ module.exports = {
   sendPasswordReset,
   sendAccountLockedNotice,
   sendMfaResetNotice,
+  sendMfaEnrolledNotice,
+  sendMfaRecoveryUsedNotice,
+  sendTempPasswordNotice,
   maskEmail,
 };

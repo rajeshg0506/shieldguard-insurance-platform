@@ -231,7 +231,7 @@ async function login(data, context = {}) {
 
   const valid = await bcrypt.compare(data.password, user.password);
 
-  if (!valid || !user.isActive) {
+  if (!valid || !user.isActive || (user.mustResetPassword && user.tempPasswordExpiresAt && new Date(user.tempPasswordExpiresAt) <= now)) {
     let lockedAt = null;
     if (!valid && user.isActive) {
       const [threshold, baseMinutes] = await Promise.all([
@@ -513,7 +513,7 @@ async function changePassword(userId, data, context = {}) {
   await prisma.$transaction(async (tx) => {
     await tx.user.update({
       where: { id: userId },
-      data: { password: hashedPassword, mustResetPassword: false, failedLoginAttempts: 0, lockoutUntil: null },
+      data: { password: hashedPassword, mustResetPassword: false, tempPasswordExpiresAt: null, failedLoginAttempts: 0, lockoutUntil: null },
     });
     await revokeAllUserSessions(userId, "PASSWORD_CHANGED", context, tx);
 
@@ -704,7 +704,7 @@ async function confirmPasswordReset(data, context = {}) {
     const hashedPassword = await bcrypt.hash(data.newPassword, saltRounds);
     await tx.user.update({
       where: { id: rec.userId },
-      data: { password: hashedPassword, mustResetPassword: false, failedLoginAttempts: 0, lockoutUntil: null },
+      data: { password: hashedPassword, mustResetPassword: false, tempPasswordExpiresAt: null, failedLoginAttempts: 0, lockoutUntil: null },
       select: { id: true },
     });
     await revokeAllUserSessions(rec.userId, "PASSWORD_RESET", context, tx);

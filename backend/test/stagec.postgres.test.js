@@ -220,4 +220,180 @@ describe("Stage C: MFA brute-force/challenge jti, indexed recovery codes, refres
     });
     assert.equal(res.status, 403, "Forged cookie+header CSRF not matching Session.csrfTokenHash must be rejected");
   });
+
+  it("Follow-up #1: 409 REFRESH_RACE_RETRY does NOT emit Set-Cookie clearing auth cookies", async () => {
+    const sess = await createSession(custUser, { mfaVerified: false });
+    const reqHeaders = {
+      Cookie: `sg_refresh=${sess.refreshToken}; sg_csrf=${sess.csrfToken}`,
+      "X-CSRF-Token": sess.csrfToken,
+    };
+    assert.equal((await apiJson("/api/auth/refresh", { method: "POST", headers: reqHeaders })).status, 200);
+    const race = await apiJson("/api/auth/refresh", { method: "POST", headers: reqHeaders });
+    assert.equal(race.status, 409);
+    assert.equal(race.json.code, "REFRESH_RACE_RETRY");
+    const cleared = (race.headers.getSetCookie ? race.headers.getSetCookie() : []).join(" ");
+    assert.equal(/Max-Age=0|Expires=Thu, 01 Jan 1970/i.test(cleared), false, "REFRESH_RACE_RETRY must NOT clear cookies");
+  });
+
+  it("Follow-up #2: MFA grace period allows ONLY enroll-only session, and blocks login completely after expiry", async () => {
+    const bcrypt = require("bcrypt");
+    const hash = await bcrypt.hash("StrongGracePass#99!", 4);
+    const graceStaff = await prisma.user.create({
+      data: {
+        name: "Grace Staff",
+        email: "sc-grace@test.local",
+        password: hash,
+        role: "UNDERWRITER",
+        isActive: true,
+        totpEnabled: false,
+        mfaGraceExpiresAt: new Date(Date.now() + 3 * 86400_000),
+        passwordVersion: 1,
+      },
+    });
+
+    // During grace -> restricted MFA_ENROLL_ONLY session (403 on normal routes)
+    const during = await apiJson("/api/auth/login", {
+      method: "POST",
+      body: { email: graceStaff.email, password: "StrongGracePass#99!" },
+    });
+    assert.equal(during.status, 200);
+    assert.equal(during.json.data.mfaEnrollmentRequired, true);
+    const duringCookie = (during.headers.getSetCookie ? during.headers.getSetCookie() : []).map((c) => c.split(";")[0]).join("; ");
+    const blocked = await apiJson("/api/policies", { headers: { Cookie: duringCookie } });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.json.code, "MFA_ENROLLMENT_REQUIRED");
+
+    // After grace expires -> login blocked completely until two-ADMIN MFA reset
+    await prisma.user.update({
+      where: { id: graceStaff.id },
+      data: { mfaGraceExpiresAt: new Date(Date.now() - 86400_000) },
+    });
+    const expired = await apiJson("/api/auth/login", {
+      method: "POST",
+      body: { email: graceStaff.email, password: "StrongGracePass#99!" },
+    });
+    assert.equal(expired.status, 401);
+    assert.equal(expired.json.code, "MFA_ENROLLMENT_EXPIRED");
+  });
+
+  it("Follow-up #3: invitation acceptance enrolls TOTP MFA atomically and returns 10 recovery codes once", async () => {
+    const adminService = require("../src/services/admin.service");
+    const inv = await adminService.createInvitation(adm1, {
+      email: "sc-invited-uw@test.local",
+      name: "Invited UW",
+      role: "UNDERWRITER",
+      expiresInHours: 24,
+    });
+    const mfaStart = await apiJson("/api/auth/accept-invitation/mfa-start", {
+      method: "POST",
+      body: { token: inv.inviteToken },
+    });
+    assert.equal(mfaStart.status, 200);
+    assert.ok(mfaStart.json.data.secret);
+
+    // Wrong code -> rejected, invite NOT consumed, no session issued
+    const badAcc = await apiJson("/api/auth/accept-invitation", {
+      method: "POST",
+      body: { token: inv.inviteToken, password: "InvitedStrong#2026!", totpCode: "000000" },
+    });
+    assert.equal(badAcc.status, 400);
+
+    // Valid code -> user created with totpEnabled=true + 10 recovery codes once
+    const goodCode = computeTotpAtStep(mfaStart.json.data.secret, Math.floor(Date.now() / 1000 / 30));
+    const okAcc = await apiJson("/api/auth/accept-invitation", {
+      method: "POST",
+      body: { token: inv.inviteToken, password: "InvitedStrong#2026!", totpCode: goodCode },
+    });
+    assert.equal(okAcc.status, 201);
+    assert.equal(okAcc.json.data.user.totpEnabled, true);
+    assert.equal(okAcc.json.data.user.recoveryCodes.length, 10);
+  });
+
+  it("Follow-up #4: temporary password expires after 24 hours", async () => {
+    const s1 = await createSession(adm1, { mfaVerified: true });
+    const s2 = await createSession(adm2, { mfaVerified: true });
+    const reqRes = await apiJson(`/api/admin/users/${custUser.id}/temp-password/request`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${s1.accessToken}` },
+      body: { reason: "Customer recovery" },
+    });
+    assert.equal(reqRes.status, 201);
+    const appRes = await apiJson(`/api/admin/users/${custUser.id}/temp-password/approve`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${s2.accessToken}` },
+    });
+    assert.equal(appRes.status, 200);
+    const tempPw = appRes.json.data.temporaryPassword;
+    assert.ok(appRes.json.data.expiresAt);
+
+    // Backdate expiry past 24h -> login rejected
+    await prisma.user.update({
+      where: { id: custUser.id },
+      data: { tempPasswordExpiresAt: new Date(Date.now() - 60_000) },
+    });
+    const expLogin = await apiJson("/api/auth/login", {
+      method: "POST",
+      body: { email: custUser.email, password: tempPw },
+    });
+    assert.equal(expLogin.status, 401);
+  });
+
+  it("Follow-up #5: password re-login does NOT reset MFA failure counter, ADMIN unlock clears it & alerts appear on Admin dashboard", async () => {
+    const bcrypt = require("bcrypt");
+    const { generateTotpSecret } = require("../src/utils/totp");
+    const { encryptSecret } = require("../src/utils/encryption");
+    const hash = await bcrypt.hash("StrongMfaCnt#99!", 4);
+    const sec = generateTotpSecret(20);
+    const target = await prisma.user.create({
+      data: {
+        name: "MFA Counter User",
+        email: "sc-mfacnt@test.local",
+        password: hash,
+        role: "FINANCE",
+        isActive: true,
+        totpEnabled: true,
+        totpSecretEnc: encryptSecret(sec, "v1"),
+        passwordVersion: 1,
+      },
+    });
+
+    const login1 = await apiJson("/api/auth/login", { method: "POST", body: { email: target.email, password: "StrongMfaCnt#99!" } });
+    for (let i = 0; i < 3; i += 1) {
+      await apiJson("/api/auth/mfa/verify", {
+        method: "POST",
+        body: { challengeToken: login1.json.data.challengeToken, code: "000000" },
+      });
+    }
+    // Re-login with valid password -> mfaFailedAttempts MUST remain 3!
+    const login2 = await apiJson("/api/auth/login", { method: "POST", body: { email: target.email, password: "StrongMfaCnt#99!" } });
+    assert.equal(login2.status, 200);
+    const mid = await prisma.user.findUnique({ where: { id: target.id } });
+    assert.equal(mid.mfaFailedAttempts, 3, "Password login must NOT reset mfaFailedAttempts");
+
+    // 2 more failures -> MFA lockout (threshold 5)
+    for (let i = 0; i < 2; i += 1) {
+      await apiJson("/api/auth/mfa/verify", {
+        method: "POST",
+        body: { challengeToken: login2.json.data.challengeToken, code: "000000" },
+      });
+    }
+    const locked = await prisma.user.findUnique({ where: { id: target.id } });
+    assert.ok(locked.mfaLockoutUntil && locked.mfaLockoutUntil > new Date());
+
+    // Admin dashboard securityAlerts must surface MFA_ACCOUNT_LOCKED
+    const sAdm = await createSession(adm1, { mfaVerified: true });
+    const dash = await apiJson("/api/dashboard/admin", { headers: { Authorization: `Bearer ${sAdm.accessToken}` } });
+    assert.equal(dash.status, 200);
+    assert.ok(dash.json.data.securityAlerts.some((a) => a.action === "MFA_ACCOUNT_LOCKED"));
+
+    // ADMIN unlock clears MFA lockout too
+    const unl = await apiJson(`/api/admin/users/${target.id}/unlock`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sAdm.accessToken}` },
+    });
+    assert.equal(unl.status, 200);
+    const afterUnl = await prisma.user.findUnique({ where: { id: target.id } });
+    assert.equal(afterUnl.mfaFailedAttempts, 0);
+    assert.equal(afterUnl.mfaLockoutUntil, null);
+  });
 });

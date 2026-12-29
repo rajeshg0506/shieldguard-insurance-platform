@@ -135,6 +135,8 @@ async function rotateRefreshSession(rawRefreshToken, { ipAddress = null, userAge
     throw new UnauthorizedError("Account is inactive", "ACCOUNT_INACTIVE");
   }
 
+  const graceSeconds = await getConfigNumber("auth.refresh_grace_seconds", 10);
+
   const rotated = await prisma.$transaction(async (tx) => {
     // Atomic single-use rotation claim; prevents concurrent double-refresh race.
     const claimed = await tx.session.updateMany({
@@ -142,6 +144,14 @@ async function rotateRefreshSession(rawRefreshToken, { ipAddress = null, userAge
       data: { revokedAt: now, revokeReason: "ROTATED" },
     });
     if (claimed.count !== 1) {
+      const latest = await tx.session.findUnique({
+        where: { id: existing.id },
+        select: { revokedAt: true, revokeReason: true },
+      });
+      const elapsedMs = latest?.revokedAt ? now.getTime() - new Date(latest.revokedAt).getTime() : Infinity;
+      if (latest?.revokeReason === "ROTATED" && elapsedMs >= -1000 && elapsedMs <= graceSeconds * 1000) {
+        return { raceRetry: true };
+      }
       await tx.session.updateMany({
         where: { familyId: existing.familyId, revokedAt: null },
         data: { revokedAt: now, revokeReason: "REUSE_DETECTED" },
@@ -194,6 +204,12 @@ async function rotateRefreshSession(rawRefreshToken, { ipAddress = null, userAge
     throw new UnauthorizedError(
       "Refresh token reuse detected. All sessions in this login family have been revoked.",
       "TOKEN_REUSE_DETECTED"
+    );
+  }
+  if (rotated.raceRetry) {
+    throw new ConflictError(
+      "Session was just refreshed by another tab. Retry with the newest cookie.",
+      "REFRESH_RACE_RETRY"
     );
   }
 

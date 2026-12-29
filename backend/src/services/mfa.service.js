@@ -13,7 +13,7 @@ const {
 } = require("../utils/totp");
 const { recordAudit } = require("./audit.service");
 const { getConfigNumber } = require("./config.service");
-const { sendAccountLockedNotice } = require("../utils/mailer");
+const { sendAccountLockedNotice, sendMfaEnrolledNotice, sendMfaRecoveryUsedNotice } = require("../utils/mailer");
 
 const DUMMY_RECOVERY_HASH = hashRecoveryCode("DUMMY-CODE-0000");
 
@@ -122,6 +122,7 @@ async function confirmEnrollment(userId, code, context = {}) {
     return u;
   });
 
+  await sendMfaEnrolledNotice({ to: user.email });
   // Recovery codes are returned ONCE in plaintext and never stored unhashed.
   return { user: updated, recoveryCodes };
 }
@@ -252,6 +253,7 @@ async function verifyTotpOrRecovery(userId, code, context = {}) {
         return true;
       });
       if (claimed) {
+        await sendMfaRecoveryUsedNotice({ to: user.email });
         return { user, usedRecoveryCode: true };
       }
     }

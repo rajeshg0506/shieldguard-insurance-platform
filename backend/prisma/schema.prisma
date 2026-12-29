@@ -206,8 +206,9 @@ model User {
   totpSecretEnc       String?
   totpEnabledAt       DateTime?
   totpLastStep        Int?
-  mustResetPassword   Boolean   @default(false)
-  lastLoginAt         DateTime?
+  mustResetPassword     Boolean   @default(false)
+  tempPasswordExpiresAt DateTime?
+  lastLoginAt           DateTime?
 
   customer             Customer?
   assignedCustomers    Customer[]        @relation("AgentCustomers")
@@ -280,9 +281,10 @@ model StaffInvitation {
   id             Int       @id @default(autoincrement())
   email          String
   name           String
-  role           UserRole
-  tokenHash      String    @unique
-  expiresAt      DateTime
+  role                 UserRole
+  tokenHash            String    @unique
+  pendingTotpSecretEnc String?
+  expiresAt            DateTime
   acceptedAt     DateTime?
   revokedAt      DateTime?
   createdById    Int

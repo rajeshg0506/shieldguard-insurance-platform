@@ -48,7 +48,18 @@ async function trySilentRefresh() {
       },
       body: JSON.stringify({}),
     })
-      .then((res) => res.ok)
+      .then(async (res) => {
+        if (res.ok) return true;
+        if (res.status === 409) {
+          const body = await res.json().catch(() => null);
+          if (body?.code === "REFRESH_RACE_RETRY") {
+            // Winning tab just set fresh HttpOnly cookies; wait briefly and retry once.
+            await new Promise((r) => setTimeout(r, 150));
+            return true;
+          }
+        }
+        return false;
+      })
       .catch(() => false)
       .finally(() => {
         refreshInFlight = null;
