@@ -240,14 +240,13 @@ async function main() {
       pass("Flow 2: Staff mandatory TOTP MFA enrollment UI -> recovery codes -> Underwriter dashboard");
     }
 
-    // ---- Prepare bearer tokens for API workflow steps ----
-    const { issueAccessToken } = require(path.join(backendDir, "src/utils/session"));
-    const custTok = issueAccessToken(custUser);
-    const uw1Tok = issueAccessToken(uw1, { mfa: true });
-    const uw2Tok = issueAccessToken(uw2, { mfa: true });
-    const co1Tok = issueAccessToken(co1, { mfa: true });
-    const co2Tok = issueAccessToken(co2, { mfa: true });
-    const fin1Tok = issueAccessToken(fin1, { mfa: true });
+    // ---- Prepare bearer tokens backed by real Session rows (Stage C5 requires sid + typ="access") ----
+    const custTok = (await createSession(custUser, { mfaVerified: false })).accessToken;
+    const uw1Tok = (await createSession(uw1, { mfaVerified: true })).accessToken;
+    const uw2Tok = (await createSession(uw2, { mfaVerified: true })).accessToken;
+    const co1Tok = (await createSession(co1, { mfaVerified: true })).accessToken;
+    const co2Tok = (await createSession(co2, { mfaVerified: true })).accessToken;
+    const fin1Tok = (await createSession(fin1, { mfaVerified: true })).accessToken;
 
     // ---- FLOW 3: Buy policy -> Razorpay order -> signed test webhook -> ACTIVE ----
     let boughtPolicyId;

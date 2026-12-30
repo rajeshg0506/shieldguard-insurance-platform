@@ -5,7 +5,7 @@
 cd backend
 npm test
 ```
-Uses Node's built-in `node:test`. Runs `test/core.test.js`, `test/api.test.js`, and `test/workflows.test.js`. The real-PostgreSQL test files skip safely unless `TEST_DATABASE_URL` (database name ending in `_test`) is provided.
+Uses Node's built-in `node:test`. Runs `test/core.test.js`, `test/api.test.js`, `test/workflows.test.js`, `test/stagea.test.js`, and `test/accessControl.test.js` (E2 role-by-permission segregation matrix + E3 router `requirePermission` scan). Latest local run: **`39/39` passed** (`0` failed). The 15 real-PostgreSQL test files skip safely unless `TEST_DATABASE_URL` (database name ending in `_test`) is provided.
 
 ## Real PostgreSQL Integration Tests
 Always point `TEST_DATABASE_URL` at a **separate** `*_test` database (the test files refuse to run against `DATABASE_URL` or any database not ending in `_test`):
@@ -20,6 +20,10 @@ Always point `TEST_DATABASE_URL` at a **separate** `*_test` database (the test f
 - `backend/test/phase5b.postgres.test.js` (5A fixes: identical `401` lockout response, ADMIN/peer-ADMIN unlock, restricted `MFA_ENROLL_ONLY` session returning `403` everywhere else, `Referrer-Policy: no-referrer`, fail-closed limiter returning `503`, CORS `*` startup ban; Phase 5B: upload magic-byte spoofing reject + private storage + `attachment`/`nosniff` + fail-closed malware hook, AES-256-GCM key versioning + migration dry-run/execute + masked outputs + zero-PII audited view, append-only `AuditLog` trigger allowing deactivation, `sanitizeAuditMetadata`, `Idempotency-Key` replay & `409` conflict)
 - `backend/test/phase6a.postgres.test.js` (concurrent same-key `Idempotency-Key` atomic claim, `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff` on document/PDF/CSV downloads, PostgreSQL advisory locking preventing duplicate concurrent job execution, AES-256-GCM encrypted DB + uploads backup & SHA-256 restore test, production `DATA_ENCRYPTION_KEY` validation & mail templates/safe disabled mode)
 - `backend/test/phase6b.postgres.test.js` (connects directly as non-owner `sg_app` role after `applyAppGrants()`: verifies `SELECT`/`INSERT` on `AuditLog` succeed while `UPDATE`/`DELETE` on `AuditLog` fail with SQLSTATE `42501` (`REVOKE`), and `ALTER TABLE`/`DROP TABLE` fail with `42501`; verifies `/api/metrics` returns `401` unauth, `403` `CUSTOMER`, `200` JSON/Prometheus for `ADMIN` and `METRICS_TOKEN`)
+- `backend/test/stageb.postgres.test.js` (schedule-only payments, settlement reuse, late capture & `CAPTURED_NOT_SETTLED` mismatch maker-checker, retryable unknown `order_id`, cumulative `PaymentRefund` cap, commission reversal, `VOID` cleanup & legacy demo password scripts, `mustResetPassword` + 2-ADMIN temp password, triple-race settlement, UW fraud cancel inside free-look)
+- `backend/test/stagec.postgres.test.js` (per-account MFA lockout across IPs + single-use `jti` challenge, indexed HMAC recovery code prefixes, 2-ADMIN MFA reset, 10s refresh grace window + non-clearing `409 REFRESH_RACE_RETRY` + late replay revocation, strict `sid`/`typ` access token, session-bound `csrfTokenHash`, MFA grace period enroll-only vs post-expiry block, invite TOTP enrollment, 24h temp password expiry, password re-login preserving MFA counter + Admin alerts)
+- `backend/test/staged.postgres.test.js` (document delete blocks for `Claim`/`KycRecord`/`ClaimDocumentRequest`/offline payment proof, soft delete retaining file on disk + hidden from list/download + `DOCUMENT_SOFT_DELETED` audit, ownership enforcement & zero `storedName`/`filePath` leak)
+- `backend/test/stagee.postgres.test.js` (`document.soft_delete_retention_days` purge job respecting `legalHold`, ADMIN-only audited soft-deleted retrieval, privacy erasure retaining statutory docs & soft-deleting personal `OTHER` docs with zero PII, policy cancellation outside free-look & cover/premium/term `PolicyChangeRequest` maker-checker)
 
 ```powershell
 $env:TEST_DATABASE_URL = "postgresql://USER:PASSWORD@localhost:5433/insurance_management_p3_test"
@@ -35,20 +39,23 @@ npm run lint
 npm run build
 ```
 
-## Playwright E2E & Automated Accessibility (`axe-core`)
+## Playwright E2E, 2-Tab Refresh Race & Automated Accessibility (`axe-core`)
 ```powershell
-npm --prefix e2e install
-npm --prefix e2e run test:e2e
+node e2e/run-e2e.js
+node e2e/run-refresh-race.js
 ```
-Runs against a fresh ephemeral PostgreSQL database (`insurance_management_e2e_tmp`) and headless Chrome/Chromium using `playwright-core` + `@axe-core/playwright` (`wcag2a`, `wcag2aa`).
-- **E2E Flows (6/6 passed):**
-  1. Public pages (`/`, `/products`, `/quote`, `/faq`, `/login`) render the `DEMO` banner and make **zero** `/api/auth/me` requests when no `sg_csrf` session cookie exists.
-  2. Staff mandatory TOTP MFA enrollment in the browser UI (`Manual Key` → 6-digit TOTP code → 10 recovery codes → Underwriter dashboard).
-  3. Buy policy (`Quote → KYC → Proposal + Nominees → UW approval → different-UW issue in PENDING_PAYMENT → Razorpay TEST order → HMAC-signed raw-body webhook → ACTIVE` verified in UI).
-  4. Claim dual approval (`co1 → SECOND_APPROVAL_REQUIRED → co2 → FINANCE payout → CLOSED` verified in UI).
-  5. Free-look cancellation (`request → UW approve → FINANCE refund payout → REFUND_PAID` verified in UI).
-  6. All 6 role dashboards isolated (API `403` on cross-role dashboard endpoint + UI `403` page on `/admin` for non-admins).
-- **Accessibility (`axe-core`, 11 pages audited):** Fixed all **13** initial violations (`5` critical missing `htmlFor`/`id` labels on `/quote`; `8` serious contrast issues via `--brand: #047857`, `--success: #065f46`, `--warn: #b45309`, `--danger: #be123c`, `--info: #1d4ed8`, `--text-muted: #526071`, `.nav-section-label: #94a3b8`) → **0 violations across all 11 audited pages** (`public:/`, `public:/products`, `public:/quote`, `public:/faq`, `public:/login`, and all 6 role dashboards).
+Re-run on **`2026-12-30`** (after updating `e2e/run-e2e.js` to back API tokens with real `Session` rows for Stage C5) against fresh ephemeral PostgreSQL databases and headless Chrome (`playwright-core` + `@axe-core/playwright`, `wcag2a`, `wcag2aa`):
+- **E2E Flows (`6/6` passed):**
+  1. Public pages render `DEMO` label, zero `/api/auth/me` `401` noise without session cookie, and `axe-core` audited.
+  2. Staff mandatory TOTP MFA enrollment UI → 10 recovery codes → Underwriter dashboard.
+  3. Buy policy (`Quote → KYC → Proposal + Nominees → UW approval → different-UW issue → Razorpay TEST order → signed raw-body webhook → ACTIVE` verified in UI).
+  4. Claim dual approval → Finance payout → `CLOSED` verified in UI.
+  5. Free-look cancellation → UW approval → Finance refund payout → `REFUND_PAID` verified in UI.
+  6. All 6 role dashboards isolated (API `403` on cross-role dashboard + UI `403` page + `axe-core` audited).
+- **2-Tab Concurrent Refresh Race (`e2e/run-refresh-race.js`, passed):**
+  - Two tabs in one browser context refreshing simultaneously returned **`[200, 409]`** and **both tabs stayed signed in** (`GET /api/auth/me` returned `200` on both).
+  - Replaying the old rotated refresh token after the 10s grace window returned `401` and **revoked the entire session family** (`remaining = 0`).
+- **Accessibility (`axe-core`, `11/11` pages audited):** **`0` violations across all 11 pages** (`public:/`, `public:/products`, `public:/quote`, `public:/faq`, `public:/login`, and all 6 role dashboards).
 
 ## Load Testing (`autocannon` & optional `k6`)
 ```powershell
@@ -56,8 +63,8 @@ npm --prefix e2e run test:load
 # Optional k6 script for staging hosts:
 # k6 run -e BASE_URL=https://localhost infra/load-test/k6-load-test.js
 ```
-Measured locally on Windows against a fresh ephemeral PostgreSQL 18 database (`insurance_management_load_tmp`, single Node process, `BCRYPT_SALT_ROUNDS=12`, `NODE_ENV=test`):
 
+### Run A: Raw Server/DB Capacity (`NODE_ENV=test`, rate limits OFF, `BCRYPT_SALT_ROUNDS=12`, Phase 6B baseline)
 | Endpoint | Conns | Duration | Total Reqs | Req/s Avg | Avg (ms) | p50 (ms) | p90 (ms) | p97.5 (ms) | p99 (ms) | 2xx / 4xx / 5xx |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `POST /api/public/quote` | 10 | 5.01s | 4,396 | 879.2 | 10.87 | 10 | 16 | 20 | 25 | 4396 / 0 / 0 |
@@ -65,14 +72,28 @@ Measured locally on Windows against a fresh ephemeral PostgreSQL 18 database (`i
 | `GET /api/dashboard` | 10 | 5.02s | 1,150 | 230.0 | 43.01 | 37 | 61 | 103 | 174 | 1150 / 0 / 0 |
 | `GET /api/policies` (10 policies) | 10 | 5.01s | 992 | 198.4 | 49.54 | 43 | 69 | 117 | 165 | 992 / 0 / 0 |
 
-**Observed limits & caveats:**
-- `POST /api/auth/login` is intentionally CPU-bound at **~10.4 req/s per Node instance** (`bcrypt` cost 12), which raises brute-force cost while keeping single-login p50 at ~405ms. Scale horizontally behind Nginx for higher concurrent sign-ins.
-- In production (`NODE_ENV=production`), PostgreSQL-backed rate limiters enforce strict per-IP caps (`429`) on `/api/public/quote` and `/api/auth/login` (plus per-account lockout backoff). The local `autocannon` run executed with `NODE_ENV=test` to measure raw server/DB capacity without hitting IP caps.
-- Post-window teardown logged pool-closed errors only from in-flight keep-alive sockets after the 5s timer ended (`0` errors / timeouts during measurement windows).
+### Run B: PostgreSQL-Backed Rate Limits **ON** (`NODE_ENV=development`, `BCRYPT_SALT_ROUNDS=12`, real `Session` `sid`, `2026-12-30`)
+*(Note: single local Node process + temporary PostgreSQL 18 DB; Docker composed stack was NOT run because Docker is not installed on this workstation.)*
 
-## Not Run Locally (Docker Unavailable on This Host)
-Because Docker CLI is not installed on this Windows workstation, the following steps were **not** executed locally and are automated in [.github/workflows/ci.yml](file:///f:/insurance-management-platform/.github/workflows/ci.yml) (`docker-compose-smoke` job on `ubuntu-latest`):
-- `docker compose --env-file .env.ci config --quiet`
-- `docker build --target migrator ./backend`, `--target runtime ./backend`, and `--target runtime ./frontend`
-- `docker run --rm shieldguard-backend:ci pg_dump --version` (verifying `postgresql18-client` matches `postgres:18-alpine`)
-- Full composed stack startup (`postgres` → `migrator` with automated `apply-app-grants.js` → `backend` → `scheduler` → `frontend` → HTTPS `proxy`) + `/api/health/live`, `/api/health/ready`, `/`, `/api/metrics` (`401` unauth), and `sg_app` `DELETE FROM "AuditLog"` denial smoke checks.
+| Endpoint | Conns | Duration | Total Reqs | Req/s Avg | Avg (ms) | p50 (ms) | p90 (ms) | p97.5 (ms) | p99 (ms) | 2xx / 429 / 5xx |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `POST /api/public/quote` | 10 | 5.03s | 4,408 | 881.6 | 10.87 | 8 | 16 | 26 | 36 | 20 / 4,388 / 0 |
+| `POST /api/auth/login` (`bcrypt` cost 12) | 5 | 5.01s | 2,661 | 532.2 | 8.87 | 4 | 8 | 12 | 20 | 20 / 2,641 / 0 |
+| `GET /api/dashboard` | 10 | 5.01s | 6,338 | 1,267.6 | 7.38 | 6 | 10 | 19 | 34 | 0 / 6,338 / 0 |
+| `GET /api/policies` (10 policies) | 10 | 5.00s | 7,747 | 1,549.4 | 5.94 | 6 | 8 | 11 | 13 | 0 / 7,747 / 0 |
+
+**Observed limits & findings:**
+- **Login throughput limit:** CPU-bound at **~10.4 req/s per Node instance** (`bcrypt` cost 12, Run A `p50 = 405ms`), and capped at **20 requests / 15 min per IP** by the fail-closed PostgreSQL-backed rate limiter (Run B: exactly `20` `2xx`, `2,641` `429`, `0` `5xx`, `0` timeouts/errors).
+- **Shared IP global budget:** `GET /api/dashboard` and `GET /api/policies` returned `0` `2xx` / all `429` in Run B because the same IP (`127.0.0.1`) had already exhausted the global `api` limiter (`300/15m`) during the `POST /api/public/quote` flood immediately before it.
+- **`express-rate-limit` warning observed:** `ERR_ERL_DOUBLE_COUNT` logged once when both the global `api` limiter and a route-level limiter incremented the same `127.0.0.1` hit count on a single request.
+
+## GitHub Actions CI & Not Run Locally
+- **GitHub Actions run `52732305383` (`main`, `719a57e`):**
+  - Passed on `ubuntu-latest` + PostgreSQL 18: install, secret scan, runtime `npm audit`, frontend lint & build, Prisma generate, mocked unit tests, zero-drift `prisma migrate diff`.
+  - Failed: `Run all real-PostgreSQL integration & security suites` (raw logs returned HTTP `403` without auth). Root cause found in `.github/workflows/ci.yml`: `TEST_DATABASE_URL` and `DATABASE_URL` were set to the exact same URL, which `postgres.integration.test.js` and `phase2.postgres.test.js` explicitly refuse. Fixed locally (not pushed yet pending repo privacy confirmation).
+  - Skipped: `Install Playwright & run 2-tab refresh race test` and `Docker Build, Compose Config & Composed Smoke Test`.
+- **Not run locally (Docker Desktop is NOT installed on this Windows host):**
+  - `docker compose --env-file .env.ci config --quiet`
+  - `docker build --target migrator ./backend`, `--target runtime ./backend`, `--target runtime ./frontend`
+  - `docker run --rm shieldguard-backend:ci pg_dump --version`
+  - Composed HTTPS stack startup (`postgres` → `migrator` w/ `apply-app-grants.js` → `backend` → `scheduler` → `frontend` → `proxy`) and smoke probes (`/api/health/live`, `/api/health/ready`, `/`, `/api/metrics`, `sg_app` `DELETE` denial).

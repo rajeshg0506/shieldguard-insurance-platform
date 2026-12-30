@@ -39,11 +39,19 @@ GET endpoints do not mutate database status. Run the status sync job on a schedu
 cd backend
 npm run job:status-sync
 ```
-This single job runs **all four** scheduled maintenance tasks:
+This single job runner (`src/jobs/runner.js`) executes **all five** advisory-locked maintenance tasks:
 1. Marks expired `ACTIVE` policies as `EXPIRED` (`syncExpiredPolicies`).
 2. Marks overdue pending payments as `OVERDUE` (`syncOverduePayments`).
 3. Advances `PremiumSchedule` rows (`UPCOMING → DUE → GRACE → LAPSED`), lapses unpaid policies past grace, and queues email/in-app premium reminders (`syncPremiumSchedules`, `sendPremiumReminders`).
 4. Automatically escalates `OPEN`/`IN_PROGRESS` grievance tickets past their SLA deadline (`escalateOverdueGrievances`).
+5. Runs daily reconciliation (`runDailyReconciliation`) and purges soft-deleted documents past `document.soft_delete_retention_days` (default `90`) while keeping any file with `legalHold = true` (`purgeSoftDeletedDocuments`).
+
+## Single Default Branch (`main`) Cleanup
+If both `main` and `master` exist on GitHub:
+1. Verify **Settings → Branches** on GitHub shows **`main`** as the default branch.
+2. Delete the redundant remote `master` branch in GitHub UI (**Branches** → trash icon next to `master`) or from the shell: `git push origin --delete master`.
+3. Locally switch to `main`: `git fetch origin; git checkout -B main origin/main; git branch -d master`.
+4. After deleting `master`, update `.github/workflows/ci.yml` to list only `branches: [main]`.
 
 Linux/Docker cron equivalent (hourly):
 ```cron

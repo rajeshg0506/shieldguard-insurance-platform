@@ -89,6 +89,7 @@ jobs:
           PGPASSWORD: ${{ env.POSTGRES_TEST_PASSWORD }}
         run: |
           set -euo pipefail
+          SENTINEL_DB_URL="postgresql://postgres:${PGPASSWORD}@127.0.0.1:5432/insurance_management_ci_test?schema=public"
           for suite in \
             postgres.integration.test.js \
             phase2.postgres.test.js \
@@ -111,7 +112,7 @@ jobs:
             psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${DB_NAME}\";"
             DB_URL="postgresql://postgres:${PGPASSWORD}@127.0.0.1:5432/${DB_NAME}?schema=public"
             DATABASE_URL="${DB_URL}" npx prisma migrate deploy
-            TEST_DATABASE_URL="${DB_URL}" DATABASE_URL="${DB_URL}" node --test "test/${suite}"
+            TEST_DATABASE_URL="${DB_URL}" DATABASE_URL="${SENTINEL_DB_URL}" node --test "test/${suite}"
             psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DB_NAME}' AND pid <> pg_backend_pid();"
             psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${DB_NAME}\";"
           done

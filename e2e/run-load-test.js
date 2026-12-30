@@ -64,6 +64,7 @@ function summarize(name, r) {
     latencyP99Ms: r.latency.p99,
     status2xx: r["2xx"],
     status4xx: r["4xx"],
+    status429: r.statusCodeStats?.["429"]?.count || 0,
     status5xx: r["5xx"],
     timeouts: r.timeouts,
     errors: r.errors,
@@ -96,8 +97,8 @@ async function main() {
     });
     if (mig.status !== 0) throw new Error(mig.stderr || mig.stdout);
 
-    // Note: BCRYPT_SALT_ROUNDS=12 matches production CPU cost!
-    process.env.NODE_ENV = "test";
+    // Note: NODE_ENV=development enables REAL PostgreSQL-backed rate limiters & BCRYPT_SALT_ROUNDS=12!
+    process.env.NODE_ENV = "development";
     process.env.DATABASE_URL = testUrl.toString();
     process.env.JWT_SECRET = crypto.randomBytes(32).toString("hex");
     process.env.KYC_HMAC_KEY = crypto.randomBytes(32).toString("hex");
@@ -110,7 +111,7 @@ async function main() {
     envMod.resetEnvCache();
     prisma = require(path.join(backendDir, "src/config/prisma"));
     const bcrypt = require(path.join(backendDir, "node_modules/bcrypt"));
-    const { issueAccessToken } = require(path.join(backendDir, "src/utils/session"));
+    const { createSession } = require(path.join(backendDir, "src/services/session.service"));
     const { createApp } = require(path.join(backendDir, "src/app"));
 
     const loadPassword = "LoadTestStrong#12!";
@@ -142,7 +143,8 @@ async function main() {
       });
     }
 
-    const token = issueAccessToken(custUser);
+    const sess = await createSession(custUser, { mfaVerified: false });
+    const token = sess.accessToken;
     const app = createApp();
     await new Promise((r) => { server = app.listen(port, "127.0.0.1", r); });
 
