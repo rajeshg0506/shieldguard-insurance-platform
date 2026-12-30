@@ -1,4 +1,5 @@
-const { rateLimit } = require("express-rate-limit");
+const crypto = require("crypto");
+const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const { getEnv } = require("../config/env");
 const { PostgresRateLimitStore } = require("./pgRateLimitStore");
 const logger = require("../utils/logger");
@@ -153,6 +154,23 @@ function createPublicQuoteLimiter(options = {}) {
   );
 }
 
+function createInvitationMfaLimiter() {
+  const opts = buildRateLimitOptions(
+    "invite-mfa",
+    15 * 60 * 1000,
+    5,
+    "Too many MFA setup attempts for this invitation. Please try again later.",
+    { failClosed: true }
+  );
+  opts.keyGenerator = (req) => {
+    const ipPart = ipKeyGenerator(req.ip || "unknown");
+    const rawTok = String(req.body?.token || "").trim();
+    const tokHash = rawTok ? crypto.createHash("sha256").update(rawTok).digest("hex").slice(0, 16) : "missing";
+    return `${ipPart}:${tokHash}`;
+  };
+  return wrapFailClosed(rateLimit(opts), "invite-mfa");
+}
+
 function createWebhookLimiter() {
   return rateLimit(
     buildRateLimitOptions(
@@ -172,5 +190,6 @@ module.exports = {
   wrapFailClosed,
   createSensitiveActionLimiter,
   createPublicQuoteLimiter,
+  createInvitationMfaLimiter,
   createWebhookLimiter,
 };

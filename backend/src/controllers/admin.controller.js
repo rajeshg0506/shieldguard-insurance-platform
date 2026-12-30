@@ -103,7 +103,23 @@ const approveTempPassword = async (req, res) => {
   );
   res.json({
     success: true,
-    message: "Temporary password issued (shown once). User must change it on first login.",
+    message:
+      data.deliveredVia === "EMAIL"
+        ? "Approved. A single-use 30-minute reset link was emailed to the user."
+        : "Approved. The requesting administrator may claim the one-time password once.",
+    data,
+  });
+};
+
+const claimTempPassword = async (req, res) => {
+  const data = await adminService.claimTempPassword(
+    req.user,
+    req.validated.params.id,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Temporary password claimed (shown once). User must change it on first login.",
     data,
   });
 };
@@ -140,6 +156,7 @@ module.exports = {
   unlockUser,
   requestTempPassword,
   approveTempPassword,
+  claimTempPassword,
   requestMfaReset,
   approveMfaReset,
   listInvitations,

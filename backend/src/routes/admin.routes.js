@@ -58,6 +58,13 @@ router.post(
   adminController.approveTempPassword
 );
 router.post(
+  "/users/:id/temp-password/claim",
+  adminWriteLimiter,
+  requirePermission("admin:users"),
+  validate({ params: idParamSchema }),
+  adminController.claimTempPassword
+);
+router.post(
   "/users/:id/mfa-reset/request",
   adminWriteLimiter,
   requirePermission("admin:users"),

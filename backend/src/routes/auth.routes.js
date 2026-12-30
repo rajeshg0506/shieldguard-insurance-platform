@@ -3,7 +3,7 @@ const authController = require("../controllers/auth.controller");
 const { authenticate } = require("../middleware/auth.middleware");
 const { requireCsrfIfCookieAuth } = require("../middleware/csrf.middleware");
 const { validate } = require("../middleware/validate.middleware");
-const { createAuthLimiter, createFailClosedAuthLimiter } = require("../middleware/rateLimit.middleware");
+const { createAuthLimiter, createFailClosedAuthLimiter, createInvitationMfaLimiter } = require("../middleware/rateLimit.middleware");
 const {
   registerSchema,
   loginSchema,
@@ -21,6 +21,7 @@ const {
 const router = express.Router();
 const authLimiter = createAuthLimiter();
 const strictAuthLimiter = createFailClosedAuthLimiter({ prefix: "auth-strict" });
+const inviteMfaLimiter = createInvitationMfaLimiter();
 
 function optionalAuthenticate(req, res, next) {
   if (req.body?.challengeToken) return next();
@@ -32,7 +33,7 @@ router.post("/login", strictAuthLimiter, validate({ body: loginSchema }), authCo
 router.post("/refresh", authLimiter, requireCsrfIfCookieAuth, authController.refresh);
 router.post(
   "/accept-invitation/mfa-start",
-  strictAuthLimiter,
+  inviteMfaLimiter,
   validate({ body: tokenOnlySchema }),
   authController.acceptInvitationMfaStart
 );

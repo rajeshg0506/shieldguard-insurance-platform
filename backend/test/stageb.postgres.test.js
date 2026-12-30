@@ -566,10 +566,13 @@ describe("Stage B: Payment correctness, webhook recovery, refund accumulation, c
       403
     );
 
-    // Admin 2 approves -> returns one-time temporary password & sets mustResetPassword
+    // Admin 2 approves -> approver NEVER receives temporaryPassword; Admin 1 claims ONCE
     const appRes = await apiJson(`/api/admin/users/${target.id}/temp-password/approve`, { method: "POST", token: adm2Tok });
     assert.equal(appRes.status, 200);
-    const tempPw = appRes.json.data.temporaryPassword;
+    assert.equal(appRes.json.data.temporaryPassword, undefined);
+    const claimRes = await apiJson(`/api/admin/users/${target.id}/temp-password/claim`, { method: "POST", token: adm1Tok });
+    assert.equal(claimRes.status, 200);
+    const tempPw = claimRes.json.data.temporaryPassword;
     assert.ok(tempPw && tempPw.length >= 14);
 
     // Login with temp password works, but app routes return 403 PASSWORD_RESET_REQUIRED

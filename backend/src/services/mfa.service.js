@@ -129,41 +129,84 @@ async function confirmEnrollment(userId, code, context = {}) {
 
 async function verifyTotpOrRecovery(userId, code, context = {}) {
   const now = new Date();
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    include: { customer: true },
-  });
-  if (!user || !user.isActive || !user.totpEnabled || !user.totpSecretEnc) {
-    throw new UnauthorizedError("MFA is not configured on this account", "MFA_NOT_CONFIGURED");
-  }
+  const [threshold, baseMinutes] = await Promise.all([
+    getConfigNumber("auth.lockout_threshold", 5),
+    getConfigNumber("auth.lockout_minutes", 15),
+  ]);
 
-  // C1: Per-account MFA lockout check (applies regardless of source IP!)
-  if (user.mfaLockoutUntil && new Date(user.mfaLockoutUntil) > now) {
-    await recordAudit({
-      actorId: userId,
-      action: "MFA_VERIFY_LOCKED",
-      entityType: "User",
-      entityId: userId,
-      ipAddress: context.ipAddress,
+  // G1: Atomically lock User (+ MfaChallenge if present), check lockout/attempts, and RESERVE 1 slot
+  // BEFORE running TOTP or scrypt so 100 parallel guesses can evaluate at most `threshold` codes.
+  const reserved = await prisma.$transaction(async (tx) => {
+    if (typeof tx.$queryRaw === "function") {
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+      if (context.challengeJti) {
+        await tx.$queryRaw`SELECT id FROM "MfaChallenge" WHERE "jti" = ${context.challengeJti} FOR UPDATE`;
+      }
+    } else if (process.env.NODE_ENV !== "test") {
+      throw new Error("Row locking is required for MFA verification");
+    }
+
+    const user = await tx.user.findUnique({
+      where: { id: userId },
+      include: { customer: true },
     });
+    if (!user || !user.isActive || !user.totpEnabled || !user.totpSecretEnc) {
+      throw new UnauthorizedError("MFA is not configured on this account", "MFA_NOT_CONFIGURED");
+    }
+
+    if (user.mfaLockoutUntil && new Date(user.mfaLockoutUntil) > now) {
+      await recordAudit(
+        {
+          actorId: userId,
+          action: "MFA_VERIFY_LOCKED",
+          entityType: "User",
+          entityId: userId,
+          ipAddress: context.ipAddress,
+        },
+        tx
+      );
+      return { locked: true };
+    }
+
+    let challengeRow = null;
+    if (context.challengeJti) {
+      challengeRow = await tx.mfaChallenge.findUnique({ where: { jti: context.challengeJti } });
+      if (
+        !challengeRow ||
+        challengeRow.userId !== userId ||
+        challengeRow.consumedAt !== null ||
+        challengeRow.expiresAt <= now ||
+        challengeRow.attemptsUsed >= challengeRow.maxAttempts
+      ) {
+        throw new UnauthorizedError("MFA challenge is expired or exhausted. Please sign in again.", "INVALID_MFA_CHALLENGE");
+      }
+    }
+
+    const nextAttempts = (user.mfaFailedAttempts || 0) + 1;
+    const lockMinutes = computeMfaLockoutMinutes(nextAttempts, threshold, baseMinutes);
+    const mfaLockoutUntil = lockMinutes > 0 ? new Date(now.getTime() + lockMinutes * 60 * 1000) : null;
+
+    if (challengeRow) {
+      await tx.mfaChallenge.update({
+        where: { id: challengeRow.id },
+        data: { attemptsUsed: { increment: 1 } },
+        select: { id: true },
+      });
+    }
+    await tx.user.update({
+      where: { id: userId },
+      data: { mfaFailedAttempts: nextAttempts, mfaLockoutUntil },
+      select: { id: true },
+    });
+
+    return { locked: false, user, challengeRow, nextAttempts, lockMinutes, mfaLockoutUntil };
+  });
+
+  if (reserved.locked) {
     throw new UnauthorizedError("Invalid MFA or recovery code", "INVALID_MFA_CODE");
   }
 
-  // C1: Single-use, attempt-bounded challenge token check (jti)
-  let challengeRow = null;
-  if (context.challengeJti) {
-    challengeRow = await prisma.mfaChallenge.findUnique({ where: { jti: context.challengeJti } });
-    if (
-      !challengeRow ||
-      challengeRow.userId !== userId ||
-      challengeRow.consumedAt !== null ||
-      challengeRow.expiresAt <= now ||
-      challengeRow.attemptsUsed >= challengeRow.maxAttempts
-    ) {
-      throw new UnauthorizedError("MFA challenge is expired or exhausted. Please sign in again.", "INVALID_MFA_CHALLENGE");
-    }
-  }
-
+  const { user, challengeRow, nextAttempts, lockMinutes, mfaLockoutUntil } = reserved;
   const cleaned = String(code || "").trim();
   const isSixDigit = /^\d{6}$/.test(cleaned.replace(/\s+/g, ""));
 
@@ -172,14 +215,21 @@ async function verifyTotpOrRecovery(userId, code, context = {}) {
     const check = verifyTotpCode(secret, cleaned, { lastStep: user.totpLastStep });
     if (check.valid) {
       await prisma.$transaction(async (tx) => {
+        if (typeof tx.$queryRaw === "function") {
+          await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+        }
         if (challengeRow) {
           const consumed = await tx.mfaChallenge.updateMany({
             where: { id: challengeRow.id, consumedAt: null },
-            data: { consumedAt: now, attemptsUsed: { increment: 1 } },
+            data: { consumedAt: now },
           });
           if (consumed.count !== 1) {
             throw new UnauthorizedError("MFA challenge already used. Please sign in again.", "INVALID_MFA_CHALLENGE");
           }
+        }
+        const fresh = await tx.user.findUnique({ where: { id: userId }, select: { totpLastStep: true } });
+        if (fresh?.totpLastStep !== null && fresh?.totpLastStep !== undefined && check.step <= fresh.totpLastStep) {
+          throw new UnauthorizedError("Invalid MFA or recovery code", "INVALID_MFA_CODE");
         }
         await tx.user.update({
           where: { id: userId },
@@ -220,7 +270,7 @@ async function verifyTotpOrRecovery(userId, code, context = {}) {
         if (challengeRow) {
           const consumed = await tx.mfaChallenge.updateMany({
             where: { id: challengeRow.id, consumedAt: null },
-            data: { consumedAt: now, attemptsUsed: { increment: 1 } },
+            data: { consumedAt: now },
           });
           if (consumed.count !== 1) return false;
         }
@@ -259,39 +309,14 @@ async function verifyTotpOrRecovery(userId, code, context = {}) {
     }
   }
 
-  // Record failure against both challenge row and per-account MFA lockout counter.
-  const [threshold, baseMinutes] = await Promise.all([
-    getConfigNumber("auth.lockout_threshold", 5),
-    getConfigNumber("auth.lockout_minutes", 15),
-  ]);
-  const nextAttempts = (user.mfaFailedAttempts || 0) + 1;
-  const lockMinutes = computeMfaLockoutMinutes(nextAttempts, threshold, baseMinutes);
-  const mfaLockoutUntil = lockMinutes > 0 ? new Date(now.getTime() + lockMinutes * 60 * 1000) : null;
-
-  await prisma.$transaction(async (tx) => {
-    if (challengeRow) {
-      await tx.mfaChallenge.update({
-        where: { id: challengeRow.id },
-        data: { attemptsUsed: { increment: 1 } },
-        select: { id: true },
-      });
-    }
-    await tx.user.update({
-      where: { id: userId },
-      data: { mfaFailedAttempts: nextAttempts, mfaLockoutUntil },
-      select: { id: true },
-    });
-    await recordAudit(
-      {
-        actorId: userId,
-        action: lockMinutes > 0 ? "MFA_ACCOUNT_LOCKED" : "MFA_VERIFY_FAILED",
-        entityType: "User",
-        entityId: userId,
-        metadata: { mfaFailedAttempts: nextAttempts, lockMinutes },
-        ipAddress: context.ipAddress,
-      },
-      tx
-    );
+  // Slot was already atomically incremented under row lock; just record the failure audit & lockout email.
+  await recordAudit({
+    actorId: userId,
+    action: lockMinutes > 0 ? "MFA_ACCOUNT_LOCKED" : "MFA_VERIFY_FAILED",
+    entityType: "User",
+    entityId: userId,
+    metadata: { mfaFailedAttempts: nextAttempts, lockMinutes },
+    ipAddress: context.ipAddress,
   });
 
   if (mfaLockoutUntil) {

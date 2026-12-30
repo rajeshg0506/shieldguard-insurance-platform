@@ -13,7 +13,7 @@ const { bumpPasswordVersion } = require("../utils/session");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { MAX_PASSWORD_BYTES } = require("../validators/auth.validator");
 const { recordAudit } = require("./audit.service");
-const { sendStaffInvitation, sendMfaResetNotice, sendMfaEnrolledNotice, sendTempPasswordNotice } = require("../utils/mailer");
+const { sendStaffInvitation, sendMfaResetNotice, sendMfaEnrolledNotice, sendTempPasswordNotice, sendPasswordReset } = require("../utils/mailer");
 const { encryptSecret, decryptSecret } = require("../utils/encryption");
 const {
   generateTotpSecret,
@@ -314,9 +314,11 @@ async function startInvitationMfa(token, context = {}) {
   }
   const secret = generateTotpSecret(20);
   const encrypted = encryptSecret(secret, "v1");
+  // G3: pending TOTP setup secret expires after 15 minutes.
+  const pendingTotpSecretExpiresAt = new Date(now.getTime() + 15 * 60 * 1000);
   await prisma.staffInvitation.update({
     where: { id: invite.id },
-    data: { pendingTotpSecretEnc: encrypted },
+    data: { pendingTotpSecretEnc: encrypted, pendingTotpSecretExpiresAt },
     select: { id: true },
   });
   await recordAudit({
@@ -329,6 +331,7 @@ async function startInvitationMfa(token, context = {}) {
   return {
     secret,
     otpAuthUri: buildOtpAuthUri({ secret, email: invite.email }),
+    expiresAt: pendingTotpSecretExpiresAt,
   };
 }
 
@@ -344,12 +347,27 @@ async function acceptInvitation(data, context = {}) {
     throw new BadRequestError("Invitation token is invalid, expired, or already used", "INVALID_INVITATION");
   }
 
-  // Fix #3: If pendingTotpSecretEnc is set (or totpCode provided), validate TOTP atomically inside invite acceptance.
+  // G2: MFA enrollment is MANDATORY for every non-customer invitation.
   let totpCheck = null;
   let recoveryCodes = [];
-  if (invitePreview.pendingTotpSecretEnc || data.totpCode) {
+  if (invitePreview.role !== "CUSTOMER" || invitePreview.pendingTotpSecretEnc || data.totpCode) {
     if (!invitePreview.pendingTotpSecretEnc || !data.totpCode) {
-      throw new BadRequestError("Start MFA enrollment and supply a valid 6-digit TOTP code before completing acceptance.", null, "MFA_CODE_REQUIRED");
+      throw new BadRequestError(
+        "Start MFA enrollment and supply a valid 6-digit TOTP code before accepting a staff invitation.",
+        null,
+        "MFA_CODE_REQUIRED"
+      );
+    }
+    // G3: Reject expired pending TOTP setup secret (15-minute window).
+    if (
+      invitePreview.pendingTotpSecretExpiresAt &&
+      new Date(invitePreview.pendingTotpSecretExpiresAt) <= now
+    ) {
+      throw new BadRequestError(
+        "MFA setup window expired (15 minutes). Restart MFA setup to continue.",
+        null,
+        "MFA_SETUP_EXPIRED"
+      );
     }
     const secret = decryptSecret(invitePreview.pendingTotpSecretEnc);
     totpCheck = verifyTotpCode(secret, data.totpCode);
@@ -418,7 +436,7 @@ async function acceptInvitation(data, context = {}) {
 
     await tx.staffInvitation.update({
       where: { id: invite.id },
-      data: { acceptedUserId: createdUser.id, pendingTotpSecretEnc: null },
+      data: { acceptedUserId: createdUser.id, pendingTotpSecretEnc: null, pendingTotpSecretExpiresAt: null },
     });
 
     await recordAudit(
@@ -537,17 +555,75 @@ async function approveTempPasswordReset(actor, targetUserId, context = {}) {
     throw new ForbiddenError("You cannot approve a temporary password for your own account");
   }
 
-  // Generate a strong random one-time temporary password (shown ONCE in response, never stored plaintext).
-  const temporaryPassword = `Sg!${crypto.randomBytes(12).toString("base64url")}9`;
-  const hashed = await bcrypt.hash(temporaryPassword, getEnv().BCRYPT_SALT_ROUNDS);
   const now = new Date();
-  const tempPasswordExpiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
   const targetUser = await prisma.user.findUnique({ where: { id: targetUserId }, select: { id: true, email: true, role: true } });
+  const env = getEnv();
+  const mailEnabled = env.MAIL_PROVIDER && env.MAIL_PROVIDER !== "disabled";
+
+  // G4 Preferred path (mail enabled): send a single-use, 30-minute reset link to the user's email;
+  // NEVER reveal a password to either admin.
+  if (mailEnabled) {
+    const rawReset = crypto.randomBytes(32).toString("hex");
+    const resetHash = crypto.createHash("sha256").update(rawReset).digest("hex");
+    const expiresAt = new Date(now.getTime() + 30 * 60 * 1000);
+
+    await prisma.$transaction(async (tx) => {
+      await tx.tempPasswordRequest.update({
+        where: { id: pending.id },
+        data: { status: "APPROVED", deliveredVia: "EMAIL", approvedById: actor.id, approvedAt: now },
+        select: { id: true },
+      });
+      await tx.passwordResetToken.updateMany({
+        where: { userId: targetUserId, usedAt: null },
+        data: { usedAt: now },
+      });
+      await tx.passwordResetToken.create({
+        data: { userId: targetUserId, tokenHash: resetHash, expiresAt },
+        select: { id: true },
+      });
+      await tx.session.updateMany({
+        where: { userId: targetUserId, revokedAt: null },
+        data: { revokedAt: now, revokeReason: "ADMIN_PASSWORD_RESET" },
+      });
+      await recordAudit(
+        {
+          actorId: actor.id,
+          action: "TEMP_PASSWORD_APPROVED",
+          entityType: "User",
+          entityId: targetUserId,
+          metadata: { requestId: pending.id, deliveredVia: "EMAIL" },
+          ipAddress: context.ipAddress,
+        },
+        tx
+      );
+    });
+
+    await sendPasswordReset({ to: targetUser.email, expiresAt, resetToken: rawReset });
+    return {
+      userId: targetUserId,
+      requestId: pending.id,
+      deliveredVia: "EMAIL",
+      expiresAt,
+    };
+  }
+
+  // G4 Fallback when mail is disabled: approver ONLY confirms and NEVER sees the password.
+  // The password is encrypted at rest and can be claimed ONCE by the REQUESTING admin only.
+  const temporaryPassword = `Sg!${crypto.randomBytes(12).toString("base64url")}9`;
+  const hashed = await bcrypt.hash(temporaryPassword, env.BCRYPT_SALT_ROUNDS);
+  const tempPasswordExpiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const tempPasswordEnc = encryptSecret(temporaryPassword, "v1");
 
   await prisma.$transaction(async (tx) => {
     await tx.tempPasswordRequest.update({
       where: { id: pending.id },
-      data: { status: "APPROVED", approvedById: actor.id, approvedAt: now },
+      data: {
+        status: "APPROVED",
+        deliveredVia: "REQUESTER_CLAIM",
+        tempPasswordEnc,
+        approvedById: actor.id,
+        approvedAt: now,
+      },
       select: { id: true },
     });
     await tx.user.update({
@@ -572,7 +648,7 @@ async function approveTempPasswordReset(actor, targetUserId, context = {}) {
         action: "TEMP_PASSWORD_APPROVED",
         entityType: "User",
         entityId: targetUserId,
-        metadata: { requestId: pending.id, mustResetPassword: true },
+        metadata: { requestId: pending.id, mustResetPassword: true, deliveredVia: "REQUESTER_CLAIM" },
         ipAddress: context.ipAddress,
       },
       tx
@@ -582,7 +658,71 @@ async function approveTempPasswordReset(actor, targetUserId, context = {}) {
   if (targetUser?.role === "CUSTOMER") {
     await sendTempPasswordNotice({ to: targetUser.email });
   }
-  return { userId: targetUserId, requestId: pending.id, temporaryPassword, mustResetPassword: true, expiresAt: tempPasswordExpiresAt };
+  return {
+    userId: targetUserId,
+    requestId: pending.id,
+    deliveredVia: "REQUESTER_CLAIM",
+    mustResetPassword: true,
+    expiresAt: tempPasswordExpiresAt,
+  };
+}
+
+async function claimTempPassword(actor, targetUserId, context = {}) {
+  const row = await prisma.tempPasswordRequest.findFirst({
+    where: {
+      userId: targetUserId,
+      status: "APPROVED",
+      deliveredVia: "REQUESTER_CLAIM",
+      claimedAt: null,
+    },
+    orderBy: { approvedAt: "desc" },
+  });
+  if (!row || !row.tempPasswordEnc) {
+    throw new NotFoundError("No unclaimed temporary password available for this user");
+  }
+  if (Number(actor.id) !== Number(row.requestedById)) {
+    throw new ForbiddenError(
+      "Only the requesting administrator may claim this temporary password",
+      "TEMP_PASSWORD_CLAIM_FORBIDDEN"
+    );
+  }
+
+  const now = new Date();
+  const claimed = await prisma.$transaction(async (tx) => {
+    const upd = await tx.tempPasswordRequest.updateMany({
+      where: { id: row.id, claimedAt: null, requestedById: actor.id },
+      data: { claimedAt: now, tempPasswordEnc: null },
+    });
+    if (upd.count !== 1) return false;
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: "TEMP_PASSWORD_CLAIMED",
+        entityType: "User",
+        entityId: targetUserId,
+        metadata: { requestId: row.id },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+    return true;
+  });
+  if (!claimed) {
+    throw new NotFoundError("Temporary password has already been claimed");
+  }
+
+  const temporaryPassword = decryptSecret(row.tempPasswordEnc);
+  const targetUser = await prisma.user.findUnique({
+    where: { id: targetUserId },
+    select: { tempPasswordExpiresAt: true },
+  });
+  return {
+    userId: targetUserId,
+    requestId: row.id,
+    temporaryPassword,
+    mustResetPassword: true,
+    expiresAt: targetUser?.tempPasswordExpiresAt || null,
+  };
 }
 
 async function requestMfaReset(actor, targetUserId, reason, context = {}) {
@@ -692,6 +832,7 @@ module.exports = {
   unlockUser,
   requestTempPasswordReset,
   approveTempPasswordReset,
+  claimTempPassword,
   requestMfaReset,
   approveMfaReset,
   createInvitation,

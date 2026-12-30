@@ -20,10 +20,36 @@ export default function AcceptInvitationPage({ onDone }) {
     name: "",
     password: "",
     confirmPassword: "",
+    totpCode: "",
   });
+  const [mfaSetup, setMfaSetup] = useState(null);
+  const [startingMfa, setStartingMfa] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [acceptedUser, setAcceptedUser] = useState(null);
+
+  const handleStartMfa = async () => {
+    setError("");
+    const tok = form.token.trim();
+    if (tok.length < 32) {
+      setError("Paste your invitation token before starting authenticator setup");
+      return;
+    }
+    setStartingMfa(true);
+    try {
+      const res = await api.post(
+        "/auth/accept-invitation/mfa-start",
+        { token: tok },
+        { skipAuthRedirect: true }
+      );
+      setMfaSetup(res.data);
+      showToast("Authenticator key generated (valid for 15 minutes).");
+    } catch (err) {
+      setError(err.message || "Unable to start MFA setup");
+    } finally {
+      setStartingMfa(false);
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -32,16 +58,21 @@ export default function AcceptInvitationPage({ onDone }) {
       setError("Passwords do not match");
       return;
     }
+    if (!mfaSetup || !/^\d{6}$/.test(form.totpCode.trim())) {
+      setError("Start MFA setup and enter the 6-digit code from your authenticator app");
+      return;
+    }
     setSubmitting(true);
     try {
       const payload = {
         token: form.token.trim(),
         password: form.password,
+        totpCode: form.totpCode.trim(),
       };
       if (form.name.trim()) payload.name = form.name.trim();
       const res = await api.post("/auth/accept-invitation", payload, { skipAuthRedirect: true });
       setAcceptedUser(res.data);
-      showToast("Invitation accepted. You can now sign in.");
+      showToast("Invitation accepted with MFA enabled. Save your recovery codes.");
     } catch (err) {
       setError(err.message || "Unable to accept invitation");
     } finally {
@@ -52,7 +83,7 @@ export default function AcceptInvitationPage({ onDone }) {
   return (
     <div className="auth-page" style={{ gridTemplateColumns: "1fr" }}>
       <section className="auth-form-pane">
-        <div className="auth-card" style={{ maxWidth: 500 }}>
+        <div className="auth-card" style={{ maxWidth: 520 }}>
           <div className="brand-mark" style={{ marginBottom: 18 }}>
             <span className="brand-icon">
               <ShieldIcon size={18} />
@@ -62,10 +93,33 @@ export default function AcceptInvitationPage({ onDone }) {
 
           {acceptedUser ? (
             <div>
-              <h2>Account Activated</h2>
+              <h2>Account Activated with MFA</h2>
               <p className="auth-card-subtitle">
-                Your <strong>{acceptedUser.role}</strong> account ({acceptedUser.email}) is ready.
+                Your <strong>{acceptedUser.role}</strong> account ({acceptedUser.email}) is active with TOTP MFA enabled.
               </p>
+              {Array.isArray(acceptedUser.recoveryCodes) && acceptedUser.recoveryCodes.length > 0 && (
+                <div style={{ marginBottom: 16 }}>
+                  <p style={{ fontSize: "0.85rem", fontWeight: 600, marginBottom: 8 }}>
+                    Save these 10 single-use recovery codes now — they will not be shown again:
+                  </p>
+                  <div
+                    className="mono"
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1fr 1fr",
+                      gap: 6,
+                      padding: 12,
+                      background: "var(--surface-muted)",
+                      borderRadius: 8,
+                      fontSize: "0.82rem",
+                    }}
+                  >
+                    {acceptedUser.recoveryCodes.map((c) => (
+                      <span key={c}>{c}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
               <button
                 type="button"
                 className="btn btn-primary"
@@ -79,7 +133,7 @@ export default function AcceptInvitationPage({ onDone }) {
             <>
               <h2>Accept Staff Invitation</h2>
               <p className="auth-card-subtitle">
-                Paste the one-time token provided by your administrator and choose a password.
+                MFA enrollment is mandatory for all staff accounts. Paste your one-time token, set up your authenticator app, choose a password, and confirm with a 6-digit code.
               </p>
 
               {error && <div className="form-error">{error}</div>}
@@ -96,6 +150,48 @@ export default function AcceptInvitationPage({ onDone }) {
                     value={form.token}
                     onChange={(e) => setForm((p) => ({ ...p, token: e.target.value }))}
                     placeholder="Paste 64-character invitation token"
+                  />
+                </div>
+                <div className="form-field full">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={startingMfa}
+                    onClick={handleStartMfa}
+                    style={{ width: "100%" }}
+                  >
+                    {startingMfa ? "Generating key..." : mfaSetup ? "Regenerate Authenticator Key" : "1. Start MFA Setup (Required)"}
+                  </button>
+                  {mfaSetup && (
+                    <div
+                      style={{
+                        marginTop: 8,
+                        padding: 10,
+                        borderRadius: 8,
+                        border: "1px solid var(--border)",
+                        background: "var(--surface-muted)",
+                        fontSize: "0.82rem",
+                      }}
+                    >
+                      <div>Add this secret to your authenticator app (expires in 15 min):</div>
+                      <div className="mono" style={{ fontWeight: 700, marginTop: 4, wordBreak: "break-all" }}>
+                        {mfaSetup.secret}
+                      </div>
+                    </div>
+                  )}
+                </div>
+                <div className="form-field full">
+                  <label htmlFor="invite-totp">2. 6-Digit Authenticator Code</label>
+                  <input
+                    id="invite-totp"
+                    required
+                    inputMode="numeric"
+                    maxLength={6}
+                    autoComplete="one-time-code"
+                    className="mono"
+                    value={form.totpCode}
+                    onChange={(e) => setForm((p) => ({ ...p, totpCode: e.target.value.replace(/\D/g, "").slice(0, 6) }))}
+                    placeholder="000000"
                   />
                 </div>
                 <div className="form-field full">
@@ -135,8 +231,8 @@ export default function AcceptInvitationPage({ onDone }) {
                   />
                 </div>
                 <div className="form-field full" style={{ display: "flex", gap: 10, marginTop: 6 }}>
-                  <button type="submit" className="btn btn-primary" disabled={submitting} style={{ flex: 1 }}>
-                    {submitting ? "Activating..." : "Activate Account"}
+                  <button type="submit" className="btn btn-primary" disabled={submitting || !mfaSetup} style={{ flex: 1 }}>
+                    {submitting ? "Activating..." : "Activate Account with MFA"}
                   </button>
                   <button type="button" className="btn btn-secondary" onClick={onDone}>
                     Back to Sign In

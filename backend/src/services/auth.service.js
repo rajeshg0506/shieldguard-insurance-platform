@@ -215,67 +215,101 @@ async function login(data, context = {}) {
     throw new UnauthorizedError(GENERIC_LOGIN_ERROR, "INVALID_CREDENTIALS");
   }
 
-  if (user.lockoutUntil && new Date(user.lockoutUntil) > now) {
-    const dummyHash = await getDummyPasswordHash(saltRounds);
-    await bcrypt.compare(data.password, dummyHash);
-    await recordAudit({
-      actorId: user.id,
-      action: "AUTH_LOGIN_LOCKED",
-      entityType: "User",
-      entityId: user.id,
-      ipAddress: context.ipAddress,
-    });
-    // Return IDENTICAL status/code/message as unknown email & wrong password (no enumeration).
-    throw new UnauthorizedError(GENERIC_LOGIN_ERROR, "INVALID_CREDENTIALS");
-  }
+  // G1: Atomically lock User row, check lockout, and RESERVE 1 failure slot BEFORE bcrypt.compare
+  // so 30 parallel wrong passwords can evaluate at most `threshold` real hashes.
+  const [threshold, baseMinutes] = await Promise.all([
+    getConfigNumber("auth.lockout_threshold", 5),
+    getConfigNumber("auth.lockout_minutes", 15),
+  ]);
 
-  const valid = await bcrypt.compare(data.password, user.password);
-
-  if (!valid || !user.isActive || (user.mustResetPassword && user.tempPasswordExpiresAt && new Date(user.tempPasswordExpiresAt) <= now)) {
-    let lockedAt = null;
-    if (!valid && user.isActive) {
-      const [threshold, baseMinutes] = await Promise.all([
-        getConfigNumber("auth.lockout_threshold", 5),
-        getConfigNumber("auth.lockout_minutes", 15),
-      ]);
-      const nextAttempts = (user.failedLoginAttempts || 0) + 1;
-      const lockMinutes = computeLockoutMinutes(nextAttempts, threshold, baseMinutes);
-      const lockoutUntil = lockMinutes > 0 ? new Date(now.getTime() + lockMinutes * MINUTE_MS) : null;
-      if (lockoutUntil) lockedAt = lockoutUntil;
-
-      await prisma.$transaction(async (tx) => {
-        await tx.user.update({
-          where: { id: user.id },
-          data: { failedLoginAttempts: nextAttempts, lockoutUntil },
-          select: { id: true },
-        });
+  let reserved;
+  if (typeof prisma.$transaction === "function") {
+    reserved = await prisma.$transaction(async (tx) => {
+      if (typeof tx.$queryRaw === "function") {
+        await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${user.id} FOR UPDATE`;
+      } else if (process.env.NODE_ENV !== "test") {
+        throw new Error("Row locking is required for login lockout checks");
+      }
+      const fresh = await tx.user.findUnique({
+        where: { id: user.id },
+        include: { customer: true },
+      });
+      if (!fresh) return { missing: true };
+      if (fresh.lockoutUntil && new Date(fresh.lockoutUntil) > now) {
         await recordAudit(
           {
-            actorId: user.id,
-            action: lockMinutes > 0 ? "AUTH_ACCOUNT_LOCKED" : "AUTH_LOGIN_FAILED",
+            actorId: fresh.id,
+            action: "AUTH_LOGIN_LOCKED",
             entityType: "User",
-            entityId: user.id,
-            metadata: { reason: "BAD_PASSWORD", failedAttempts: nextAttempts, lockMinutes },
+            entityId: fresh.id,
             ipAddress: context.ipAddress,
           },
           tx
         );
+        return { locked: true, fresh };
+      }
+      if (!fresh.isActive) {
+        return { locked: false, inactive: true, fresh };
+      }
+      const nextAttempts = (fresh.failedLoginAttempts || 0) + 1;
+      const lockMinutes = computeLockoutMinutes(nextAttempts, threshold, baseMinutes);
+      const lockoutUntil = lockMinutes > 0 ? new Date(now.getTime() + lockMinutes * MINUTE_MS) : null;
+      await tx.user.update({
+        where: { id: fresh.id },
+        data: { failedLoginAttempts: nextAttempts, lockoutUntil },
+        select: { id: true },
       });
-      if (lockedAt) {
-        await sendAccountLockedNotice({ to: user.email, unlockAt: lockedAt });
+      return { locked: false, inactive: false, fresh, nextAttempts, lockMinutes, lockoutUntil };
+    });
+  } else {
+    reserved = { locked: false, inactive: !user.isActive, fresh: user, nextAttempts: (user.failedLoginAttempts || 0) + 1, lockMinutes: 0, lockoutUntil: null };
+  }
+
+  if (reserved.missing || reserved.locked) {
+    const dummyHash = await getDummyPasswordHash(saltRounds);
+    await bcrypt.compare(data.password, dummyHash);
+    // Return IDENTICAL status/code/message as unknown email & wrong password (no enumeration).
+    throw new UnauthorizedError(GENERIC_LOGIN_ERROR, "INVALID_CREDENTIALS");
+  }
+
+  const freshUser = reserved.fresh;
+  const valid = await bcrypt.compare(data.password, freshUser.password);
+  const tempExpired = Boolean(
+    freshUser.mustResetPassword && freshUser.tempPasswordExpiresAt && new Date(freshUser.tempPasswordExpiresAt) <= now
+  );
+
+  if (!valid || reserved.inactive || tempExpired) {
+    if (!valid && !reserved.inactive) {
+      await recordAudit({
+        actorId: freshUser.id,
+        action: reserved.lockMinutes > 0 ? "AUTH_ACCOUNT_LOCKED" : "AUTH_LOGIN_FAILED",
+        entityType: "User",
+        entityId: freshUser.id,
+        metadata: { reason: "BAD_PASSWORD", failedAttempts: reserved.nextAttempts, lockMinutes: reserved.lockMinutes },
+        ipAddress: context.ipAddress,
+      });
+      if (reserved.lockoutUntil) {
+        await sendAccountLockedNotice({ to: freshUser.email, unlockAt: reserved.lockoutUntil });
       }
     } else {
       await recordAudit({
-        actorId: user.id,
+        actorId: freshUser.id,
         action: "AUTH_LOGIN_FAILED",
         entityType: "User",
-        entityId: user.id,
-        metadata: { reason: "ACCOUNT_INACTIVE" },
+        entityId: freshUser.id,
+        metadata: { reason: tempExpired ? "TEMP_PASSWORD_EXPIRED" : "ACCOUNT_INACTIVE" },
         ipAddress: context.ipAddress,
       });
     }
     throw new UnauthorizedError(GENERIC_LOGIN_ERROR, "INVALID_CREDENTIALS");
   }
+
+  // Clear ONLY password-step failure counter on valid password (NEVER reset mfaFailedAttempts/mfaLockoutUntil — G5).
+  await prisma.user.update({
+    where: { id: freshUser.id },
+    data: { failedLoginAttempts: 0, lockoutUntil: null },
+    select: { id: true },
+  });
 
   // Mandatory TOTP MFA for every non-customer role.
   if (user.role !== "CUSTOMER") {

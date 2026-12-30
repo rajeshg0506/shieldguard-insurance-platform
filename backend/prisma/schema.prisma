@@ -285,9 +285,10 @@ model StaffInvitation {
   email          String
   name           String
   role                 UserRole
-  tokenHash            String    @unique
-  pendingTotpSecretEnc String?
-  expiresAt            DateTime
+  tokenHash                  String    @unique
+  pendingTotpSecretEnc       String?
+  pendingTotpSecretExpiresAt DateTime?
+  expiresAt                  DateTime
   acceptedAt     DateTime?
   revokedAt      DateTime?
   createdById    Int
@@ -848,9 +849,12 @@ model TempPasswordRequest {
   userId        Int
   requestedById Int
   approvedById  Int?
-  status        String    @default("PENDING")
-  reason        String?
-  createdAt     DateTime  @default(now())
+  status          String    @default("PENDING")
+  reason          String?
+  deliveredVia    String?
+  tempPasswordEnc String?
+  claimedAt       DateTime?
+  createdAt       DateTime  @default(now())
   approvedAt    DateTime?
 
   user        User  @relation("TempPwTarget", fields: [userId], references: [id], onDelete: Restrict)

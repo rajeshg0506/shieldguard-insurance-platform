@@ -245,15 +245,27 @@ describe(
       const dbInv = await prisma.staffInvitation.findUnique({ where: { id: invitation.id } });
       assert.notEqual(dbInv.tokenHash, inviteToken);
 
+      // Stage G2: start mandatory MFA enrollment for staff invitation first
+      const mfaStart = await api("/api/auth/accept-invitation/mfa-start", {
+        method: "POST",
+        body: JSON.stringify({ token: inviteToken }),
+      });
+      assert.equal(mfaStart.status, 200);
+      const { computeTotpAtStep } = require("../src/utils/totp");
+      const totpCode = computeTotpAtStep(
+        (await mfaStart.json()).data.secret,
+        Math.floor(Date.now() / 1000 / 30)
+      );
+
       // Concurrent accept: exactly one succeeds, one fails
       const [a1, a2] = await Promise.all([
         api("/api/auth/accept-invitation", {
           method: "POST",
-          body: JSON.stringify({ token: inviteToken, password: "StrongPassword123!" }),
+          body: JSON.stringify({ token: inviteToken, password: "StrongPassword123!", totpCode }),
         }),
         api("/api/auth/accept-invitation", {
           method: "POST",
-          body: JSON.stringify({ token: inviteToken, password: "StrongPassword123!" }),
+          body: JSON.stringify({ token: inviteToken, password: "StrongPassword123!", totpCode }),
         }),
       ]);
       assert.deepEqual([a1.status, a2.status].sort(), [201, 400]);
@@ -261,7 +273,7 @@ describe(
       // Replay fails
       const replay = await api("/api/auth/accept-invitation", {
         method: "POST",
-        body: JSON.stringify({ token: inviteToken, password: "StrongPassword123!" }),
+        body: JSON.stringify({ token: inviteToken, password: "StrongPassword123!", totpCode }),
       });
       assert.equal(replay.status, 400);
     });

@@ -323,8 +323,14 @@ describe("Stage C: MFA brute-force/challenge jti, indexed recovery codes, refres
       headers: { Authorization: `Bearer ${s2.accessToken}` },
     });
     assert.equal(appRes.status, 200);
-    const tempPw = appRes.json.data.temporaryPassword;
-    assert.ok(appRes.json.data.expiresAt);
+    assert.equal(appRes.json.data.temporaryPassword, undefined);
+    const claimRes = await apiJson(`/api/admin/users/${custUser.id}/temp-password/claim`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${s1.accessToken}` },
+    });
+    assert.equal(claimRes.status, 200);
+    const tempPw = claimRes.json.data.temporaryPassword;
+    assert.ok(claimRes.json.data.expiresAt);
 
     // Backdate expiry past 24h -> login rejected
     await prisma.user.update({
