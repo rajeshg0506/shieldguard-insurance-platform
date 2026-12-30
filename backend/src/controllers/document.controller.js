@@ -38,9 +38,43 @@ const remove = async (req, res) => {
   });
 };
 
+const listDeleted = async (req, res) => {
+  const data = await documentService.listDeletedDocuments(req.user, req.validated.query, {
+    ipAddress: req.ip,
+  });
+  res.json({ success: true, data });
+};
+
+const downloadDeleted = async (req, res) => {
+  const { doc, absolutePath } = await documentService.getDeletedDocumentForDownload(
+    req.user,
+    req.validated.params.id,
+    { ipAddress: req.ip }
+  );
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.download(absolutePath, doc.fileName);
+};
+
+const setLegalHold = async (req, res) => {
+  const data = await documentService.setDocumentLegalHold(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.json({
+    success: true,
+    message: "Legal hold updated",
+    data,
+  });
+};
+
 module.exports = {
   list,
   upload,
   download,
   remove,
+  listDeleted,
+  downloadDeleted,
+  setLegalHold,
 };

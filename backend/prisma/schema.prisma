@@ -238,6 +238,8 @@ model User {
   tempPwApprovals      TempPasswordRequest[] @relation("TempPwApprover")
   uploadedDocuments    Document[]        @relation("DocumentUploader")
   deletedDocuments     Document[]        @relation("DocumentDeleter")
+  policyChangesMade    PolicyChangeRequest[] @relation("PolicyChangeRequester")
+  policyChangesRev     PolicyChangeRequest[] @relation("PolicyChangeReviewer")
   createdInvitations   StaffInvitation[] @relation("InvitationCreator")
   acceptedInvitation   StaffInvitation?  @relation("InvitationAcceptedUser")
   commissions          Commission[]      @relation("AgentCommissions")
@@ -588,6 +590,7 @@ model Policy {
   nominees         PolicyNominee[]
   cancellations    CancellationRequest[]
   endorsements     EndorsementRequest[]
+  changeRequests   PolicyChangeRequest[]
   grievances       GrievanceTicket[]
   commissions      Commission[]
   documents        Document[]
@@ -933,10 +936,13 @@ model Document {
   filePath   String
   mimeType   String           @default("application/octet-stream")
   fileSize   Int              @default(0)
-  category    DocumentCategory @default(OTHER)
-  uploadedAt  DateTime         @default(now())
-  deletedAt   DateTime?
-  deletedById Int?
+  category        DocumentCategory @default(OTHER)
+  uploadedAt      DateTime         @default(now())
+  deletedAt       DateTime?
+  deletedById     Int?
+  legalHold       Boolean          @default(false)
+  legalHoldReason String?
+  purgedAt        DateTime?
 
   customer          Customer               @relation(fields: [customerId], references: [id], onDelete: Restrict)
   policy            Policy?                @relation(fields: [policyId], references: [id], onDelete: SetNull)
@@ -951,6 +957,32 @@ model Document {
   @@index([policyId])
   @@index([claimId])
   @@index([deletedAt])
+  @@index([legalHold])
+  @@index([purgedAt])
+}
+
+model PolicyChangeRequest {
+  id             Int       @id @default(autoincrement())
+  policyId       Int
+  changeType     String
+  proposedValues Json
+  reason         String
+  status         String    @default("PENDING")
+  requestedById  Int
+  reviewedById   Int?
+  reviewNotes    String?
+  reviewedAt     DateTime?
+  appliedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  policy      Policy @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  requestedBy User   @relation("PolicyChangeRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  reviewedBy  User?  @relation("PolicyChangeReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([policyId, status])
+  @@index([status])
+  @@index([requestedById])
 }
 
 model Notification {

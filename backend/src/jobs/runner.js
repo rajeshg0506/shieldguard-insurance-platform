@@ -3,6 +3,7 @@ const { Client } = require("pg");
 const { disconnectDatabase } = require("../config/database");
 const { runStatusSync } = require("./statusSync");
 const { runDailyReconciliation } = require("../services/reconciliation.service");
+const { purgeSoftDeletedDocuments } = require("../services/document.service");
 const logger = require("../utils/logger");
 const { recordJobFailure } = require("../utils/metrics");
 
@@ -41,11 +42,15 @@ async function runAllScheduledJobs() {
   const reconOut = await runWithAdvisoryLock("shieldguard:daily-reconciliation", () =>
     runDailyReconciliation(null, new Date())
   );
+  const purgeOut = await runWithAdvisoryLock("shieldguard:document-purge", () =>
+    purgeSoftDeletedDocuments(new Date())
+  );
   logger.info("Scheduled job cycle completed", {
     statusSyncRan: statusOut.ran,
     reconciliationRan: reconOut.ran,
+    documentPurgeRan: purgeOut.ran,
   });
-  return { statusOut, reconOut };
+  return { statusOut, reconOut, purgeOut };
 }
 
 async function startSchedulerLoop() {

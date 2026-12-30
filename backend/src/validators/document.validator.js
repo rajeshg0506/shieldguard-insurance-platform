@@ -17,7 +17,15 @@ const uploadDocumentBodySchema = z.object({
   category: documentCategoryEnum.default("OTHER"),
 });
 
+const legalHoldBodySchema = z
+  .object({
+    legalHold: z.boolean(),
+    reason: z.string().trim().min(3).max(500).optional(),
+  })
+  .strict();
+
 module.exports = {
   listDocumentsQuerySchema,
   uploadDocumentBodySchema,
+  legalHoldBodySchema,
 };

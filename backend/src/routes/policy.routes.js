@@ -12,6 +12,9 @@ const {
   renewPolicySchema,
   revivePolicySchema,
   cancelPolicySchema,
+  createPolicyChangeRequestSchema,
+  reviewPolicyChangeRequestSchema,
+  listPolicyChangeRequestsQuerySchema,
   expiringQuerySchema,
 } = require("../validators/policy.validator");
 const { putNomineesSchema } = require("../validators/nominee.validator");
@@ -44,6 +47,24 @@ router.post(
   requirePermission("policy:create"),
   validate({ body: createPolicySchema }),
   policyController.create
+);
+router.get(
+  "/change-requests",
+  requirePermission("policy:read"),
+  validate({ query: listPolicyChangeRequestsQuerySchema }),
+  policyController.listChangeRequests
+);
+router.post(
+  "/change-requests/:id/review",
+  requirePermission("policy:update"),
+  validate({ params: idParamSchema, body: reviewPolicyChangeRequestSchema }),
+  policyController.reviewChangeRequest
+);
+router.post(
+  "/:id/change-requests",
+  requirePermission("policy:update"),
+  validate({ params: idParamSchema, body: createPolicyChangeRequestSchema }),
+  policyController.createChangeRequest
 );
 router.get(
   "/:id",

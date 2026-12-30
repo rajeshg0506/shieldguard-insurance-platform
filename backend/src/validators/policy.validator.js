@@ -54,6 +54,36 @@ const cancelPolicySchema = z
   })
   .strict();
 
+const createPolicyChangeRequestSchema = z
+  .object({
+    changeType: z.enum(["COVERAGE_CHANGE", "PREMIUM_CHANGE", "TERM_CHANGE", "CANCEL_POLICY"]),
+    reason: z.string().trim().min(5, "Reason must be at least 5 characters").max(500),
+    proposedValues: z
+      .object({
+        coverageAmount: positiveMoneySchema.optional(),
+        premiumAmount: positiveMoneySchema.optional(),
+        startDate: dateInputSchema.optional(),
+        endDate: dateInputSchema.optional(),
+        billingCycle: billingCycleEnum.optional(),
+      })
+      .strict()
+      .default({}),
+  })
+  .strict();
+
+const reviewPolicyChangeRequestSchema = z
+  .object({
+    decision: z.enum(["APPROVED", "REJECTED"]),
+    reviewNotes: z.string().trim().min(3, "Review notes are required").max(500),
+  })
+  .strict();
+
+const listPolicyChangeRequestsQuerySchema = paginationQuerySchema.extend({
+  status: z.enum(["PENDING", "APPROVED", "REJECTED"]).optional(),
+  policyId: z.coerce.number().int().positive().optional(),
+  changeType: z.enum(["COVERAGE_CHANGE", "PREMIUM_CHANGE", "TERM_CHANGE", "CANCEL_POLICY"]).optional(),
+});
+
 const expiringQuerySchema = z.object({
   days: z.coerce.number().int().min(1).max(365).default(30),
 });
@@ -65,5 +95,8 @@ module.exports = {
   renewPolicySchema,
   revivePolicySchema,
   cancelPolicySchema,
+  createPolicyChangeRequestSchema,
+  reviewPolicyChangeRequestSchema,
+  listPolicyChangeRequestsQuerySchema,
   expiringQuerySchema,
 };

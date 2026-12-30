@@ -8,6 +8,7 @@ const { idParamSchema } = require("../validators/common.validator");
 const {
   listDocumentsQuerySchema,
   uploadDocumentBodySchema,
+  legalHoldBodySchema,
 } = require("../validators/document.validator");
 
 const router = express.Router();
@@ -26,6 +27,24 @@ router.post(
   uploadSingleDocument,
   validate({ body: uploadDocumentBodySchema }),
   documentController.upload
+);
+router.get(
+  "/deleted",
+  requirePermission("document:read_deleted"),
+  validate({ query: listDocumentsQuerySchema }),
+  documentController.listDeleted
+);
+router.get(
+  "/deleted/:id/download",
+  requirePermission("document:read_deleted"),
+  validate({ params: idParamSchema }),
+  documentController.downloadDeleted
+);
+router.patch(
+  "/:id/legal-hold",
+  requirePermission("document:legal_hold"),
+  validate({ params: idParamSchema, body: legalHoldBodySchema }),
+  documentController.setLegalHold
 );
 router.get(
   "/:id/download",

@@ -1018,47 +1018,330 @@ async function cancelPolicy(actor, id, data, context = {}) {
     }
   }
 
-  await prisma.$transaction(async (tx) => {
-    const result = await tx.policy.update({
-      where: { id },
+  // Stage E1: policy cancellation outside free-look requires maker-checker (a different UNDERWRITER must approve).
+  const reqRow = await prisma.$transaction(async (tx) => {
+    const existingPending = await tx.policyChangeRequest.findFirst({
+      where: { policyId: id, changeType: "CANCEL_POLICY", status: "PENDING" },
+      select: { id: true },
+    });
+    if (existingPending) {
+      throw new BadRequestError(
+        "A pending cancellation request already exists for this policy",
+        null,
+        "CHANGE_REQUEST_PENDING"
+      );
+    }
+
+    const created = await tx.policyChangeRequest.create({
       data: {
-        status: "CANCELLED",
-        cancellationReason: data.reason,
-        cancelledAt: new Date(),
+        policyId: id,
+        changeType: "CANCEL_POLICY",
+        proposedValues: { reason: data.reason },
+        reason: data.reason,
+        status: "PENDING",
+        requestedById: actor.id,
+      },
+      include: {
+        requestedBy: { select: { id: true, name: true, role: true } },
+        policy: { select: { id: true, policyNumber: true, status: true } },
       },
     });
 
     await recordAudit(
       {
         actorId: actor.id,
-        action: "POLICY_CANCELLED",
-        entityType: "Policy",
-        entityId: id,
-        metadata: { policyNumber: result.policyNumber, reason: data.reason },
+        action: "POLICY_CHANGE_REQUEST_CREATED",
+        entityType: "PolicyChangeRequest",
+        entityId: created.id,
+        metadata: {
+          policyId: id,
+          policyNumber: existing.policyNumber,
+          changeType: "CANCEL_POLICY",
+        },
         ipAddress: context.ipAddress,
       },
       tx
     );
 
-    await createNotification(
+    return created;
+  });
+
+  return {
+    pendingApproval: true,
+    changeRequest: reqRow,
+    policy: serializePolicy(existing),
+  };
+}
+
+async function createPolicyChangeRequest(actor, id, data, context = {}) {
+  if (!hasPermission(actor.role, "policy:update")) {
+    throw new ForbiddenError("You do not have permission to request policy changes");
+  }
+
+  if (data.changeType === "CANCEL_POLICY") {
+    return cancelPolicy(actor, id, { reason: data.reason }, context);
+  }
+
+  const pv = data.proposedValues || {};
+  if (data.changeType === "COVERAGE_CHANGE" && pv.coverageAmount === undefined) {
+    throw new BadRequestError("proposedValues.coverageAmount is required for COVERAGE_CHANGE");
+  }
+  if (data.changeType === "PREMIUM_CHANGE" && pv.premiumAmount === undefined) {
+    throw new BadRequestError("proposedValues.premiumAmount is required for PREMIUM_CHANGE");
+  }
+  if (
+    data.changeType === "TERM_CHANGE" &&
+    pv.startDate === undefined &&
+    pv.endDate === undefined &&
+    pv.billingCycle === undefined
+  ) {
+    throw new BadRequestError(
+      "At least one of startDate, endDate, or billingCycle is required for TERM_CHANGE"
+    );
+  }
+
+  const existing = await prisma.policy.findUnique({
+    where: { id },
+    include: { customer: { select: { id: true, userId: true, agentId: true } } },
+  });
+  if (!existing) {
+    throw new NotFoundError("Policy not found");
+  }
+  assertCustomerAccess(actor, existing.customer);
+  if (existing.status !== "ACTIVE" && existing.status !== "PENDING_PAYMENT") {
+    throw new BadRequestError(
+      `Policy in status '${existing.status}' cannot be modified`
+    );
+  }
+
+  const created = await prisma.$transaction(async (tx) => {
+    const row = await tx.policyChangeRequest.create({
+      data: {
+        policyId: id,
+        changeType: data.changeType,
+        proposedValues: pv,
+        reason: data.reason,
+        status: "PENDING",
+        requestedById: actor.id,
+      },
+      include: {
+        requestedBy: { select: { id: true, name: true, role: true } },
+        policy: { select: { id: true, policyNumber: true, status: true } },
+      },
+    });
+
+    await recordAudit(
       {
-        userId: existing.customer.userId,
-        type: "POLICY_CANCELLED",
-        title: "Policy Cancelled",
-        message: `Policy ${result.policyNumber} has been cancelled. Reason: ${data.reason}`,
-        entityType: "Policy",
-        entityId: id,
+        actorId: actor.id,
+        action: "POLICY_CHANGE_REQUEST_CREATED",
+        entityType: "PolicyChangeRequest",
+        entityId: row.id,
+        metadata: {
+          policyId: id,
+          policyNumber: existing.policyNumber,
+          changeType: data.changeType,
+        },
+        ipAddress: context.ipAddress,
       },
       tx
     );
+
+    return row;
   });
 
-  const updated = await prisma.policy.findUnique({
-    where: { id },
-    include: POLICY_INCLUDE,
+  return created;
+}
+
+async function listPolicyChangeRequests(user, query = {}) {
+  const { page, limit, skip } = parsePagination(query, { limit: 20 });
+  const where = {};
+  if (query.status) where.status = query.status;
+  if (query.policyId) where.policyId = Number(query.policyId);
+  if (query.changeType) where.changeType = query.changeType;
+
+  if (user.role === "CUSTOMER") {
+    where.policy = { customer: { userId: user.id } };
+  } else if (user.role === "AGENT") {
+    where.policy = { customer: { agentId: user.id } };
+  }
+
+  const [rows, total] = await Promise.all([
+    prisma.policyChangeRequest.findMany({
+      where,
+      skip,
+      take: limit,
+      orderBy: { createdAt: "desc" },
+      include: {
+        policy: { select: { id: true, policyNumber: true, policyType: true, status: true } },
+        requestedBy: { select: { id: true, name: true, role: true } },
+        reviewedBy: { select: { id: true, name: true, role: true } },
+      },
+    }),
+    prisma.policyChangeRequest.count({ where }),
+  ]);
+
+  return buildPaginatedResponse(rows, total, page, limit);
+}
+
+async function reviewPolicyChangeRequest(actor, requestId, data, context = {}) {
+  const updated = await prisma.$transaction(async (tx) => {
+    const reqRow = await tx.policyChangeRequest.findUnique({
+      where: { id: requestId },
+      include: {
+        policy: {
+          include: {
+            customer: { select: { id: true, userId: true } },
+          },
+        },
+      },
+    });
+    if (!reqRow) {
+      throw new NotFoundError("Policy change request not found");
+    }
+    if (reqRow.status !== "PENDING") {
+      throw new BadRequestError(`Policy change request is already ${reqRow.status}`);
+    }
+
+    const requiredPerm = reqRow.changeType === "CANCEL_POLICY" ? "policy:cancel" : "policy:update";
+    if (!hasPermission(actor.role, requiredPerm)) {
+      throw new ForbiddenError(`Role '${actor.role}' cannot review ${reqRow.changeType}`);
+    }
+
+    assertNotSelfApproval(actor.id, reqRow.requestedById, "this policy change request");
+
+    await lockPolicyRow(tx, reqRow.policyId);
+
+    const now = new Date();
+    let appliedAt = null;
+
+    if (data.decision === "APPROVED") {
+      const pv = reqRow.proposedValues || {};
+      if (reqRow.changeType === "CANCEL_POLICY") {
+        if (!canTransitionPolicy(reqRow.policy.status, "CANCELLED")) {
+          throw new BadRequestError(
+            `Policy in status '${reqRow.policy.status}' cannot be cancelled`
+          );
+        }
+        await tx.policy.update({
+          where: { id: reqRow.policyId },
+          data: {
+            status: "CANCELLED",
+            cancellationReason: reqRow.reason,
+            cancelledAt: now,
+          },
+          select: { id: true },
+        });
+        await recordAudit(
+          {
+            actorId: actor.id,
+            action: "POLICY_CANCELLED",
+            entityType: "Policy",
+            entityId: reqRow.policyId,
+            metadata: {
+              policyNumber: reqRow.policy.policyNumber,
+              changeRequestId: reqRow.id,
+              reason: reqRow.reason,
+            },
+            ipAddress: context.ipAddress,
+          },
+          tx
+        );
+        if (reqRow.policy.customer?.userId) {
+          await createNotification(
+            {
+              userId: reqRow.policy.customer.userId,
+              type: "POLICY_CANCELLED",
+              title: "Policy Cancelled",
+              message: `Policy ${reqRow.policy.policyNumber} has been cancelled following independent review.`,
+              entityType: "Policy",
+              entityId: reqRow.policyId,
+            },
+            tx
+          );
+        }
+      } else if (reqRow.changeType === "COVERAGE_CHANGE") {
+        const nextCoverage = Number(pv.coverageAmount);
+        const claims = await tx.claim.findMany({
+          where: {
+            policyId: reqRow.policyId,
+            status: { notIn: ["REJECTED", "CLOSED"] },
+          },
+          select: { status: true, claimAmount: true, approvedAmount: true },
+        });
+        const usedCents = claims.reduce((sum, c) => {
+          const isApproved = ["APPROVED", "PARTIALLY_APPROVED", "PAYOUT_PENDING", "PAID"].includes(c.status);
+          const amt = isApproved && c.approvedAmount !== null ? Number(c.approvedAmount) : Number(c.claimAmount);
+          return sum + Math.round(amt * 100);
+        }, 0);
+        if (Math.round(nextCoverage * 100) < usedCents) {
+          throw new BadRequestError(
+            "Cannot reduce coverage below total approved and open claims"
+          );
+        }
+        await tx.policy.update({
+          where: { id: reqRow.policyId },
+          data: { coverageAmount: nextCoverage },
+          select: { id: true },
+        });
+      } else if (reqRow.changeType === "PREMIUM_CHANGE") {
+        await tx.policy.update({
+          where: { id: reqRow.policyId },
+          data: { premiumAmount: Number(pv.premiumAmount) },
+          select: { id: true },
+        });
+      } else if (reqRow.changeType === "TERM_CHANGE") {
+        const nextStart = pv.startDate ? new Date(pv.startDate) : new Date(reqRow.policy.startDate);
+        const nextEnd = pv.endDate ? new Date(pv.endDate) : new Date(reqRow.policy.endDate);
+        if (nextEnd <= nextStart) {
+          throw new BadRequestError("Policy endDate must be after startDate");
+        }
+        const termUpdate = { startDate: nextStart, endDate: nextEnd };
+        if (pv.billingCycle) termUpdate.billingCycle = pv.billingCycle;
+        await tx.policy.update({
+          where: { id: reqRow.policyId },
+          data: termUpdate,
+          select: { id: true },
+        });
+      }
+      appliedAt = now;
+    }
+
+    const resRow = await tx.policyChangeRequest.update({
+      where: { id: requestId },
+      data: {
+        status: data.decision,
+        reviewedById: actor.id,
+        reviewNotes: data.reviewNotes,
+        reviewedAt: now,
+        appliedAt,
+      },
+      include: {
+        policy: { select: { id: true, policyNumber: true, status: true, coverageAmount: true, premiumAmount: true, startDate: true, endDate: true, billingCycle: true } },
+        requestedBy: { select: { id: true, name: true, role: true } },
+        reviewedBy: { select: { id: true, name: true, role: true } },
+      },
+    });
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: `POLICY_CHANGE_REQUEST_${data.decision}`,
+        entityType: "PolicyChangeRequest",
+        entityId: requestId,
+        metadata: {
+          policyId: reqRow.policyId,
+          changeType: reqRow.changeType,
+          decision: data.decision,
+        },
+        ipAddress: context.ipAddress,
+      },
+      tx
+    );
+
+    return resRow;
   });
 
-  return serializePolicy(updated);
+  return updated;
 }
 
 async function exportPolicies(user, query = {}) {
@@ -1084,6 +1367,9 @@ module.exports = {
   renewPolicy,
   revivePolicy,
   cancelPolicy,
+  createPolicyChangeRequest,
+  listPolicyChangeRequests,
+  reviewPolicyChangeRequest,
   getPolicySchedule,
   getPolicyNominees,
   replacePolicyNominees,

@@ -419,6 +419,50 @@ async function reviewPrivacyRequest(actor, id, data, context = {}) {
         data: { granted: false, revokedAt: now },
       });
 
+      // Retain statutory/evidential documents; soft-delete non-statutory personal files (OTHER, unlinked, no legal hold).
+      let retainedDocumentsCount = 0;
+      let removedDocumentsCount = 0;
+      if (existing.customerId) {
+        const docs = await tx.document.findMany({
+          where: { customerId: existing.customerId, deletedAt: null },
+          select: {
+            id: true,
+            category: true,
+            claimId: true,
+            legalHold: true,
+            _count: {
+              select: {
+                kycLinks: true,
+                claimDocRequests: true,
+                paymentProofLinks: true,
+              },
+            },
+          },
+        });
+        const toSoftDelete = [];
+        for (const d of docs) {
+          const isStatutory =
+            d.legalHold ||
+            d.claimId !== null ||
+            ["KYC", "POLICY", "CLAIM", "PAYMENT"].includes(d.category) ||
+            d._count.kycLinks > 0 ||
+            d._count.claimDocRequests > 0 ||
+            d._count.paymentProofLinks > 0;
+          if (isStatutory) {
+            retainedDocumentsCount += 1;
+          } else {
+            toSoftDelete.push(d.id);
+          }
+        }
+        if (toSoftDelete.length > 0) {
+          await tx.document.updateMany({
+            where: { id: { in: toSoftDelete } },
+            data: { deletedAt: now, deletedById: actor.id },
+          });
+          removedDocumentsCount = toSoftDelete.length;
+        }
+      }
+
       retainedSummary = {
         retentionYears,
         basis: "Financial, policy, claim, and audit records retained per statutory retention schedule (for legal review).",
@@ -427,6 +471,10 @@ async function reviewPrivacyRequest(actor, id, data, context = {}) {
           claims: claimsCount,
           payments: paymentsCount,
           auditLogs: auditCount,
+          statutoryDocuments: retainedDocumentsCount,
+        },
+        removedCounts: {
+          nonStatutoryDocumentsSoftDeleted: removedDocumentsCount,
         },
         anonymizedFields: ["user.name", "user.email", "customer.phone", "customer.address", "customer.emergencyContact", "customer.nationalId"],
       };

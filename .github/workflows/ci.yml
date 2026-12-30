@@ -100,7 +100,11 @@ jobs:
             phase5a.postgres.test.js \
             phase5b.postgres.test.js \
             phase6a.postgres.test.js \
-            phase6b.postgres.test.js
+            phase6b.postgres.test.js \
+            stageb.postgres.test.js \
+            stagec.postgres.test.js \
+            staged.postgres.test.js \
+            stagee.postgres.test.js
           do
             DB_NAME="sg_ci_${suite//[^a-zA-Z0-9]/_}_test"
             psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${DB_NAME}\";"
@@ -111,6 +115,19 @@ jobs:
             psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DB_NAME}' AND pid <> pg_backend_pid();"
             psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${DB_NAME}\";"
           done
+
+      - name: Install Playwright & run 2-tab refresh race test
+        env:
+          DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_TEST_PASSWORD }}@127.0.0.1:5432/insurance_management_ci_test?schema=public
+          TEST_DATABASE_URL: postgresql://postgres:${{ env.POSTGRES_TEST_PASSWORD }}@127.0.0.1:5432/insurance_management_ci_test?schema=public
+          CORS_ORIGIN: http://127.0.0.1:5173
+          JWT_SECRET: ci_ephemeral_jwt_secret_not_for_production_1234567890
+          KYC_HMAC_KEY: ci_ephemeral_kyc_hmac_key_not_for_production_123456
+          DATA_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        run: |
+          npm --prefix e2e ci
+          npx --prefix e2e playwright install chromium
+          node e2e/run-refresh-race.js
 
   docker-compose-smoke:
     name: Docker Build, Compose Config & Composed Smoke Test

@@ -103,9 +103,42 @@ const cancel = async (req, res) => {
     req.body,
     { ipAddress: req.ip }
   );
+  res.status(202).json({
+    success: true,
+    message: "Policy cancellation request submitted for independent underwriter review",
+    data,
+  });
+};
+
+const createChangeRequest = async (req, res) => {
+  const data = await policyService.createPolicyChangeRequest(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
+  res.status(201).json({
+    success: true,
+    message: "Policy change request submitted for independent review",
+    data,
+  });
+};
+
+const listChangeRequests = async (req, res) => {
+  const data = await policyService.listPolicyChangeRequests(req.user, req.validated.query);
+  res.json({ success: true, data });
+};
+
+const reviewChangeRequest = async (req, res) => {
+  const data = await policyService.reviewPolicyChangeRequest(
+    req.user,
+    req.validated.params.id,
+    req.body,
+    { ipAddress: req.ip }
+  );
   res.json({
     success: true,
-    message: "Policy cancelled successfully",
+    message: `Policy change request ${req.body.decision.toLowerCase()}`,
     data,
   });
 };
@@ -160,6 +193,9 @@ module.exports = {
   getNominees,
   putNominees,
   cancel,
+  createChangeRequest,
+  listChangeRequests,
+  reviewChangeRequest,
   downloadCertificate,
   getCis,
   downloadCisPdf,

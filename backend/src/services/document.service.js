@@ -7,7 +7,10 @@ const { parsePagination, buildPaginatedResponse } = require("../utils/pagination
 const { resolveSafeUploadPath } = require("../middleware/upload.middleware");
 const { verifyFileMagicBytes, scanUploadedFile } = require("../utils/fileSecurity");
 const { recordAudit } = require("./audit.service");
+const { getConfigNumber } = require("./config.service");
 const logger = require("../utils/logger");
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 function serializeDocument(doc) {
   const { filePath, storedName, deletedById, ...safe } = doc;
@@ -199,11 +202,9 @@ async function deleteDocument(actor, id, context = {}) {
       );
     }
 
-    const [kycCount, claimDocReqCount, paymentProofCount] = await Promise.all([
-      tx.kycRecord.count({ where: { documentId: id } }),
-      tx.claimDocumentRequest.count({ where: { documentId: id } }),
-      tx.premiumPayment.count({ where: { proofDocumentId: id } }),
-    ]);
+    const kycCount = await tx.kycRecord.count({ where: { documentId: id } });
+    const claimDocReqCount = await tx.claimDocumentRequest.count({ where: { documentId: id } });
+    const paymentProofCount = await tx.premiumPayment.count({ where: { proofDocumentId: id } });
 
     if (kycCount > 0) {
       throw new ConflictError(
@@ -247,10 +248,161 @@ async function deleteDocument(actor, id, context = {}) {
   return { deleted: true, softDeleted: true, id };
 }
 
+async function listDeletedDocuments(actor, query = {}, context = {}) {
+  const { page, limit, skip } = parsePagination(query, { limit: 20 });
+  const where = { deletedAt: { not: null } };
+  if (query.category) where.category = query.category;
+  if (query.customerId) where.customerId = Number(query.customerId);
+
+  const [rows, total] = await Promise.all([
+    prisma.document.findMany({
+      where,
+      skip,
+      take: limit,
+      orderBy: { deletedAt: "desc" },
+      include: {
+        customer: { select: { id: true, userId: true } },
+        policy: { select: { id: true, policyNumber: true, policyType: true } },
+        claim: { select: { id: true, claimNumber: true, status: true } },
+      },
+    }),
+    prisma.document.count({ where }),
+  ]);
+
+  await recordAudit({
+    actorId: actor.id,
+    action: "DOCUMENT_DELETED_LIST_VIEWED",
+    entityType: "Document",
+    metadata: { count: rows.length },
+    ipAddress: context.ipAddress,
+  });
+
+  return buildPaginatedResponse(rows.map(serializeDocument), total, page, limit);
+}
+
+async function getDeletedDocumentForDownload(actor, id, context = {}) {
+  const doc = await prisma.document.findUnique({
+    where: { id },
+    include: { customer: { select: { id: true, userId: true } } },
+  });
+  if (!doc || doc.deletedAt === null) {
+    throw new NotFoundError("Soft-deleted document not found");
+  }
+  if (doc.purgedAt !== null) {
+    throw new NotFoundError("Document file has already been purged past retention");
+  }
+
+  const absolutePath = resolveSafeUploadPath(doc.storedName);
+  if (!fs.existsSync(absolutePath)) {
+    throw new NotFoundError("Document file is missing from storage");
+  }
+
+  await recordAudit({
+    actorId: actor.id,
+    action: "DOCUMENT_DELETED_DOWNLOADED",
+    entityType: "Document",
+    entityId: doc.id,
+    metadata: { category: doc.category, legalHold: Boolean(doc.legalHold) },
+    ipAddress: context.ipAddress,
+  });
+
+  return {
+    doc: serializeDocument(doc),
+    absolutePath,
+  };
+}
+
+async function setDocumentLegalHold(actor, id, data, context = {}) {
+  const existing = await prisma.document.findUnique({
+    where: { id },
+    select: { id: true, category: true, legalHold: true, purgedAt: true },
+  });
+  if (!existing) {
+    throw new NotFoundError("Document not found");
+  }
+  if (existing.purgedAt !== null && data.legalHold) {
+    throw new BadRequestError("Cannot place a legal hold on an already purged document");
+  }
+
+  const updated = await prisma.document.update({
+    where: { id },
+    data: {
+      legalHold: data.legalHold,
+      legalHoldReason: data.legalHold ? data.reason || "Legal hold enabled" : null,
+    },
+  });
+
+  await recordAudit({
+    actorId: actor.id,
+    action: "DOCUMENT_LEGAL_HOLD_UPDATED",
+    entityType: "Document",
+    entityId: id,
+    metadata: {
+      category: existing.category,
+      previousLegalHold: existing.legalHold,
+      nextLegalHold: data.legalHold,
+    },
+    ipAddress: context.ipAddress,
+  });
+
+  return serializeDocument(updated);
+}
+
+async function purgeSoftDeletedDocuments(now = new Date()) {
+  const retentionDays = await getConfigNumber("document.soft_delete_retention_days", 90);
+  const cutoff = new Date(now.getTime() - retentionDays * DAY_MS);
+
+  const candidates = await prisma.document.findMany({
+    where: {
+      deletedAt: { lte: cutoff },
+      purgedAt: null,
+      legalHold: false,
+    },
+    select: { id: true, category: true, storedName: true, filePath: true },
+  });
+
+  let purgedCount = 0;
+  for (const doc of candidates) {
+    try {
+      const safePath = resolveSafeUploadPath(doc.storedName);
+      safeUnlink(safePath);
+    } catch {
+      safeUnlink(doc.filePath);
+    }
+    await prisma.document.update({
+      where: { id: doc.id },
+      data: { purgedAt: now },
+      select: { id: true },
+    });
+    await recordAudit({
+      actorId: null,
+      action: "DOCUMENT_PURGED",
+      entityType: "Document",
+      entityId: doc.id,
+      metadata: { category: doc.category, retentionDays },
+    });
+    purgedCount += 1;
+  }
+
+  const heldCount = await prisma.document.count({
+    where: {
+      deletedAt: { lte: cutoff },
+      purgedAt: null,
+      legalHold: true,
+    },
+  });
+
+  return { retentionDays, cutoff, purgedCount, skippedLegalHoldCount: heldCount };
+}
+
 module.exports = {
   listDocuments,
   uploadDocument,
   getDocumentForDownload,
   deleteDocument,
+  listDeletedDocuments,
+  getDeletedDocumentForDownload,
+  setDocumentLegalHold,
+  purgeSoftDeletedDocuments,
   serializeDocument,
 };
