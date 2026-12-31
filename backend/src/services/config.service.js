@@ -33,6 +33,8 @@ const CONFIG_RULES = Object.freeze({
   "privacy.retention_years": { type: "number", integer: true, min: 1, max: 30, default: "7" },
   "privacy.notice_version": { type: "string", minLength: 1, maxLength: 20, default: "1.0" },
   "document.soft_delete_retention_days": { type: "number", integer: true, min: 1, max: 3650, default: "90" },
+  "webhook.unknown_order_retry_minutes": { type: "number", integer: true, min: 1, max: 1440, default: "15" },
+  "policy.cancellation_prorata_refund_enabled": { type: "boolean", default: "false" },
 });
 
 const DEFAULT_CONFIGS = Object.fromEntries(

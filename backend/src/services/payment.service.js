@@ -469,17 +469,21 @@ async function settleVerifiedSchedulePayment(tx, opts) {
   if (!paymentRowId) {
     const colliding = await tx.premiumPayment.findFirst({
       where: {
-        paymentStatus: { not: "VOID" },
+        paymentStatus: { in: ["PAID", "PENDING", "OVERDUE"] },
         OR: [
           { scheduleId: schedule.id },
           { policyId: policy.id, billingPeriod: schedule.billingPeriod },
         ],
       },
-      select: { id: true, paymentStatus: true },
+      select: { id: true, paymentStatus: true, isOffline: true, recordedById: true, verifiedById: true },
     });
     if (colliding) {
       if (colliding.paymentStatus === "PAID") {
         return { alreadySettled: true, paymentId: colliding.id, policyActivated: false };
+      }
+      // H3: Never silently overwrite an offline-recorded PENDING/OVERDUE payment with a gateway capture.
+      if (colliding.isOffline && !isOffline) {
+        return { offlineCollision: true, offlinePaymentId: colliding.id };
       }
       paymentRowId = colliding.id;
     }
@@ -1054,8 +1058,33 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
           },
         });
         if (!attempt) {
-          // B2c: Unknown order_id may arrive before local order row commits — mark RETRYABLE by throwing
-          // so the WebhookEvent row rolls back and Razorpay retries succeed once the order exists.
+          // H1: Bound unknown order_id retries (default 15m) using WebhookRetryState outside the rolled-back tx.
+          const retryWindowMinutes = await getConfigNumber("webhook.unknown_order_retry_minutes", 15);
+          const retryState = await prisma.webhookRetryState.upsert({
+            where: { orderId },
+            create: { orderId, eventId, firstSeenAt: now, lastSeenAt: now, attempts: 1, status: "RETRYING" },
+            update: { lastSeenAt: now, attempts: { increment: 1 } },
+          });
+          const elapsedMs = now.getTime() - new Date(retryState.firstSeenAt).getTime();
+          if (elapsedMs >= retryWindowMinutes * 60 * 1000) {
+            await prisma.webhookRetryState.update({
+              where: { orderId },
+              data: { status: "IGNORED_UNKNOWN_ORDER" },
+            });
+            await recordAudit(
+              {
+                actorId: null,
+                action: "WEBHOOK_IGNORED_UNKNOWN_ORDER",
+                entityType: "WebhookEvent",
+                metadata: { eventId, orderId, attempts: retryState.attempts, retryWindowMinutes },
+                ipAddress: context.ipAddress,
+              },
+              tx
+            );
+            return finish("IGNORED_UNKNOWN_ORDER", `Unknown order_id exceeded ${retryWindowMinutes}m retry window`, {
+              ignoredUnknownOrder: true,
+            });
+          }
           throw new AppError(
             "Order not found yet; retry webhook delivery",
             503,
@@ -1071,27 +1100,45 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
           });
         }
 
+        // H2: Validate entity.amount BEFORE BigInt() conversion so missing/NaN/non-positive amounts never throw RangeError 500.
         const webhookCurrency = String(entity.currency || "").toUpperCase();
         const rawAmt = Number(entity.amount);
-        const webhookPaise = BigInt(Math.round(rawAmt));
         const expectedPaise = toMinorUnits(attempt.amount);
+
+        if (
+          entity.amount === undefined ||
+          entity.amount === null ||
+          !Number.isFinite(rawAmt) ||
+          !Number.isInteger(rawAmt) ||
+          rawAmt <= 0
+        ) {
+          return recordCapturedNotSettled({
+            attempt,
+            reasonCode: "INVALID_AMOUNT",
+            expectedAmountUnits: expectedPaise,
+            actualAmountUnits: null,
+            note: "Missing, non-finite, or non-positive webhook amount",
+          });
+        }
+
+        const webhookPaise = BigInt(rawAmt);
 
         if (webhookCurrency !== "INR" || webhookCurrency !== attempt.currency.toUpperCase()) {
           return recordCapturedNotSettled({
             attempt,
             reasonCode: "CURRENCY_MISMATCH",
             expectedAmountUnits: expectedPaise,
-            actualAmountUnits: Number.isFinite(rawAmt) ? webhookPaise : null,
+            actualAmountUnits: webhookPaise,
             note: `Currency mismatch: ${webhookCurrency}`,
           });
         }
 
-        if (!Number.isFinite(rawAmt) || webhookPaise !== expectedPaise) {
+        if (webhookPaise !== expectedPaise) {
           return recordCapturedNotSettled({
             attempt,
             reasonCode: "AMOUNT_MISMATCH",
             expectedAmountUnits: expectedPaise,
-            actualAmountUnits: Number.isFinite(rawAmt) ? webhookPaise : null,
+            actualAmountUnits: webhookPaise,
             note: `Amount mismatch: expected ${expectedPaise}, got ${webhookPaise}`,
           });
         }
@@ -1129,6 +1176,16 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
           notes: lateCapture ? "Settled via late payment.captured webhook" : undefined,
           ipAddress: context.ipAddress,
         });
+        // H3: Route offline-pending collision to CAPTURED_NOT_SETTLED instead of overwriting offline metadata.
+        if (settled?.offlineCollision) {
+          return recordCapturedNotSettled({
+            attempt,
+            reasonCode: "OFFLINE_PAYMENT_COLLISION",
+            expectedAmountUnits: expectedPaise,
+            actualAmountUnits: webhookPaise,
+            note: `Offline payment #${settled.offlinePaymentId} pending on same schedule`,
+          });
+        }
         return finish("PROCESSED", lateCapture ? "Settled (late capture)" : "Settled", { ...settled, lateCapture });
       }
 

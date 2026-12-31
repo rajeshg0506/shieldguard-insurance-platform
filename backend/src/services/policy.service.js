@@ -2,7 +2,7 @@ const prisma = require("../config/prisma");
 const { BadRequestError, ConflictError, ForbiddenError, NotFoundError } = require("../utils/errors");
 const { assertCustomerAccess, canTransitionPolicy } = require("../utils/access");
 const { assertNotSelfApproval, hasPermission } = require("../auth/permissions");
-const { generatePolicyNumber } = require("../utils/generators");
+const { generatePolicyNumber, generateReference } = require("../utils/generators");
 const { formatMinorUnits, toMinorUnits, toNumber } = require("../utils/money");
 const { parsePagination, buildPaginatedResponse } = require("../utils/pagination");
 const { lockPolicyRow, lockProposalRow } = require("../utils/lock");
@@ -1222,6 +1222,20 @@ async function reviewPolicyChangeRequest(actor, requestId, data, context = {}) {
             `Policy in status '${reqRow.policy.status}' cannot be cancelled`
           );
         }
+        // H4: Block cancellation while any claim is APPROVED, PARTIALLY_APPROVED, or PAYOUT_PENDING.
+        const blockingClaims = await tx.claim.count({
+          where: {
+            policyId: reqRow.policyId,
+            status: { in: ["APPROVED", "PARTIALLY_APPROVED", "PAYOUT_PENDING"] },
+          },
+        });
+        if (blockingClaims > 0) {
+          throw new ConflictError(
+            "Policy cannot be cancelled while a claim is approved or pending payout",
+            "CLAIM_IN_PAYOUT"
+          );
+        }
+
         await tx.policy.update({
           where: { id: reqRow.policyId },
           data: {
@@ -1231,6 +1245,62 @@ async function reviewPolicyChangeRequest(actor, requestId, data, context = {}) {
           },
           select: { id: true },
         });
+        await tx.premiumSchedule.updateMany({
+          where: { policyId: reqRow.policyId, status: { in: ["UPCOMING", "DUE", "GRACE"] } },
+          data: { status: "VOID" },
+        });
+        await tx.paymentAttempt.updateMany({
+          where: { policyId: reqRow.policyId, status: { in: ["CREATED", "PENDING"] } },
+          data: { status: "EXPIRED", openScheduleId: null, failureReason: "Policy cancelled" },
+        });
+        await tx.commission.updateMany({
+          where: { policyId: reqRow.policyId, status: "EARNED" },
+          data: { status: "HELD" },
+        });
+
+        // H5: Optional pro-rata refund (default OFF) computed strictly on server and queued for FINANCE maker-checker payout.
+        const proRataEnabled = (await getConfigValue("policy.cancellation_prorata_refund_enabled", tx)) === "true";
+        if (proRataEnabled) {
+          const paidPayments = await tx.premiumPayment.findMany({
+            where: { policyId: reqRow.policyId, paymentStatus: "PAID" },
+            select: { amount: true, refundedAmount: true },
+          });
+          let paidUnits = 0n;
+          let refundedUnits = 0n;
+          for (const p of paidPayments) {
+            paidUnits += toMinorUnits(p.amount);
+            refundedUnits += toMinorUnits(p.refundedAmount || 0);
+          }
+          const availUnits = paidUnits > refundedUnits ? paidUnits - refundedUnits : 0n;
+          const startMs = new Date(reqRow.policy.startDate).getTime();
+          const endMs = new Date(reqRow.policy.endDate).getTime();
+          const totalDays = Math.max(1, Math.ceil((endMs - startMs) / DAY_MS));
+          const unusedDays = Math.max(0, Math.min(totalDays, Math.ceil((endMs - now.getTime()) / DAY_MS)));
+          const proRataUnits = (paidUnits * BigInt(unusedDays)) / BigInt(totalDays);
+          const refundUnits = proRataUnits < availUnits ? proRataUnits : availUnits;
+          if (refundUnits > 0n) {
+            await tx.cancellationRequest.create({
+              data: {
+                requestNumber: generateReference("CNX"),
+                policyId: reqRow.policyId,
+                requestedById: reqRow.requestedById,
+                reviewedById: actor.id,
+                reviewedAt: now,
+                cancellationType: "PRO_RATA",
+                reason: reqRow.reason,
+                anchorBasis: "START_DATE",
+                anchorDate: reqRow.policy.startDate,
+                eligibleUntil: reqRow.policy.endDate,
+                policyPremiumPaid: formatMinorUnits(paidUnits),
+                refundAmount: formatMinorUnits(refundUnits),
+                status: "APPROVED_PENDING_PAYOUT",
+                reviewNotes: `Pro-rata refund (${unusedDays}/${totalDays} unused days)`,
+              },
+              select: { id: true },
+            });
+          }
+        }
+
         await recordAudit(
           {
             actorId: actor.id,

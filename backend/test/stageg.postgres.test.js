@@ -290,5 +290,255 @@ describe(
       assert.equal(afterUnlock.mfaFailedAttempts, 0);
       assert.equal(afterUnlock.mfaLockoutUntil, null);
     });
+
+    it("G Check #1: parallel wrong passwords on account A do NOT block valid login on account B", async () => {
+      const pwHash = await bcrypt.hash(sharedPass, 4);
+      const userA = await prisma.user.create({
+        data: { name: "SG Lock A", email: "sg-lock-a@test.local", password: pwHash, role: "CUSTOMER", isActive: true },
+      });
+      const userB = await prisma.user.create({
+        data: { name: "SG Lock B", email: "sg-lock-b@test.local", password: pwHash, role: "CUSTOMER", isActive: true },
+      });
+
+      const attack = Promise.all(
+        Array.from({ length: 25 }, (_, i) =>
+          api("/api/auth/login", {
+            method: "POST",
+            ip: `192.0.2.${i + 1}`,
+            body: { email: userA.email, password: `BadGuess#${i}!` },
+          })
+        )
+      );
+      const t0 = Date.now();
+      const loginB = await api("/api/auth/login", {
+        method: "POST",
+        ip: "192.0.2.200",
+        body: { email: userB.email, password: sharedPass },
+      });
+      const elapsedMs = Date.now() - t0;
+      await attack;
+
+      assert.equal(loginB.status, 200);
+      assert.ok(elapsedMs < 1500, `Account B login took too long (${elapsedMs}ms) during attack on A`);
+      console.log(`  [timing] Valid login on account B completed in ${elapsedMs}ms during 25 parallel guesses on account A`);
+    });
+
+    it("G Check #2: purgeExpiredTempPasswords clears tempPasswordEnc when 24h window expires unclaimed", async () => {
+      const { purgeExpiredTempPasswords } = require("../src/services/admin.service");
+      const pwHash = await bcrypt.hash(sharedPass, 4);
+      const target = await prisma.user.create({
+        data: { name: "SG Purge Target", email: "sg-purge@test.local", password: pwHash, role: "CUSTOMER", isActive: true },
+      });
+
+      await api(`/api/admin/users/${target.id}/temp-password/request`, {
+        method: "POST",
+        token: admin1Tok,
+        body: { reason: "Unclaimed purge test" },
+      });
+      const appRes = await api(`/api/admin/users/${target.id}/temp-password/approve`, {
+        method: "POST",
+        token: admin2Tok,
+      });
+      assert.equal(appRes.status, 200);
+
+      const beforeRow = await prisma.tempPasswordRequest.findUnique({ where: { id: appRes.json.data.requestId } });
+      assert.ok(beforeRow.tempPasswordEnc, "tempPasswordEnc must exist while unclaimed and unexpired");
+
+      await prisma.user.update({
+        where: { id: target.id },
+        data: { tempPasswordExpiresAt: new Date(Date.now() - 60_000) },
+      });
+
+      const out = await purgeExpiredTempPasswords(new Date());
+      assert.ok(out.purgedCount >= 1);
+
+      const afterRow = await prisma.tempPasswordRequest.findUnique({ where: { id: appRes.json.data.requestId } });
+      assert.equal(afterRow.tempPasswordEnc, null, "Expired unclaimed tempPasswordEnc MUST be purged");
+      const audit = await prisma.auditLog.findFirst({
+        where: { action: "TEMP_PASSWORD_PURGED", entityId: target.id },
+      });
+      assert.ok(audit);
+      assert.equal(JSON.stringify(audit.metadata || {}).includes("sg-purge@test.local"), false);
+    });
+
+    it("G Check #3: mail-enabled approveTempPasswordReset sends 30m reset link that works once, revokes sessions, clears mustResetPassword, and rejects expired link", async () => {
+      const mailer = require("../src/utils/mailer");
+      const envMod = require("../src/config/env");
+      const sent = [];
+      mailer.setMailTransportForTesting((msg) => sent.push(msg));
+      process.env.MAIL_PROVIDER = "http";
+      envMod.resetEnvCache();
+
+      try {
+        const pwHash = await bcrypt.hash(sharedPass, 4);
+        const mailUser = await prisma.user.create({
+          data: {
+            name: "SG Mail User",
+            email: "sg-mail@test.local",
+            password: pwHash,
+            role: "CUSTOMER",
+            isActive: true,
+            mustResetPassword: true,
+          },
+        });
+        const oldTok = await issueSessionToken(prisma, mailUser);
+
+        const req1 = await api(`/api/admin/users/${mailUser.id}/temp-password/request`, {
+          method: "POST",
+          token: admin1Tok,
+          body: { reason: "Mail link test" },
+        });
+        assert.equal(req1.status, 201);
+        const app1 = await api(`/api/admin/users/${mailUser.id}/temp-password/approve`, {
+          method: "POST",
+          token: admin2Tok,
+        });
+        assert.equal(app1.status, 200);
+        assert.equal(app1.json.data.deliveredVia, "EMAIL");
+        assert.equal(app1.json.data.temporaryPassword, undefined);
+
+        const mailMsg = sent.find((m) => m.template === "password-reset" && m.to === mailUser.email);
+        assert.ok(mailMsg && mailMsg.sensitiveMetadata.token, "Reset link token must be sent via mail adapter");
+        const rawTok = mailMsg.sensitiveMetadata.token;
+
+        // Works once -> clears mustResetPassword & revokes sessions
+        const resetOk = await api("/api/auth/reset-password", {
+          method: "POST",
+          body: { token: rawTok, newPassword: "BrandNewMailPass#2026!" },
+        });
+        assert.equal(resetOk.status, 200, JSON.stringify(resetOk.json));
+        const afterUser = await prisma.user.findUnique({ where: { id: mailUser.id } });
+        assert.equal(afterUser.mustResetPassword, false);
+        assert.equal((await api("/api/auth/me", { token: oldTok })).status, 401);
+
+        // Replaying used token fails
+        const replay = await api("/api/auth/reset-password", {
+          method: "POST",
+          body: { token: rawTok, newPassword: "AnotherMailPass#2026!" },
+        });
+        assert.equal(replay.status, 400);
+
+        // Expired 30-min link fails
+        const rawExpired = crypto.randomBytes(32).toString("hex");
+        await prisma.passwordResetToken.create({
+          data: {
+            userId: mailUser.id,
+            tokenHash: crypto.createHash("sha256").update(rawExpired).digest("hex"),
+            expiresAt: new Date(Date.now() - 60_000),
+          },
+        });
+        const expRes = await api("/api/auth/reset-password", {
+          method: "POST",
+          body: { token: rawExpired, newPassword: "ExpiredMailPass#2026!" },
+        });
+        assert.equal(expRes.status, 400);
+      } finally {
+        mailer.setMailTransportForTesting(null);
+        process.env.MAIL_PROVIDER = "disabled";
+        envMod.resetEnvCache();
+      }
+    });
+
+    it("G Check #4: invitation MFA limiter returns real HTTP 429 from PG store on 6th request for same (IP, token)", async () => {
+      const prevFlag = process.env.ENABLE_PG_RATE_LIMIT_TEST;
+      process.env.ENABLE_PG_RATE_LIMIT_TEST = "true";
+      try {
+        const limitedApp = require("../src/app").createApp();
+        const limitedServer = limitedApp.listen(0, "127.0.0.1");
+        await new Promise((r) => limitedServer.once("listening", r));
+        const limUrl = `http://127.0.0.1:${limitedServer.address().port}`;
+        try {
+          const inv1 = await api("/api/admin/invitations", {
+            method: "POST",
+            token: admin1Tok,
+            body: { email: "sg-rl1@test.local", name: "RL Staff 1", role: "UNDERWRITER" },
+          });
+          const inv2 = await api("/api/admin/invitations", {
+            method: "POST",
+            token: admin1Tok,
+            body: { email: "sg-rl2@test.local", name: "RL Staff 2", role: "UNDERWRITER" },
+          });
+          const tok1 = inv1.json.data.inviteToken;
+          const tok2 = inv2.json.data.inviteToken;
+
+          for (let i = 1; i <= 5; i += 1) {
+            const r = await fetch(`${limUrl}/api/auth/accept-invitation/mfa-start`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.77" },
+              body: JSON.stringify({ token: tok1 }),
+            });
+            assert.equal(r.status, 200, `Request ${i} should succeed`);
+          }
+          const sixth = await fetch(`${limUrl}/api/auth/accept-invitation/mfa-start`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.77" },
+            body: JSON.stringify({ token: tok1 }),
+          });
+          assert.equal(sixth.status, 429, "6th request for same (IP, token) MUST return 429");
+
+          // Different token from same IP must NOT be blocked by inv1's bucket
+          const otherTok = await fetch(`${limUrl}/api/auth/accept-invitation/mfa-start`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.77" },
+            body: JSON.stringify({ token: tok2 }),
+          });
+          assert.equal(otherTok.status, 200);
+        } finally {
+          await new Promise((r) => limitedServer.close(r));
+        }
+      } finally {
+        if (prevFlag === undefined) delete process.env.ENABLE_PG_RATE_LIMIT_TEST;
+        else process.env.ENABLE_PG_RATE_LIMIT_TEST = prevFlag;
+      }
+    });
+
+    it("G Check #5: owner receives email when MFA lockout starts AND Admin security alerts show MFA_ACCOUNT_LOCKED", async () => {
+      const mailer = require("../src/utils/mailer");
+      const sent = [];
+      mailer.setMailTransportForTesting((msg) => sent.push(msg));
+      try {
+        const pwHash = await bcrypt.hash(sharedPass, 4);
+        const { generateTotpSecret } = require("../src/utils/totp");
+        const { encryptSecret } = require("../src/utils/encryption");
+        const sec = generateTotpSecret(20);
+        const staff = await prisma.user.create({
+          data: {
+            name: "SG Alert Staff",
+            email: "sg-alert@test.local",
+            password: pwHash,
+            role: "FINANCE",
+            totpEnabled: true,
+            totpSecretEnc: encryptSecret(sec, "v1"),
+            totpEnabledAt: new Date(),
+            isActive: true,
+          },
+        });
+        const loginRes = await api("/api/auth/login", {
+          method: "POST",
+          body: { email: staff.email, password: sharedPass },
+        });
+        const ch = loginRes.json.data.challengeToken;
+        for (let i = 0; i < 5; i += 1) {
+          await api("/api/auth/mfa/verify", {
+            method: "POST",
+            ip: `203.0.113.${200 + i}`,
+            body: { challengeToken: ch, code: String(200000 + i) },
+          });
+        }
+
+        const lockEmail = sent.find((m) => m.template === "account-locked" && m.to === staff.email);
+        assert.ok(lockEmail, "Account owner MUST receive account-locked email when MFA lockout starts");
+
+        const dash = await api("/api/dashboard/admin", { token: admin1Tok });
+        assert.equal(dash.status, 200);
+        const alerts = dash.json.data.securityAlerts || [];
+        assert.ok(
+          alerts.some((a) => a.action === "MFA_ACCOUNT_LOCKED" && a.entityId === staff.id),
+          "Admin dashboard securityAlerts MUST include MFA_ACCOUNT_LOCKED"
+        );
+      } finally {
+        mailer.setMailTransportForTesting(null);
+      }
+    });
   }
 );

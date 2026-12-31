@@ -4,6 +4,7 @@ const { disconnectDatabase } = require("../config/database");
 const { runStatusSync } = require("./statusSync");
 const { runDailyReconciliation } = require("../services/reconciliation.service");
 const { purgeSoftDeletedDocuments } = require("../services/document.service");
+const { purgeExpiredTempPasswords } = require("../services/admin.service");
 const logger = require("../utils/logger");
 const { recordJobFailure } = require("../utils/metrics");
 
@@ -45,12 +46,16 @@ async function runAllScheduledJobs() {
   const purgeOut = await runWithAdvisoryLock("shieldguard:document-purge", () =>
     purgeSoftDeletedDocuments(new Date())
   );
+  const tempPwPurgeOut = await runWithAdvisoryLock("shieldguard:temp-pw-purge", () =>
+    purgeExpiredTempPasswords(new Date())
+  );
   logger.info("Scheduled job cycle completed", {
     statusSyncRan: statusOut.ran,
     reconciliationRan: reconOut.ran,
     documentPurgeRan: purgeOut.ran,
+    tempPwPurgeRan: tempPwPurgeOut.ran,
   });
-  return { statusOut, reconOut, purgeOut };
+  return { statusOut, reconOut, purgeOut, tempPwPurgeOut };
 }
 
 async function startSchedulerLoop() {

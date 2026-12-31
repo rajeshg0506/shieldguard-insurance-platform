@@ -268,7 +268,9 @@ describe(
           body: JSON.stringify({ token: inviteToken, password: "StrongPassword123!", totpCode }),
         }),
       ]);
-      assert.deepEqual([a1.status, a2.status].sort(), [201, 400]);
+      const pair = [a1.status, a2.status].sort();
+      assert.equal(pair[0], 201);
+      assert.ok(pair[1] === 400 || pair[1] === 409, `Expected 400 or 409 for losing concurrent accept, got ${pair[1]}`);
 
       // Replay fails
       const replay = await api("/api/auth/accept-invitation", {

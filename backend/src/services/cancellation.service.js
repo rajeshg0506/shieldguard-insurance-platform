@@ -230,6 +230,20 @@ async function reviewCancellation(actor, id, data, context = {}) {
     });
 
     if (data.status === "APPROVED_PENDING_PAYOUT") {
+      // H4: Block cancellation while any claim is APPROVED, PARTIALLY_APPROVED, or PAYOUT_PENDING.
+      const blockingClaims = await tx.claim.count({
+        where: {
+          policyId: existing.policyId,
+          status: { in: ["APPROVED", "PARTIALLY_APPROVED", "PAYOUT_PENDING"] },
+        },
+      });
+      if (blockingClaims > 0) {
+        throw new ConflictError(
+          "Policy cannot be cancelled while a claim is approved or pending payout",
+          "CLAIM_IN_PAYOUT"
+        );
+      }
+
       await tx.policy.update({
         where: { id: existing.policyId },
         data: {
@@ -241,7 +255,11 @@ async function reviewCancellation(actor, id, data, context = {}) {
       });
       await tx.premiumSchedule.updateMany({
         where: { policyId: existing.policyId, status: { in: ["UPCOMING", "DUE", "GRACE"] } },
-        data: { status: "LAPSED", lapsedAt: now },
+        data: { status: "VOID" },
+      });
+      await tx.paymentAttempt.updateMany({
+        where: { policyId: existing.policyId, status: { in: ["CREATED", "PENDING"] } },
+        data: { status: "EXPIRED", openScheduleId: null, failureReason: "Policy cancelled" },
       });
       await tx.commission.updateMany({
         where: { policyId: existing.policyId, status: "EARNED" },

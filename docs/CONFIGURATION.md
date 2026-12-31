@@ -58,3 +58,6 @@ Seeded in PostgreSQL by migrations `20261228130000_phase2_roles_permissions` and
 | `grievance.sla_hours` | `336` | `1 – 720` | Grievance resolution SLA hours (336h = 14 days IRDAI reference) |
 | `privacy.retention_years` | `7` | `1 – 30` | Minimum retention years for financial/policy/audit records (legal review) |
 | `privacy.notice_version` | `1.0` | `1 – 20 chars` | Active privacy notice version stored on consent records |
+| `document.soft_delete_retention_days` | `90` | `1 – 3650` | Retention days before unheld soft-deleted documents are purged from disk |
+| `webhook.unknown_order_retry_minutes` | `15` | `1 – 1440` | Bounded retry window for unknown webhook `order_id` before returning `200 IGNORED_UNKNOWN_ORDER` |
+| `policy.cancellation_prorata_refund_enabled` | `false` | `true \| false` | Enable server-side pro-rata refund calculation on non-free-look cancellations (routed to `FINANCE` payout) |

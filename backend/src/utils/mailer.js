@@ -115,12 +115,23 @@ async function sendViaHttpApi({ to, subject, text, html }) {
   throw lastErr || new Error("Mail provider request failed");
 }
 
+let testMailTransport = null;
+function setMailTransportForTesting(fn) {
+  testMailTransport = typeof fn === "function" ? fn : null;
+}
+
 // Pluggable mail adapter:
 // - MAIL_PROVIDER=disabled or console-safe (default): safe no-op, NEVER logs tokens or raw email.
 // - MAIL_PROVIDER=http: sends rendered HTML+text email via REST provider API (e.g. Resend/Postmark) with timeout & retry.
 async function sendMail({ to, subject, template, metadata = {}, sensitiveMetadata = {} }) {
   const provider = String(process.env.MAIL_PROVIDER || "disabled").trim().toLowerCase();
   const maskedTo = maskEmail(to);
+
+  if (testMailTransport) {
+    const rendered = renderTemplate(template, { ...metadata, ...sensitiveMetadata });
+    await testMailTransport({ to, maskedTo, subject, template, metadata, sensitiveMetadata, ...rendered });
+    return { queued: true, delivered: true, provider: "test-hook" };
+  }
 
   if (provider === "disabled" || provider === "console-safe" || process.env.NODE_ENV === "test") {
     logger.info("Mail queued via safe disabled adapter", {
@@ -283,4 +294,5 @@ module.exports = {
   sendMfaRecoveryUsedNotice,
   sendTempPasswordNotice,
   maskEmail,
+  setMailTransportForTesting,
 };

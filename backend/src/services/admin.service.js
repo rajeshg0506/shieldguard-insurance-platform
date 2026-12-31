@@ -558,7 +558,10 @@ async function approveTempPasswordReset(actor, targetUserId, context = {}) {
   const now = new Date();
   const targetUser = await prisma.user.findUnique({ where: { id: targetUserId }, select: { id: true, email: true, role: true } });
   const env = getEnv();
-  const mailEnabled = env.MAIL_PROVIDER && env.MAIL_PROVIDER !== "disabled";
+  const mailProvider = String(process.env.MAIL_PROVIDER || env.MAIL_PROVIDER || "disabled")
+    .trim()
+    .toLowerCase();
+  const mailEnabled = mailProvider !== "disabled" && mailProvider !== "console-safe";
 
   // G4 Preferred path (mail enabled): send a single-use, 30-minute reset link to the user's email;
   // NEVER reveal a password to either admin.
@@ -725,6 +728,53 @@ async function claimTempPassword(actor, targetUserId, context = {}) {
   };
 }
 
+async function purgeExpiredTempPasswords(now = new Date()) {
+  const expiredUsers = await prisma.user.findMany({
+    where: {
+      mustResetPassword: true,
+      tempPasswordExpiresAt: { lte: now },
+    },
+    select: { id: true },
+  });
+  if (expiredUsers.length === 0) {
+    return { purgedCount: 0 };
+  }
+  const userIds = expiredUsers.map((u) => u.id);
+  const candidates = await prisma.tempPasswordRequest.findMany({
+    where: {
+      userId: { in: userIds },
+      deliveredVia: "REQUESTER_CLAIM",
+      claimedAt: null,
+      tempPasswordEnc: { not: null },
+    },
+    select: { id: true, userId: true },
+  });
+
+  let purgedCount = 0;
+  for (const row of candidates) {
+    await prisma.$transaction(async (tx) => {
+      const upd = await tx.tempPasswordRequest.updateMany({
+        where: { id: row.id, claimedAt: null, tempPasswordEnc: { not: null } },
+        data: { tempPasswordEnc: null },
+      });
+      if (upd.count === 1) {
+        await recordAudit(
+          {
+            actorId: null,
+            action: "TEMP_PASSWORD_PURGED",
+            entityType: "User",
+            entityId: row.userId,
+            metadata: { requestId: row.id, reason: "EXPIRED_UNCLAIMED" },
+          },
+          tx
+        );
+        purgedCount += 1;
+      }
+    });
+  }
+  return { purgedCount };
+}
+
 async function requestMfaReset(actor, targetUserId, reason, context = {}) {
   if (actor.id === targetUserId) {
     throw new ForbiddenError("You cannot request an MFA reset for your own account");
@@ -833,6 +883,7 @@ module.exports = {
   requestTempPasswordReset,
   approveTempPasswordReset,
   claimTempPassword,
+  purgeExpiredTempPasswords,
   requestMfaReset,
   approveMfaReset,
   createInvitation,
