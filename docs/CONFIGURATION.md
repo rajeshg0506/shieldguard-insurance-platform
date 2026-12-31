@@ -18,8 +18,11 @@
 | `SESSION_COOKIE_SECURE` | `NODE_ENV=production` | Optional override for `Secure` flag on HttpOnly auth cookies |
 | `MAX_UPLOAD_SIZE_MB` | `5` | Maximum uploaded file size |
 | `RATE_LIMIT_WINDOW_MS` | `900000` | Rate limit window (ms) |
-| `RATE_LIMIT_MAX` | `300` | General API requests per window per IP |
-| `AUTH_RATE_LIMIT_MAX` | `20` | Auth requests per window per IP |
+| `RATE_LIMIT_MAX` | `300` | Anonymous general API requests per window per IP |
+| `API_AUTH_RATE_LIMIT_MAX` | `1200` | Authenticated general API requests per window per `userId` (prevents shared-IP lockouts) |
+| `AUTH_RATE_LIMIT_MAX` | `100` | Shared per-IP ceiling for auth routes per window |
+| `AUTH_LOGIN_PAIR_MAX` | `10` | Login attempts per window keyed by `(IP, email)` |
+| `MFA_RATE_LIMIT_MAX` | `20` | MFA verify/enroll & password reset requests per window per IP |
 | `PUBLIC_QUOTE_RATE_LIMIT_MAX` | `20` | Unauthenticated public quote requests per window per IP |
 | `TRUST_PROXY` | `0` | Express `trust proxy` hop count |
 | `KYC_HMAC_KEY` | *(required outside `test`)* | Dedicated HMAC-SHA256 key for KYC duplicate detection |
@@ -59,5 +62,10 @@ Seeded in PostgreSQL by migrations `20261228130000_phase2_roles_permissions` and
 | `privacy.retention_years` | `7` | `1 – 30` | Minimum retention years for financial/policy/audit records (legal review) |
 | `privacy.notice_version` | `1.0` | `1 – 20 chars` | Active privacy notice version stored on consent records |
 | `document.soft_delete_retention_days` | `90` | `1 – 3650` | Retention days before unheld soft-deleted documents are purged from disk |
+| `document.erasure_retention_days` | `7` | `1 – 365` | Shorter retention days before unheld privacy-erasure documents are purged from disk |
 | `webhook.unknown_order_retry_minutes` | `15` | `1 – 1440` | Bounded retry window for unknown webhook `order_id` before returning `200 IGNORED_UNKNOWN_ORDER` |
-| `policy.cancellation_prorata_refund_enabled` | `false` | `true \| false` | Enable server-side pro-rata refund calculation on non-free-look cancellations (routed to `FINANCE` payout) |
+| `policy.cancellation_prorata_refund_enabled` | `false` | `true \| false` | **DEMO-ONLY** pro-rata refund toggle on non-free-look cancellations (routed to `FINANCE` payout) |
+
+> **Pro-Rata Refund Formula (Demo-Only — Legal Review Required):**
+> `refundMinorUnits = min(floor(paidMinorUnits × unusedDays / totalDays), paidMinorUnits − priorRefundedMinorUnits)` where `totalDays = max(1, ceil((endDate − startDate) / 86400s))` and `unusedDays = clamp(0, totalDays, ceil((endDate − cancelledAt) / 86400s))`.
+> **What this simplified formula ignores:** risk cover already consumed / incurred claims, stamp duty, underwriting/administrative fees, short-period cancellation tables, and GST reversal/credit-note rules. Do **not** enable in production until formally defined by legal/actuarial teams and IRDAI product filings.

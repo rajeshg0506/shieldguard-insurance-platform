@@ -657,10 +657,8 @@ const NCB_BLOCKING_CLAIM_STATUSES = [
 ];
 
 async function computeRenewalPricing(tx, existing, options = {}) {
-  const [ncbStep, ncbMax] = await Promise.all([
-    getConfigNumber("policy.ncb_step_percent", 10, tx),
-    getConfigNumber("policy.ncb_max_percent", 50, tx),
-  ]);
+  const ncbStep = await getConfigNumber("policy.ncb_step_percent", 10, tx);
+  const ncbMax = await getConfigNumber("policy.ncb_max_percent", 50, tx);
 
   const isLife = String(existing.policyType || "").trim().toLowerCase() === "life";
   const claimCount = await tx.claim.count({
@@ -1185,22 +1183,20 @@ async function listPolicyChangeRequests(user, query = {}) {
 
 async function reviewPolicyChangeRequest(actor, requestId, data, context = {}) {
   const updated = await prisma.$transaction(async (tx) => {
-    const reqRow = await tx.policyChangeRequest.findUnique({
+    const rawReq = await tx.policyChangeRequest.findUnique({
       where: { id: requestId },
-      include: {
-        policy: {
-          include: {
-            customer: { select: { id: true, userId: true } },
-          },
-        },
-      },
     });
-    if (!reqRow) {
+    if (!rawReq) {
       throw new NotFoundError("Policy change request not found");
     }
-    if (reqRow.status !== "PENDING") {
-      throw new BadRequestError(`Policy change request is already ${reqRow.status}`);
+    if (rawReq.status !== "PENDING") {
+      throw new BadRequestError(`Policy change request is already ${rawReq.status}`);
     }
+    const policyRow = await tx.policy.findUnique({ where: { id: rawReq.policyId } });
+    const customerRow = policyRow
+      ? await tx.customer.findUnique({ where: { id: policyRow.customerId }, select: { id: true, userId: true } })
+      : null;
+    const reqRow = { ...rawReq, policy: policyRow ? { ...policyRow, customer: customerRow } : null };
 
     const requiredPerm = reqRow.changeType === "CANCEL_POLICY" ? "policy:cancel" : "policy:update";
     if (!hasPermission(actor.role, requiredPerm)) {
@@ -1385,11 +1381,7 @@ async function reviewPolicyChangeRequest(actor, requestId, data, context = {}) {
         reviewedAt: now,
         appliedAt,
       },
-      include: {
-        policy: { select: { id: true, policyNumber: true, status: true, coverageAmount: true, premiumAmount: true, startDate: true, endDate: true, billingCycle: true } },
-        requestedBy: { select: { id: true, name: true, role: true } },
-        reviewedBy: { select: { id: true, name: true, role: true } },
-      },
+      select: { id: true },
     });
 
     await recordAudit(
@@ -1408,10 +1400,17 @@ async function reviewPolicyChangeRequest(actor, requestId, data, context = {}) {
       tx
     );
 
-    return resRow;
+    return resRow.id;
   });
 
-  return updated;
+  return prisma.policyChangeRequest.findUnique({
+    where: { id: updated },
+    include: {
+      policy: { select: { id: true, policyNumber: true, status: true, coverageAmount: true, premiumAmount: true, startDate: true, endDate: true, billingCycle: true } },
+      requestedBy: { select: { id: true, name: true, role: true } },
+      reviewedBy: { select: { id: true, name: true, role: true } },
+    },
+  });
 }
 
 async function exportPolicies(user, query = {}) {

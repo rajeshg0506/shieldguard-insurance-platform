@@ -14,3 +14,11 @@ backups/
 *.sql.gz
 .DS_Store
 Thumbs.db
+private_uploads/
+backend/private_uploads/
+.agents/
+.claude/
+.windsurf/
+backend/.agents/
+backend/.claude/
+backend/.windsurf/

@@ -49,6 +49,32 @@ export default function FinanceDashboard({ onNavigate, onUnreadChange }) {
     }
   };
 
+  const handleProposeRefund = async (mismatchId) => {
+    try {
+      await api.post(`/reconciliation/mismatches/${mismatchId}/propose-resolution`, {
+        action: "REFUND",
+        note: "Refund proposed from Finance dashboard for captured-not-settled mismatch",
+      });
+      showToast("Refund proposal submitted for second Finance approver.");
+      setReloadKey((k) => k + 1);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  const handleApproveMismatch = async (mismatchId, decision) => {
+    try {
+      await api.post(`/reconciliation/mismatches/${mismatchId}/approve-resolution`, {
+        decision,
+        note: decision === "APPROVE" ? "Approved from Finance dashboard" : "Rejected from Finance dashboard",
+      });
+      showToast(decision === "APPROVE" ? "Mismatch refund approved." : "Proposal rejected.");
+      setReloadKey((k) => k + 1);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
   if (loading) return <LoadingState label="Loading finance overview..." />;
   if (error || !stats) {
     return (
@@ -205,9 +231,11 @@ export default function FinanceDashboard({ onNavigate, onUnreadChange }) {
             <table>
               <thead>
                 <tr>
-                  <th>Receipt #</th>
+                  <th>Reference</th>
                   <th>Amount</th>
                   <th>Reason</th>
+                  <th>Status</th>
+                  <th>Maker-Checker Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -215,7 +243,45 @@ export default function FinanceDashboard({ onNavigate, onUnreadChange }) {
                   <tr key={m.id}>
                     <td className="mono">{m.receiptNumber}</td>
                     <td>{formatCurrency(m.amount)}</td>
-                    <td><span className="badge badge-danger">{m.reason.replace(/_/g, " ")}</span></td>
+                    <td>
+                      <span className="badge badge-danger">{m.reason.replace(/_/g, " ")}</span>
+                      {m.reasonCode && (
+                        <div className="cell-sub mono">{m.reasonCode}</div>
+                      )}
+                    </td>
+                    <td>{m.status || "OPEN"}</td>
+                    <td>
+                      {m.mismatchId ? (
+                        m.status === "PENDING_APPROVAL" ? (
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => handleApproveMismatch(m.mismatchId, "APPROVE")}
+                            >
+                              Approve {m.proposedAction || "REFUND"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => handleApproveMismatch(m.mismatchId, "REJECT")}
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => handleProposeRefund(m.mismatchId)}
+                          >
+                            Propose Refund
+                          </button>
+                        )
+                      ) : (
+                        <span className="cell-sub">Check receipt</span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

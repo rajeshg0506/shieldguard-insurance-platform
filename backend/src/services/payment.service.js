@@ -1143,10 +1143,8 @@ async function processRazorpayWebhook(rawBodyBuffer, signature, eventId, context
           });
         }
 
-        const [policy, schedule] = await Promise.all([
-          tx.policy.findUnique({ where: { id: attempt.policyId }, select: { id: true, status: true } }),
-          tx.premiumSchedule.findUnique({ where: { id: attempt.scheduleId }, select: { id: true, status: true } }),
-        ]);
+        const policy = await tx.policy.findUnique({ where: { id: attempt.policyId }, select: { id: true, status: true } });
+        const schedule = await tx.premiumSchedule.findUnique({ where: { id: attempt.scheduleId }, select: { id: true, status: true } });
 
         // B2a: Even if the local order timer expired or an earlier attempt failed, settle valid captured money
         // whenever amount/currency match, schedule is unpaid, and policy is ACTIVE or PENDING_PAYMENT.

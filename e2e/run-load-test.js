@@ -1,10 +1,12 @@
 /*
- * Autocannon load test against live Express + real temporary PostgreSQL database.
- * Tests:
- *   1. POST /api/public/quote (unauthenticated quote estimator; observes rate-limiter behavior)
- *   2. POST /api/auth/login (bcrypt cost 12 timing & PG-backed rate limiter)
- *   3. GET /api/dashboard (authenticated customer dashboard)
- *   4. GET /api/policies (authenticated customer policy list)
+ * Autocannon load test (Stage I5) against live Express + real temporary PostgreSQL database.
+ * Creates 5 distinct logged-in test customers backed by real Session rows.
+ *
+ * Phase 1 — Staging Capacity Profile (PG-backed rate limiters ON with raised staging ceilings, BCRYPT_SALT_ROUNDS=12):
+ *   Measures true throughput, latency percentiles (p50/p90/p97.5/p99), and error rate without hitting 429s.
+ * Phase 2 — Default Rate-Limit Behavior (production default ceilings):
+ *   Verifies (IP, email) login pair capping without blocking a different account on the same IP,
+ *   public quote 20/15m capping, and zero ERR_ERL_DOUBLE_COUNT warnings.
  *
  * Never touches the main database.
  */
@@ -50,38 +52,58 @@ function runCannon(opts) {
   });
 }
 
-function summarize(name, r) {
+function summarize(name, r, conns) {
+  const errCount = (r.errors || 0) + (r.timeouts || 0) + (r["5xx"] || 0);
+  const total = r.requests.total || 0;
   return {
     endpoint: name,
     durationSec: r.duration,
-    connections: optsRef[name]?.connections,
-    totalRequests: r.requests.total,
+    connections: conns,
+    totalRequests: total,
     reqPerSecAvg: Number(r.requests.average.toFixed(1)),
     latencyAvgMs: Number(r.latency.average.toFixed(2)),
     latencyP50Ms: r.latency.p50,
     latencyP90Ms: r.latency.p90,
     latencyP97_5Ms: r.latency.p97_5,
     latencyP99Ms: r.latency.p99,
-    status2xx: r["2xx"],
-    status4xx: r["4xx"],
+    status2xx: r["2xx"] || 0,
+    status4xx: r["4xx"] || 0,
     status429: r.statusCodeStats?.["429"]?.count || 0,
-    status5xx: r["5xx"],
-    timeouts: r.timeouts,
-    errors: r.errors,
+    status5xx: r["5xx"] || 0,
+    timeouts: r.timeouts || 0,
+    errors: r.errors || 0,
+    errorRatePct: total > 0 ? Number(((errCount / total) * 100).toFixed(2)) : 0,
   };
 }
 
-const optsRef = {};
+function clearBackendAppCache() {
+  for (const key of Object.keys(require.cache)) {
+    if (key.includes(path.join("backend", "src", "app.js")) || key.includes(path.join("backend", "src", "routes")) || key.includes(path.join("backend", "src", "middleware", "rateLimit.middleware.js"))) {
+      delete require.cache[key];
+    }
+  }
+}
 
 async function main() {
   const rawMainUrl = loadDatabaseUrl();
   const dbName = "insurance_management_load_tmp";
   const testUrl = new URL(rawMainUrl);
   testUrl.pathname = `/${dbName}`;
-  const port = 5099;
-  const baseUrl = `http://127.0.0.1:${port}`;
-  let server;
+  const stagingPort = 5098;
+  const defaultPort = 5099;
+  const stagingUrl = `http://127.0.0.1:${stagingPort}`;
+  const defaultUrl = `http://127.0.0.1:${defaultPort}`;
+  let stagingServer;
+  let defaultServer;
   let prisma;
+
+  const origConsoleError = console.error;
+  const doubleCountWarnings = [];
+  console.error = (...args) => {
+    const line = args.map(String).join(" ");
+    if (line.includes("ERR_ERL_DOUBLE_COUNT")) doubleCountWarnings.push(line);
+    origConsoleError(...args);
+  };
 
   try {
     runPsql(rawMainUrl, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${dbName}' AND pid <> pg_backend_pid();`);
@@ -97,102 +119,193 @@ async function main() {
     });
     if (mig.status !== 0) throw new Error(mig.stderr || mig.stdout);
 
-    // Note: NODE_ENV=development enables REAL PostgreSQL-backed rate limiters & BCRYPT_SALT_ROUNDS=12!
+    // Common test DB & crypto setup
     process.env.NODE_ENV = "development";
+    process.env.TRUST_PROXY = "1";
     process.env.DATABASE_URL = testUrl.toString();
     process.env.JWT_SECRET = crypto.randomBytes(32).toString("hex");
     process.env.KYC_HMAC_KEY = crypto.randomBytes(32).toString("hex");
     process.env.DATA_ENCRYPTION_KEY = crypto.randomBytes(32).toString("hex");
-    process.env.CORS_ORIGIN = baseUrl;
-    process.env.PUBLIC_BASE_URL = baseUrl;
+    process.env.CORS_ORIGIN = `${stagingUrl},${defaultUrl}`;
+    process.env.PUBLIC_BASE_URL = stagingUrl;
     process.env.BCRYPT_SALT_ROUNDS = "12";
+
+    // Phase 1 env: raised staging rate-limit ceilings so we measure true capacity with PG limiter still active.
+    process.env.RATE_LIMIT_MAX = "50000";
+    process.env.API_AUTH_RATE_LIMIT_MAX = "50000";
+    process.env.AUTH_RATE_LIMIT_MAX = "50000";
+    process.env.AUTH_LOGIN_PAIR_MAX = "50000";
+    process.env.MFA_RATE_LIMIT_MAX = "50000";
+    process.env.PUBLIC_QUOTE_RATE_LIMIT_MAX = "50000";
 
     const envMod = require(path.join(backendDir, "src/config/env"));
     envMod.resetEnvCache();
     prisma = require(path.join(backendDir, "src/config/prisma"));
     const bcrypt = require(path.join(backendDir, "node_modules/bcrypt"));
     const { createSession } = require(path.join(backendDir, "src/services/session.service"));
-    const { createApp } = require(path.join(backendDir, "src/app"));
 
     const loadPassword = "LoadTestStrong#12!";
     const hash = await bcrypt.hash(loadPassword, 12);
-    const custUser = await prisma.user.create({
-      data: { name: "Load Cust", email: "load-cust@test.local", password: hash, role: "CUSTOMER", isActive: true, emailVerified: true, passwordVersion: 1 },
-    });
-    const cust = await prisma.customer.create({
-      data: { userId: custUser.id, phone: "9900000001", dob: new Date("1990-01-01"), address: "1 Load Way" },
-    });
     const plan = await prisma.policyPlan.create({
       data: { code: "LOAD-HLTH", name: "Load Health", policyType: "Health", description: "Load test plan", baseAnnualRate: "10000.00", minCoverage: "300000.00", maxCoverage: "1000000.00", defaultDeductible: "5000.00", durationMonths: 12, features: ["Test"], isActive: true },
     });
-    for (let i = 1; i <= 10; i += 1) {
-      await prisma.policy.create({
-        data: {
-          customerId: cust.id,
-          policyNumber: `POL-LOAD-${i}`,
-          policyType: "Health",
-          premiumAmount: "10000.00",
-          coverageAmount: "500000.00",
-          deductible: "5000.00",
-          billingCycle: "ANNUAL",
-          startDate: new Date(Date.now() - 10 * 86400_000),
-          endDate: new Date(Date.now() + 355 * 86400_000),
-          issuedAt: new Date(Date.now() - 10 * 86400_000),
-          status: "ACTIVE",
-        },
+
+    const users = [];
+    const tokens = [];
+    for (let u = 1; u <= 5; u += 1) {
+      const usr = await prisma.user.create({
+        data: { name: `Load Cust ${u}`, email: `load-cust-${u}@test.local`, password: hash, role: "CUSTOMER", isActive: true, emailVerified: true, passwordVersion: 1 },
       });
+      const cust = await prisma.customer.create({
+        data: { userId: usr.id, phone: `990000000${u}`, dob: new Date("1990-01-01"), address: `${u} Load Way` },
+      });
+      for (let i = 1; i <= 5; i += 1) {
+        await prisma.policy.create({
+          data: {
+            customerId: cust.id,
+            policyNumber: `POL-LOAD-${u}-${i}`,
+            policyType: "Health",
+            premiumAmount: "10000.00",
+            coverageAmount: "500000.00",
+            deductible: "5000.00",
+            billingCycle: "ANNUAL",
+            startDate: new Date(Date.now() - 10 * 86400_000),
+            endDate: new Date(Date.now() + 355 * 86400_000),
+            issuedAt: new Date(Date.now() - 10 * 86400_000),
+            status: "ACTIVE",
+          },
+        });
+      }
+      const sess = await createSession(usr, { mfaVerified: false });
+      users.push(usr);
+      tokens.push(sess.accessToken);
     }
 
-    const sess = await createSession(custUser, { mfaVerified: false });
-    const token = sess.accessToken;
-    const app = createApp();
-    await new Promise((r) => { server = app.listen(port, "127.0.0.1", r); });
-
-    const run = async (name, cfg) => {
-      optsRef[name] = cfg;
-      const out = await runCannon(cfg);
-      return summarize(name, out);
-    };
+    // Boot Phase 1 staging capacity server
+    const stagingApp = require(path.join(backendDir, "src/app")).createApp();
+    await new Promise((r) => { stagingServer = stagingApp.listen(stagingPort, "127.0.0.1", r); });
 
     const quoteBody = JSON.stringify({ planId: plan.id, coverageAmount: 500000, age: 32, billingCycle: "ANNUAL", durationMonths: 12 });
-    const loginBody = JSON.stringify({ email: custUser.email, password: loadPassword });
 
-    const summary = [
-      await run("POST /api/public/quote", {
-        url: `${baseUrl}/api/public/quote`,
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: quoteBody,
-        connections: 10,
-        duration: 5,
-      }),
-      await run("POST /api/auth/login (bcrypt cost 12)", {
-        url: `${baseUrl}/api/auth/login`,
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: loginBody,
-        connections: 5,
-        duration: 5,
-      }),
-      await run("GET /api/dashboard", {
-        url: `${baseUrl}/api/dashboard`,
-        method: "GET",
-        headers: { Authorization: `Bearer ${token}` },
-        connections: 10,
-        duration: 5,
-      }),
-      await run("GET /api/policies", {
-        url: `${baseUrl}/api/policies`,
-        method: "GET",
-        headers: { Authorization: `Bearer ${token}` },
-        connections: 10,
-        duration: 5,
-      }),
+    const capacityResults = [
+      summarize(
+        "POST /api/public/quote",
+        await runCannon({ url: `${stagingUrl}/api/public/quote`, method: "POST", headers: { "Content-Type": "application/json" }, body: quoteBody, connections: 10, duration: 5 }),
+        10
+      ),
+      summarize(
+        "GET /api/dashboard (5 sessions)",
+        await runCannon({
+          url: stagingUrl,
+          connections: 10,
+          duration: 5,
+          requests: tokens.map((tok) => ({
+            method: "GET",
+            path: "/api/dashboard",
+            headers: { Authorization: `Bearer ${tok}` },
+          })),
+        }),
+        10
+      ),
+      summarize(
+        "GET /api/policies (5 sessions)",
+        await runCannon({
+          url: stagingUrl,
+          connections: 10,
+          duration: 5,
+          requests: tokens.map((tok) => ({
+            method: "GET",
+            path: "/api/policies",
+            headers: { Authorization: `Bearer ${tok}` },
+          })),
+        }),
+        10
+      ),
+      summarize(
+        "POST /api/auth/login (5 accounts, bcrypt cost 12)",
+        await runCannon({
+          url: stagingUrl,
+          connections: 5,
+          duration: 5,
+          requests: users.map((u) => ({
+            method: "POST",
+            path: "/api/auth/login",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: u.email, password: loadPassword }),
+          })),
+        }),
+        5
+      ),
     ];
 
-    console.log(JSON.stringify(summary, null, 2));
+    await new Promise((r) => stagingServer.close(r));
+    stagingServer = null;
+
+    // Phase 2: Reset to DEFAULT production rate-limit ceilings and verify real 429 enforcement!
+    process.env.RATE_LIMIT_MAX = "300";
+    process.env.API_AUTH_RATE_LIMIT_MAX = "1200";
+    process.env.AUTH_RATE_LIMIT_MAX = "100";
+    process.env.AUTH_LOGIN_PAIR_MAX = "10";
+    process.env.MFA_RATE_LIMIT_MAX = "20";
+    process.env.PUBLIC_QUOTE_RATE_LIMIT_MAX = "20";
+    envMod.resetEnvCache();
+    clearBackendAppCache();
+
+    // Clear buckets from Phase 1 before testing default limits
+    await prisma.rateLimitBucket.deleteMany({});
+
+    const defaultApp = require(path.join(backendDir, "src/app")).createApp();
+    await new Promise((r) => { defaultServer = defaultApp.listen(defaultPort, "127.0.0.1", r); });
+
+    // Shared-office-IP check BEFORE the massive flood exhausts the 100/15m IP ceiling:
+    for (let i = 0; i < 11; i += 1) {
+      await fetch(`${defaultUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.202" },
+        body: JSON.stringify({ email: users[0].email, password: loadPassword }),
+      });
+    }
+    const pairBlockedUser1 = await fetch(`${defaultUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.202" },
+      body: JSON.stringify({ email: users[0].email, password: loadPassword }),
+    });
+    const sharedIpUser2 = await fetch(`${defaultUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.202" },
+      body: JSON.stringify({ email: users[1].email, password: loadPassword }),
+    });
+
+    const quoteRL = summarize(
+      "POST /api/public/quote (default 20/15m)",
+      await runCannon({ url: `${defaultUrl}/api/public/quote`, method: "POST", headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.200" }, body: quoteBody, connections: 5, duration: 2 }),
+      5
+    );
+    const loginFloodRL = summarize(
+      "POST /api/auth/login flood (default IP ceiling 100/15m)",
+      await runCannon({ url: `${defaultUrl}/api/auth/login`, method: "POST", headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.201" }, body: JSON.stringify({ email: users[0].email, password: loadPassword }), connections: 5, duration: 2 }),
+      5
+    );
+
+    console.log(
+      JSON.stringify(
+        {
+          phase1_stagingCapacity: capacityResults,
+          phase2_defaultRateLimitBehavior: [quoteRL, loginFloodRL],
+          sharedOfficeIpPairCheck: {
+            user1StatusAfter11Attempts: pairBlockedUser1.status,
+            user2StatusSameIp: sharedIpUser2.status,
+          },
+          doubleCountWarnings: doubleCountWarnings.length,
+        },
+        null,
+        2
+      )
+    );
   } finally {
-    if (server) await new Promise((r) => server.close(r));
+    console.error = origConsoleError;
+    if (stagingServer) await new Promise((r) => stagingServer.close(r));
+    if (defaultServer) await new Promise((r) => defaultServer.close(r));
     if (prisma?.disconnectPrisma) await prisma.disconnectPrisma();
     try {
       runPsql(rawMainUrl, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${dbName}' AND pid <> pg_backend_pid();`);

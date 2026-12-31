@@ -253,6 +253,7 @@ async function createClaim(actor, data, context = {}) {
         status: true,
         startDate: true,
         endDate: true,
+        cancelledAt: true,
         coverageAmount: true,
         deductible: true,
         customerId: true,
@@ -266,16 +267,30 @@ async function createClaim(actor, data, context = {}) {
     });
     assertCustomerAccess(actor, customer);
 
+    if (!data.incidentDate) throw new BadRequestError("Incident date is required");
+
     const todayMs = toUtcDateOnlyMs(new Date());
     const policyStartMs = toUtcDateOnlyMs(foundPolicy.startDate);
     const policyEndMs = toUtcDateOnlyMs(foundPolicy.endDate);
-    if (foundPolicy.status !== "ACTIVE" || todayMs < policyStartMs || todayMs > policyEndMs) {
+    const incidentMs = toUtcDateOnlyMs(data.incidentDate);
+
+    // H Check #2: Allow post-cancellation claims for incidents that occurred INSIDE the covered period
+    // (startDate <= incidentDate <= min(cancelledAt, endDate)). Reject incidents after cancellation.
+    if (foundPolicy.status === "CANCELLED") {
+      const cancelCutoffMs = foundPolicy.cancelledAt
+        ? Math.min(policyEndMs, toUtcDateOnlyMs(foundPolicy.cancelledAt))
+        : policyEndMs;
+      if (incidentMs < policyStartMs || incidentMs > cancelCutoffMs || incidentMs > todayMs) {
+        throw new BadRequestError(
+          `Claims on a cancelled policy are only allowed for incidents inside the covered period (${new Date(policyStartMs).toISOString().slice(0, 10)} to ${new Date(cancelCutoffMs).toISOString().slice(0, 10)})`
+        );
+      }
+    } else if (foundPolicy.status !== "ACTIVE" || todayMs < policyStartMs || todayMs > policyEndMs) {
       throw new BadRequestError(
         `Claims can only be submitted during an active policy term (status: ${foundPolicy.status}, term: ${new Date(policyStartMs).toISOString().slice(0, 10)} to ${new Date(policyEndMs).toISOString().slice(0, 10)})`
       );
     }
 
-    if (!data.incidentDate) throw new BadRequestError("Incident date is required");
     assertIncidentDateInPolicyPeriod(data.incidentDate, foundPolicy);
 
     const existingClaims = await tx.claim.findMany({

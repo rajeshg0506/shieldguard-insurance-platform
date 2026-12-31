@@ -230,6 +230,7 @@ async function deleteDocument(actor, id, context = {}) {
       data: {
         deletedAt: new Date(),
         deletedById: actor.id,
+        deletedReason: "USER_DELETE",
       },
     });
 
@@ -350,15 +351,23 @@ async function setDocumentLegalHold(actor, id, data, context = {}) {
 
 async function purgeSoftDeletedDocuments(now = new Date()) {
   const retentionDays = await getConfigNumber("document.soft_delete_retention_days", 90);
-  const cutoff = new Date(now.getTime() - retentionDays * DAY_MS);
+  const erasureRetentionDays = await getConfigNumber("document.erasure_retention_days", 7);
+  const normalCutoff = new Date(now.getTime() - retentionDays * DAY_MS);
+  const erasureCutoff = new Date(now.getTime() - erasureRetentionDays * DAY_MS);
 
   const candidates = await prisma.document.findMany({
     where: {
-      deletedAt: { lte: cutoff },
       purgedAt: null,
       legalHold: false,
+      OR: [
+        { deletedReason: "PRIVACY_ERASURE", deletedAt: { lte: erasureCutoff } },
+        {
+          OR: [{ deletedReason: null }, { deletedReason: { not: "PRIVACY_ERASURE" } }],
+          deletedAt: { lte: normalCutoff },
+        },
+      ],
     },
-    select: { id: true, category: true, storedName: true, filePath: true },
+    select: { id: true, category: true, deletedReason: true, storedName: true, filePath: true },
   });
 
   let purgedCount = 0;
@@ -379,20 +388,30 @@ async function purgeSoftDeletedDocuments(now = new Date()) {
       action: "DOCUMENT_PURGED",
       entityType: "Document",
       entityId: doc.id,
-      metadata: { category: doc.category, retentionDays },
+      metadata: {
+        category: doc.category,
+        deletedReason: doc.deletedReason || "USER_DELETE",
+        retentionDays: doc.deletedReason === "PRIVACY_ERASURE" ? erasureRetentionDays : retentionDays,
+      },
     });
     purgedCount += 1;
   }
 
   const heldCount = await prisma.document.count({
     where: {
-      deletedAt: { lte: cutoff },
       purgedAt: null,
       legalHold: true,
+      OR: [
+        { deletedReason: "PRIVACY_ERASURE", deletedAt: { lte: erasureCutoff } },
+        {
+          OR: [{ deletedReason: null }, { deletedReason: { not: "PRIVACY_ERASURE" } }],
+          deletedAt: { lte: normalCutoff },
+        },
+      ],
     },
   });
 
-  return { retentionDays, cutoff, purgedCount, skippedLegalHoldCount: heldCount };
+  return { retentionDays, erasureRetentionDays, cutoff: normalCutoff, erasureCutoff, purgedCount, skippedLegalHoldCount: heldCount };
 }
 
 module.exports = {

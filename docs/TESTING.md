@@ -72,20 +72,27 @@ npm --prefix e2e run test:load
 | `GET /api/dashboard` | 10 | 5.02s | 1,150 | 230.0 | 43.01 | 37 | 61 | 103 | 174 | 1150 / 0 / 0 |
 | `GET /api/policies` (10 policies) | 10 | 5.01s | 992 | 198.4 | 49.54 | 43 | 69 | 117 | 165 | 992 / 0 / 0 |
 
-### Run B: PostgreSQL-Backed Rate Limits **ON** (`NODE_ENV=development`, `BCRYPT_SALT_ROUNDS=12`, real `Session` `sid`, `2026-12-30`)
+### Run B: Stage I5 Rewritten Load Test (`NODE_ENV=development`, PG-backed limiters ON, 5 real sessions, `BCRYPT_SALT_ROUNDS=12`, `2026-12-31`)
 *(Note: single local Node process + temporary PostgreSQL 18 DB; Docker composed stack was NOT run because Docker is not installed on this workstation.)*
 
-| Endpoint | Conns | Duration | Total Reqs | Req/s Avg | Avg (ms) | p50 (ms) | p90 (ms) | p97.5 (ms) | p99 (ms) | 2xx / 429 / 5xx |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `POST /api/public/quote` | 10 | 5.03s | 4,408 | 881.6 | 10.87 | 8 | 16 | 26 | 36 | 20 / 4,388 / 0 |
-| `POST /api/auth/login` (`bcrypt` cost 12) | 5 | 5.01s | 2,661 | 532.2 | 8.87 | 4 | 8 | 12 | 20 | 20 / 2,641 / 0 |
-| `GET /api/dashboard` | 10 | 5.01s | 6,338 | 1,267.6 | 7.38 | 6 | 10 | 19 | 34 | 0 / 6,338 / 0 |
-| `GET /api/policies` (10 policies) | 10 | 5.00s | 7,747 | 1,549.4 | 5.94 | 6 | 8 | 11 | 13 | 0 / 7,747 / 0 |
+#### Phase 1 — Staging Capacity Profile (raised rate-limit ceilings; measures real capacity)
+| Endpoint | Conns | Duration | Total Reqs | Req/s Avg | Avg (ms) | p50 (ms) | p90 (ms) | p97.5 (ms) | p99 (ms) | 2xx / 429 / 5xx | Error % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `POST /api/public/quote` | 10 | 5.03s | 3,457 | 691.4 | 14.00 | 12 | 19 | 29 | 38 | 3,457 / 0 / 0 | 0% |
+| `GET /api/dashboard` (5 sessions) | 10 | 5.01s | 1,024 | 204.8 | 48.18 | 44 | 69 | 84 | 95 | 1,024 / 0 / 0 | 0% |
+| `GET /api/policies` (5 sessions) | 10 | 5.01s | 866 | 173.2 | 57.12 | 46 | 97 | 163 | 205 | 866 / 0 / 0 | 0% |
+| `POST /api/auth/login` (5 accounts, bcrypt 12) | 5 | 5.02s | 60 | 12.0 | 408.79 | 358 | 603 | 633 | 668 | 60 / 0 / 0 | 0% |
+
+#### Phase 2 — Default Rate-Limit Behavior (production default ceilings; measures limiter enforcement, NOT capacity)
+| Endpoint | Conns | Duration | Total Reqs | Req/s Avg | p50 (ms) | p99 (ms) | 2xx / 429 / 5xx | Error % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `POST /api/public/quote` (20/15m) | 5 | 2.00s | 3,053 | 1,526.5 | 2 | 8 | 20 / 3,033 / 0 | 0% |
+| `POST /api/auth/login` flood (pair 10/15m, IP 100/15m) | 5 | 2.00s | 1,699 | 849.5 | 3 | 11 | 10 / 1,689 / 0 | 0% |
 
 **Observed limits & findings:**
-- **Login throughput limit:** CPU-bound at **~10.4 req/s per Node instance** (`bcrypt` cost 12, Run A `p50 = 405ms`), and capped at **20 requests / 15 min per IP** by the fail-closed PostgreSQL-backed rate limiter (Run B: exactly `20` `2xx`, `2,641` `429`, `0` `5xx`, `0` timeouts/errors).
-- **Shared IP global budget:** `GET /api/dashboard` and `GET /api/policies` returned `0` `2xx` / all `429` in Run B because the same IP (`127.0.0.1`) had already exhausted the global `api` limiter (`300/15m`) during the `POST /api/public/quote` flood immediately before it.
-- **`express-rate-limit` warning observed:** `ERR_ERL_DOUBLE_COUNT` logged once when both the global `api` limiter and a route-level limiter incremented the same `127.0.0.1` hit count on a single request.
+- **Shared office IP isolation:** `user1StatusAfter11Attempts = 429`, **`user2StatusSameIp = 200`** (one noisy account does not block other users behind the same office/school/mobile IP).
+- **Login throughput limit:** CPU-bound at **~12.0 req/s per Node instance** (`bcrypt` cost 12, `p50 = 358ms` across 5 distinct accounts in Phase 1).
+- **`ERR_ERL_DOUBLE_COUNT` warnings:** **`0`** (fixed by removing the duplicate `createApiLimiter()` from `public.routes.js` and skipping dedicated-limiter routes inside the global `api` limiter).
 
 ## GitHub Actions CI & Not Run Locally
 - **GitHub Actions run `52732305383` (`main`, `719a57e`):**

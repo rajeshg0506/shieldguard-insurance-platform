@@ -373,12 +373,10 @@ async function reviewPrivacyRequest(actor, id, data, context = {}) {
       }
 
       // Retain legally required financial, policy, claim, masked KYC & audit records (NO cascade delete!).
-      const [policiesCount, claimsCount, paymentsCount, auditCount] = await Promise.all([
-        existing.customerId ? tx.policy.count({ where: { customerId: existing.customerId } }) : 0,
-        existing.customerId ? tx.claim.count({ where: { policy: { customerId: existing.customerId } } }) : 0,
-        existing.customerId ? tx.premiumPayment.count({ where: { policy: { customerId: existing.customerId } } }) : 0,
-        tx.auditLog.count({ where: { actorId: existing.userId } }),
-      ]);
+      const policiesCount = existing.customerId ? await tx.policy.count({ where: { customerId: existing.customerId } }) : 0;
+      const claimsCount = existing.customerId ? await tx.claim.count({ where: { policy: { customerId: existing.customerId } } }) : 0;
+      const paymentsCount = existing.customerId ? await tx.premiumPayment.count({ where: { policy: { customerId: existing.customerId } } }) : 0;
+      const auditCount = await tx.auditLog.count({ where: { actorId: existing.userId } });
 
       // Anonymize non-retained profile fields and revoke sessions/optional consents.
       const anonTag = `erased-${existing.userId}@anonymized.invalid`;
@@ -457,7 +455,7 @@ async function reviewPrivacyRequest(actor, id, data, context = {}) {
         if (toSoftDelete.length > 0) {
           await tx.document.updateMany({
             where: { id: { in: toSoftDelete } },
-            data: { deletedAt: now, deletedById: actor.id },
+            data: { deletedAt: now, deletedById: actor.id, deletedReason: "PRIVACY_ERASURE" },
           });
           removedDocumentsCount = toSoftDelete.length;
         }

@@ -5,7 +5,6 @@ const pricingService = require("../services/pricing.service");
 const privacyService = require("../services/privacy.service");
 const { validate } = require("../middleware/validate.middleware");
 const { quoteRequestSchema } = require("../validators/plan.validator");
-const { createApiLimiter } = require("../middleware/rateLimit.middleware");
 
 const router = express.Router();
 
@@ -56,8 +55,6 @@ router.use((_req, res, next) => {
   }
   next();
 });
-
-router.use(createApiLimiter());
 
 router.get("/seo-config", (_req, res) => {
   res.json({ success: true, data: getPublicSeoSettings() });

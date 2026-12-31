@@ -955,6 +955,7 @@ model Document {
   uploadedAt      DateTime         @default(now())
   deletedAt       DateTime?
   deletedById     Int?
+  deletedReason   String?
   legalHold       Boolean          @default(false)
   legalHoldReason String?
   purgedAt        DateTime?
@@ -972,6 +973,7 @@ model Document {
   @@index([policyId])
   @@index([claimId])
   @@index([deletedAt])
+  @@index([deletedReason])
   @@index([legalHold])
   @@index([purgedAt])
 }

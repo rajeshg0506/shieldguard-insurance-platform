@@ -416,10 +416,22 @@ async function getFinanceDashboard(user) {
       },
     }),
     prisma.reconciliationMismatch.findMany({
-      where: { status: "OPEN" },
+      where: { status: { in: ["OPEN", "PENDING_APPROVAL"] } },
       orderBy: { createdAt: "desc" },
       take: 20,
-      select: { id: true, entityType: true, entityId: true, reason: true, expectedAmount: true, actualAmount: true, createdAt: true },
+      select: {
+        id: true,
+        entityType: true,
+        entityId: true,
+        reason: true,
+        status: true,
+        proposedAction: true,
+        proposedById: true,
+        metadata: true,
+        expectedAmount: true,
+        actualAmount: true,
+        createdAt: true,
+      },
     }),
     prisma.notification.count({ where: { userId: user.id, isRead: false } }),
   ]);
@@ -452,9 +464,14 @@ async function getFinanceDashboard(user) {
   for (const m of openMismatches) {
     reconciliationMismatches.push({
       id: `rec-${m.id}`,
+      mismatchId: m.id,
       receiptNumber: `${m.entityType} #${m.entityId}`,
       amount: toNumber(m.expectedAmount ?? m.actualAmount ?? 0),
       reason: m.reason,
+      reasonCode: m.metadata?.reasonCode || null,
+      status: m.status,
+      proposedAction: m.proposedAction || null,
+      proposedById: m.proposedById || null,
       source: "DAILY_RECONCILIATION",
     });
   }

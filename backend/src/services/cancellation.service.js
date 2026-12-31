@@ -119,10 +119,8 @@ async function requestFreelookCancellation(actor, policyId, data, context = {}) 
       );
     }
 
-    const [freeLookDays, rawBasis] = await Promise.all([
-      getConfigNumber("policy.freelook_days_life_health", 30, tx),
-      getConfigValue("policy.freelook_start_basis", tx),
-    ]);
+    const freeLookDays = await getConfigNumber("policy.freelook_days_life_health", 30, tx);
+    const rawBasis = await getConfigValue("policy.freelook_start_basis", tx);
     const { basis, anchorDate, eligibleUntil } = resolveFreelookWindow(policy, freeLookDays, rawBasis);
     if (now > eligibleUntil) {
       throw new BadRequestError(
@@ -444,10 +442,8 @@ async function requestUnderwriterCancellation(actor, policyId, data, context = {
       throw new ConflictError(`Cancellation request ${existingReq.requestNumber} is already open for this policy`);
     }
 
-    const [freeLookDays, rawBasis] = await Promise.all([
-      getConfigNumber("policy.freelook_days_life_health", 30, tx),
-      getConfigValue("policy.freelook_start_basis", tx),
-    ]);
+    const freeLookDays = await getConfigNumber("policy.freelook_days_life_health", 30, tx);
+    const rawBasis = await getConfigValue("policy.freelook_start_basis", tx);
     const { basis, anchorDate, eligibleUntil } = resolveFreelookWindow(policy, freeLookDays, rawBasis);
 
     const paidPayments = await tx.premiumPayment.findMany({
