@@ -356,5 +356,119 @@ describe(
       assert.equal(r3.purgedAt, null, "Normal soft-deleted doc (10d < 90d) MUST NOT be purged yet");
       void adminTok;
     });
+
+    it("Stage I Check #1: forged token claiming another user's id counts against sender IP bucket, NOT victim user bucket", async () => {
+      const jwt = require("jsonwebtoken");
+      const prevFlag = process.env.ENABLE_PG_RATE_LIMIT_TEST;
+      process.env.ENABLE_PG_RATE_LIMIT_TEST = "true";
+      try {
+        const limApp = require("../src/app").createApp();
+        const limSrv = limApp.listen(0, "127.0.0.1");
+        await new Promise((r) => limSrv.once("listening", r));
+        const limUrl = `http://127.0.0.1:${limSrv.address().port}`;
+        try {
+          const attackerIp = "203.0.113.222";
+          const victimKey = `api:user:${custUser.id}`;
+          const ipKey = `api:ip:${attackerIp}`;
+
+          await prisma.rateLimitBucket.deleteMany({ where: { key: { in: [victimKey, ipKey] } } });
+
+          const forgedToken = jwt.sign(
+            { sub: String(custUser.id), role: "CUSTOMER", typ: "access", sid: crypto.randomUUID(), passwordVersion: 1 },
+            "completely-wrong-attacker-secret-not-server-key!",
+            { algorithm: "HS256", expiresIn: "15m" }
+          );
+
+          for (let i = 0; i < 3; i += 1) {
+            const res = await fetch(`${limUrl}/api/policies`, {
+              headers: { Authorization: `Bearer ${forgedToken}`, "X-Forwarded-For": attackerIp },
+            });
+            assert.equal(res.status, 401);
+          }
+
+          const victimBucket = await prisma.rateLimitBucket.findUnique({ where: { key: victimKey } });
+          const ipBucket = await prisma.rateLimitBucket.findUnique({ where: { key: ipKey } });
+          assert.equal(victimBucket, null, "Forged token MUST NOT increment victim's user rate-limit bucket");
+          assert.ok(ipBucket && ipBucket.count === 3, `Expected attacker IP bucket count=3, got ${ipBucket?.count}`);
+
+          // Victim's legitimate request from a clean IP still succeeds (200) and uses victim's own bucket.
+          const victimOk = await api("/api/policies", {
+            targetBase: limUrl,
+            token: custTok,
+            ip: "198.51.100.88",
+          });
+          assert.equal(victimOk.status, 200);
+          const victimAfter = await prisma.rateLimitBucket.findUnique({ where: { key: victimKey } });
+          assert.ok(victimAfter && victimAfter.count === 1);
+        } finally {
+          await new Promise((r) => limSrv.close(r));
+        }
+      } finally {
+        if (prevFlag === undefined) delete process.env.ENABLE_PG_RATE_LIMIT_TEST;
+        else process.env.ENABLE_PG_RATE_LIMIT_TEST = prevFlag;
+      }
+    });
+
+    it("Stage I Check #2: claim approved, paid & closed after cancellation cannot reactivate CANCELLED policy, and post-incident cancellation cannot refuse claim", async () => {
+      const start = new Date(Date.now() - 45 * 86400_000);
+      const incidentDate = new Date(Date.now() - 30 * 86400_000);
+      const cancelledAt = new Date(Date.now() - 5 * 86400_000);
+      const end = new Date(Date.now() + 320 * 86400_000);
+
+      const pol = await prisma.policy.create({
+        data: {
+          customerId: cust.id,
+          policyNumber: "POL-SI-NO-REACT",
+          policyType: "Auto",
+          premiumAmount: "10000.00",
+          coverageAmount: "400000.00",
+          billingCycle: "ANNUAL",
+          startDate: start,
+          endDate: end,
+          issuedAt: start,
+          cancelledAt,
+          status: "CANCELLED",
+        },
+      });
+
+      const created = await api("/api/claims", {
+        method: "POST",
+        token: custTok,
+        body: {
+          policyId: pol.id,
+          claimAmount: 25000,
+          incidentDate: incidentDate.toISOString().slice(0, 10),
+          reason: "Incident occurred 25 days prior to cancellation",
+        },
+      });
+      assert.equal(created.status, 201, `Post-incident cancellation must NOT refuse claim: ${JSON.stringify(created.json)}`);
+      const claimId = created.json.data.id;
+
+      const approved = await api(`/api/claims/${claimId}/review`, {
+        method: "PATCH",
+        token: co1Tok,
+        body: { status: "APPROVED", approvedAmount: 22000, reviewNotes: "Covered before cancellation" },
+      });
+      assert.equal(approved.status, 200);
+      assert.equal((await prisma.policy.findUnique({ where: { id: pol.id } })).status, "CANCELLED");
+
+      const paid = await api(`/api/claims/${claimId}/payout`, {
+        method: "POST",
+        token: fin1Tok,
+        body: { payoutRef: "UTR-SI-NOREACT-1", notes: "Paid post-cancellation covered claim" },
+      });
+      assert.equal(paid.status, 200);
+
+      const closed = await api(`/api/claims/${claimId}/close`, {
+        method: "POST",
+        token: co1Tok,
+        body: { note: "Closed after payout" },
+      });
+      assert.equal(closed.status, 200);
+
+      const finalPol = await prisma.policy.findUnique({ where: { id: pol.id } });
+      assert.equal(finalPol.status, "CANCELLED", "Claim approval/payout/close MUST NOT reactivate a CANCELLED policy");
+      assert.equal(finalPol.cancelledAt.getTime(), cancelledAt.getTime(), "cancelledAt timestamp must remain unchanged");
+    });
   }
 );
